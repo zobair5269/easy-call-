@@ -7,19 +7,6 @@ export interface LanguageOption {
 
 export const SUPPORTED_LANGUAGES: LanguageOption[] = [
   { code: 'en', nativeName: 'English', englishName: 'English', dir: 'ltr' },
-  { code: 'bn', nativeName: 'বাংলা', englishName: 'Bengali', dir: 'ltr' },
-  { code: 'ar', nativeName: 'العربية', englishName: 'Arabic', dir: 'rtl' },
-  { code: 'hi', nativeName: 'हिन्दी', englishName: 'Hindi', dir: 'ltr' },
-  { code: 'ur', nativeName: 'اردو', englishName: 'Urdu', dir: 'rtl' },
-  { code: 'zh', nativeName: '中文', englishName: 'Chinese', dir: 'ltr' },
-  { code: 'es', nativeName: 'Español', englishName: 'Spanish', dir: 'ltr' },
-  { code: 'fr', nativeName: 'Français', englishName: 'French', dir: 'ltr' },
-  { code: 'de', nativeName: 'Deutsch', englishName: 'German', dir: 'ltr' },
-  { code: 'ru', nativeName: 'Русский', englishName: 'Russian', dir: 'ltr' },
-  { code: 'ja', nativeName: '日本語', englishName: 'Japanese', dir: 'ltr' },
-  { code: 'pt', nativeName: 'Português', englishName: 'Portuguese', dir: 'ltr' },
-  { code: 'id', nativeName: 'Bahasa Indonesia', englishName: 'Indonesian', dir: 'ltr' },
-  { code: 'tr', nativeName: 'Türkçe', englishName: 'Turkish', dir: 'ltr' },
 ];
 
 export type TranslationKeys =
@@ -254,83 +241,6 @@ const EN: Record<TranslationKeys, string> = {
 
 const TRANSLATIONS: Record<string, Partial<Record<TranslationKeys, string>>> = {
   en: EN,
-  bn: {
-    tagline: 'এক পৃথিবী। এক সংযোগ।',
-    freePolicyBadge: 'বিশ্বজুড়ে ১০০% ফ্রি · কোনো বিজ্ঞাপন নেই · কোনো সাবস্ক্রিপশন নেই',
-    welcomeTitle: 'প্রিয়জনদের সাথে সহজ ও পরিষ্কার কল।',
-    welcomeSubtitle: 'সব দেশ, সব ভাষা এবং সব বয়সের মানুষের জন্য তৈরি। শুধু অনুমোদিত বন্ধুরাই আপনাকে কল করতে পারবেন।',
-    chooseLanguage: 'ভাষা',
-    detectedCountry: 'শনাক্তকৃত দেশ',
-    selectCountry: 'দেশ নির্বাচন করুন',
-    phoneNumberLabel: 'মোবাইল নম্বর',
-    phoneNumberPlaceholder: 'শূন্য ছাড়া মোবাইল নম্বর লিখুন',
-    displayNameLabel: 'আপনার নাম (ঐচ্ছিক)',
-    displayNamePlaceholder: 'যেমন: রহিম আহমেদ',
-    sendOtp: 'ভেরিফিকেশন কোড পাঠান',
-    verifyOtp: 'যাচাই করুন ও এগিয়ে যান',
-    otpTitle: '৬ সংখ্যার কোড লিখুন',
-    otpSentTo: 'কোড পাঠানো হয়েছে',
-    otpCodeLabel: 'ভেরিফিকেশন কোড',
-    changeNumber: 'নম্বর পরিবর্তন করুন',
-    navHome: 'হোম',
-    navCalls: 'কল',
-    navContacts: 'যোগাযোগ',
-    navSettings: 'সেটিংস',
-    searchPlaceholder: 'নাম বা পুরো +ফোন নম্বর দিয়ে খুঁজুন...',
-    scanQr: 'কিউআর কোড',
-    syncContacts: 'কন্টাক্ট',
-    friendRequests: 'বন্ধুত্বের অনুরোধ',
-    friendsTitle: 'আপনার বন্ধুরা',
-    noFriendsYet: 'এখনো কোনো বন্ধু যোগ করা হয়নি',
-    audioCall: 'অডিও কল',
-    videoCall: 'ভিডিও কল',
-    message: 'বার্তা',
-    online: 'অনলাইন',
-    offline: 'অফলাইন',
-    incomingCall: 'ইনকামিং কল',
-    outgoingCall: 'কল করা হচ্ছে...',
-    accept: 'গ্রহণ করুন',
-    reject: 'বাতিল করুন',
-    endCall: 'কল শেষ করুন',
-    mute: 'মিউট',
-    unmute: 'আনমিউট',
-    speaker: 'স্পিকার',
-    cameraOn: 'ক্যামেরা চালু',
-    cameraOff: 'ক্যামেরা বন্ধ',
-    flipCamera: 'ক্যামেরা ঘোরান',
-    connecting: 'সংযোগ হচ্ছে...',
-    connected: 'সংযুক্ত',
-    reconnecting: 'পুনঃসংযোগ হচ্ছে...',
-    dataSaverActive: 'ডেটা সেভার চালু',
-    callAll: 'সব',
-    callIncoming: 'আসা কল',
-    callOutgoing: 'করা কল',
-    callMissed: 'মিসড কল',
-    clearHistory: 'ইতিহাস মুছুন',
-    noCallsYet: 'এখনো কোনো কল রেকর্ড নেই',
-    callBack: 'ফিরতি কল',
-    sendRequest: 'বন্ধু যোগ করুন',
-    requestSent: 'অনুরোধ পাঠানো হয়েছে',
-    acceptRequest: 'গ্রহণ করুন',
-    rejectRequest: 'প্রত্যাখ্যান করুন',
-    myQrCode: 'আমার কিউআর কোড',
-    scanQrCode: 'কিউআর স্ক্যান',
-    profileTitle: 'প্রোফাইল ও সেটিংস',
-    uploadPhoto: 'ছবি আপলোড',
-    removePhoto: 'ছবি সরান',
-    saveProfile: 'সংরক্ষণ করুন',
-    lightMode: 'লাইট মোড',
-    darkMode: 'ডার্ক মোড',
-    language: 'অ্যাপের ভাষা',
-    dataSaver: 'ডেটা সেভার',
-    privacySecurity: 'গোপনীয়তা ও নিরাপত্তা',
-    deleteAccount: 'অ্যাকাউন্ট মুছুন',
-    logout: 'লগ আউট',
-    notifications: 'বিজ্ঞপ্তি',
-    typeMessage: 'বার্তা লিখুন...',
-    send: 'পাঠান',
-    close: 'বন্ধ করুন',
-  },
   ar: {
     tagline: 'عالم واحد. تواصل واحد.',
     freePolicyBadge: 'مجاني 100% عالمياً · بدون إعلانات · بدون اشتراكات',
@@ -654,16 +564,13 @@ const TRANSLATIONS: Record<string, Partial<Record<TranslationKeys, string>>> = {
 };
 
 export function detectDeviceLanguage(): string {
-  if (typeof navigator === 'undefined') return 'en';
-  const raw = (navigator.language || 'en').toLowerCase().split('-')[0];
-  return SUPPORTED_LANGUAGES.some((l) => l.code === raw) ? raw : 'en';
+  return 'en';
 }
 
 export function getLanguageMeta(code: string): LanguageOption {
   return SUPPORTED_LANGUAGES.find((l) => l.code === code) || SUPPORTED_LANGUAGES[0];
 }
 
-export function translate(lang: string, key: TranslationKeys): string {
-  const dict = TRANSLATIONS[lang];
-  return (dict && dict[key]) || EN[key];
+export function translate(_lang: string, key: TranslationKeys): string {
+  return EN[key];
 }

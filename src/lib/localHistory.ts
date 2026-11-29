@@ -6,6 +6,7 @@ import {
 } from './nativeBridge';
 
 const STORAGE_PREFIX = 'easycall_history_v1:';
+const DRAFTS_PREFIX = 'easycall_drafts_v1:';
 const SELF_PROFILE_KEY = 'easycall_self_profile_v1';
 
 export function loadCachedSelfProfile(): SelfUser | null {
@@ -123,10 +124,80 @@ export function clearLocalHistory(phoneE164: string): void {
   if (!phoneE164) return;
   try {
     window.localStorage.removeItem(STORAGE_PREFIX + phoneE164);
+    window.localStorage.removeItem(DRAFTS_PREFIX + phoneE164);
   } catch {
     // Ignore storage errors
   }
   clearNativeHistorySnapshot(phoneE164);
+}
+
+function readDraftMap(selfKey: string): Record<string, string> {
+  if (!selfKey) return {};
+  try {
+    const raw = window.localStorage.getItem(DRAFTS_PREFIX + selfKey);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'string' && v.length > 0) {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function getMessageDraft(
+  selfKey: string,
+  peer: Pick<PublicUser, 'id' | 'phoneE164'>
+): string {
+  if (!selfKey) return '';
+  const map = readDraftMap(selfKey);
+  if (peer.id && typeof map[peer.id] === 'string') return map[peer.id];
+  if (peer.phoneE164 && typeof map[peer.phoneE164] === 'string') return map[peer.phoneE164];
+  return '';
+}
+
+export function saveMessageDraft(
+  selfKey: string,
+  peer: Pick<PublicUser, 'id' | 'phoneE164'>,
+  draft: string
+): void {
+  if (!selfKey) return;
+  const primaryKey = peer.id || peer.phoneE164;
+  if (!primaryKey) return;
+  const map = readDraftMap(selfKey);
+
+  if (draft.trim().length === 0) {
+    if (peer.id) delete map[peer.id];
+    if (peer.phoneE164) delete map[peer.phoneE164];
+  } else {
+    map[primaryKey] = draft.slice(0, 4000);
+    if (peer.phoneE164 && peer.phoneE164 !== primaryKey) {
+      delete map[peer.phoneE164];
+    }
+  }
+
+  // Keep map bounded to the most recent 200 entries
+  const keys = Object.keys(map);
+  if (keys.length > 200) {
+    for (const k of keys.slice(0, keys.length - 200)) {
+      delete map[k];
+    }
+  }
+
+  try {
+    if (Object.keys(map).length === 0) {
+      window.localStorage.removeItem(DRAFTS_PREFIX + selfKey);
+    } else {
+      window.localStorage.setItem(DRAFTS_PREFIX + selfKey, JSON.stringify(map));
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
 }
 
 export function migrateSelfUserId(
@@ -168,6 +239,23 @@ export function mergeFriends(server: PublicUser[], local: PublicUser[]): PublicU
     if (key) byKey.set(key, s);
   }
   return Array.from(byKey.values());
+}
+
+export function removePeerFromLocalHistory(phoneE164: string, peerId: string): void {
+  if (!phoneE164 || !peerId) return;
+  const snap = loadLocalHistory(phoneE164);
+  const nextFeed = snap.homeFeed.filter((item) => item.peer.id !== peerId);
+  const nextFriends = snap.friendsList.filter((f) => f.id !== peerId);
+  const nextCalls = snap.calls.map((c) =>
+    c.peerId === peerId ? { ...c, canCallback: false } : c
+  );
+  saveLocalHistory({
+    ...snap,
+    homeFeed: nextFeed,
+    friendsList: nextFriends,
+    calls: nextCalls,
+    updatedAt: Date.now(),
+  });
 }
 
 export function mergeCalls(server: CallRecordItem[], local: CallRecordItem[]): CallRecordItem[] {

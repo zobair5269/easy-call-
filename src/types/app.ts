@@ -1,3 +1,5 @@
+import type { StoryBgStyle, StoryFontStyle, StoryTextSize } from '../lib/storyBackgrounds';
+
 export interface SelfUser {
   id: string;
   phoneE164: string;
@@ -99,12 +101,23 @@ export interface HomeFeedItem {
 export type StoryVisibility = 'friends' | 'friends_of_friends';
 export type StoryMediaType = 'text' | 'image' | 'video';
 
+export interface StoryViewerItem {
+  id: string;
+  displayName: string;
+  avatarUrl: string | null;
+  viewedAt: number;
+  liked?: boolean;
+}
+
 export interface StoryItem {
   id: string;
   authorId: string;
   mediaType: StoryMediaType;
   textContent: string;
-  bgStyle: string;
+  bgStyle: StoryBgStyle;
+  textColor?: string;
+  fontStyle?: StoryFontStyle;
+  textSize?: StoryTextSize;
   mediaUrl: string | null;
   durationSec: number;
   visibility: StoryVisibility;
@@ -112,6 +125,27 @@ export interface StoryItem {
   expiresAt: number;
   viewedByMe: boolean;
   viewCount?: number;
+  viewers?: StoryViewerItem[];
+  likedByMe?: boolean;
+  likeCount?: number;
+}
+
+export interface StoryReactionEvent {
+  storyId: string;
+  authorId: string;
+  reactorId: string;
+  reactorName: string;
+  reaction: 'heart';
+  liked: boolean;
+  likeCount: number;
+  reactedAt: number;
+}
+
+export interface StoryViewEvent {
+  storyId: string;
+  authorId: string;
+  viewCount: number;
+  viewer: StoryViewerItem;
 }
 
 export interface StoryAuthorGroup {
@@ -123,4 +157,5 @@ export interface StoryAuthorGroup {
 }
 
 export type ActiveTab = 'home' | 'calls' | 'contacts' | 'settings';
+
 

@@ -277,6 +277,9 @@ export function acceptIncomingCallById(callId: string, userId: string): {
     | { id: string; caller_id: string; callee_id: string; status: string }
     | undefined;
   if (!call) return { ok: false };
+  if (isBlockedBetween(call.caller_id, call.callee_id)) {
+    return { ok: false };
+  }
   if (call.status === 'active') {
     return { ok: true, alreadyActive: true };
   }
@@ -346,6 +349,49 @@ export function rejectIncomingCallById(callId: string, userId: string): boolean 
   sendToUser(call.caller_id, { type: 'calls:refresh' });
   sendToUser(call.callee_id, { type: 'calls:refresh' });
   return true;
+}
+
+export function terminateCallsBetweenUsers(userA: string, userB: string): void {
+  const activeRows = db
+    .prepare(
+      `SELECT id, caller_id, callee_id, status, answered_at
+       FROM call_records
+       WHERE ((caller_id = ? AND callee_id = ?) OR (caller_id = ? AND callee_id = ?))
+         AND status IN ('ringing', 'active')`
+    )
+    .all(userA, userB, userB, userA) as Array<{
+    id: string;
+    caller_id: string;
+    callee_id: string;
+    status: string;
+    answered_at: number | null;
+  }>;
+
+  if (activeRows.length === 0) return;
+
+  const now = Date.now();
+  for (const call of activeRows) {
+    clearRingTimeout(call.id);
+    deliveredCallIds.delete(call.id);
+    activeCallSignals.delete(call.id);
+
+    const nextStatus = call.answered_at ? 'completed' : 'cancelled';
+    const durationSec = call.answered_at
+      ? Math.max(1, Math.round((now - call.answered_at) / 1000))
+      : 0;
+
+    db.prepare(
+      `UPDATE call_records
+       SET status = ?, ended_at = ?, duration_sec = ?, callee_seen = 1
+       WHERE id = ?`
+    ).run(nextStatus, now, durationSec, call.id);
+
+    sendToUser(call.caller_id, { type: 'call:ended', callId: call.id, reason: 'blocked', durationSec });
+    sendToUser(call.callee_id, { type: 'call:ended', callId: call.id, reason: 'blocked', durationSec });
+  }
+
+  sendToUser(userA, { type: 'calls:refresh' });
+  sendToUser(userB, { type: 'calls:refresh' });
 }
 
 export function initWebSocketServer(httpServer: HttpServer) {

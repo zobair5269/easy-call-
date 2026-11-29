@@ -1,13 +1,25 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, CheckCheck, ImagePlus, Phone, Send, Video, X } from 'lucide-react';
+import {
+  Ban,
+  Check,
+  CheckCheck,
+  ImagePlus,
+  MoreVertical,
+  Phone,
+  Send,
+  Video,
+  X,
+} from 'lucide-react';
 import { translate, type TranslationKeys } from '../i18n/translations';
 import { apiFetch, fileToCompressedDataUrl, resolveApiUrl } from '../lib/api';
 import type { ChatMessage, PublicUser, SelfUser } from '../types/app';
 import { Avatar } from './Avatar';
 import {
   getLocalMessagesForPeer,
+  getMessageDraft,
   mergeThreadMessages,
   saveLocalMessagesForPeer,
+  saveMessageDraft,
 } from '../lib/localHistory';
 import { formatLastSeen } from '../lib/formatLastSeen';
 import type { PhotoViewerTarget } from './PhotoViewerModal';
@@ -20,6 +32,7 @@ interface ChatDrawerProps {
   onClose: () => void;
   onStartCall: (friend: PublicUser, type: 'audio' | 'video') => void;
   onPreviewPhoto: (target: PhotoViewerTarget) => void;
+  onUserBlocked?: (userId: string) => Promise<void> | void;
 }
 
 export const ChatDrawer: React.FC<ChatDrawerProps> = ({
@@ -30,19 +43,35 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
   onClose,
   onStartCall,
   onPreviewPhoto,
+  onUserBlocked,
 }) => {
   const t = (key: TranslationKeys) => translate(language, key);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [confirmBlockOpen, setConfirmBlockOpen] = useState(false);
+  const [blocking, setBlocking] = useState(false);
   const endRef = useRef<HTMLDivElement | null>(null);
+  const menuContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const draftSelfKey = selfUser.phoneE164 || selfUser.id;
+  const textRef = useRef(text);
+  textRef.current = text;
 
   useEffect(() => {
-    if (!friend) return;
+    setMenuOpen(false);
+    setConfirmBlockOpen(false);
+    setBlocking(false);
+    if (!friend) {
+      setText('');
+      return;
+    }
     let active = true;
     const cached = getLocalMessagesForPeer(selfUser.phoneE164, friend);
     setMessages(cached);
+    setText(getMessageDraft(draftSelfKey, friend));
     setError(null);
 
     apiFetch<{ messages: ChatMessage[] }>(`/api/messages/${friend.id}`)
@@ -59,8 +88,9 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
       });
     return () => {
       active = false;
+      saveMessageDraft(draftSelfKey, friend, textRef.current);
     };
-  }, [friend, selfUser.id, selfUser.phoneE164]);
+  }, [friend, selfUser.id, selfUser.phoneE164, draftSelfKey]);
 
   useEffect(() => {
     if (!friend) return;
@@ -84,7 +114,41 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length]);
 
+  useEffect(() => {
+    if (!menuOpen) return;
+    const handleOutside = (ev: MouseEvent) => {
+      if (menuContainerRef.current && !menuContainerRef.current.contains(ev.target as Node)) {
+        setMenuOpen(false);
+        setConfirmBlockOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [menuOpen]);
+
   if (!friend) return null;
+
+  const handleBlockUser = async () => {
+    if (blocking) return;
+    setBlocking(true);
+    setError(null);
+    try {
+      await apiFetch('/api/blocks', {
+        method: 'POST',
+        body: JSON.stringify({ userId: friend.id }),
+      });
+      setMenuOpen(false);
+      setConfirmBlockOpen(false);
+      await onUserBlocked?.(friend.id);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to block user.');
+      setMenuOpen(false);
+      setConfirmBlockOpen(false);
+    } finally {
+      setBlocking(false);
+    }
+  };
 
   const sendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -102,7 +166,9 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
         saveLocalMessagesForPeer(selfUser.phoneE164, selfUser.id, friend, next);
         return next;
       });
+      textRef.current = '';
       setText('');
+      saveMessageDraft(draftSelfKey, friend, '');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to send.');
     } finally {
@@ -178,7 +244,7 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
               onClick={() => onStartCall(friend, 'audio')}
@@ -195,6 +261,68 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
             >
               <Video className="h-5 w-5" />
             </button>
+            <div ref={menuContainerRef} className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen((prev) => !prev);
+                  setConfirmBlockOpen(false);
+                }}
+                aria-label="More chat options"
+                aria-haspopup="menu"
+                aria-expanded={menuOpen}
+                className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <MoreVertical className="h-5 w-5" />
+              </button>
+
+              {menuOpen && (
+                <div
+                  role="menu"
+                  aria-label="Chat options"
+                  className="absolute end-0 top-full mt-1.5 z-50 w-60 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-1.5 shadow-xl"
+                >
+                  {!confirmBlockOpen ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => setConfirmBlockOpen(true)}
+                      className="flex w-full min-h-[44px] items-center gap-2.5 rounded-xl px-3 py-2 text-start text-sm font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                    >
+                      <Ban className="h-4 w-4 shrink-0" />
+                      <span>Block User</span>
+                    </button>
+                  ) : (
+                    <div className="p-2.5 space-y-2.5">
+                      <p className="text-xs font-bold text-slate-900 dark:text-white">
+                        Block {friend.displayName}?
+                      </p>
+                      <p className="text-[11.5px] leading-snug text-slate-500 dark:text-slate-400">
+                        You will no longer receive calls or messages from this contact.
+                      </p>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={blocking}
+                          onClick={() => setConfirmBlockOpen(false)}
+                          className="flex-1 min-h-[38px] rounded-xl border border-slate-200 dark:border-slate-700 px-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={blocking}
+                          onClick={() => void handleBlockUser()}
+                          className="flex-1 min-h-[38px] rounded-xl bg-rose-600 px-2.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-60"
+                        >
+                          {blocking ? 'Blocking...' : 'Block'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
             <button
               type="button"
               onClick={onClose}
@@ -279,7 +407,12 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
           <input
             type="text"
             value={text}
-            onChange={(e) => setText(e.target.value)}
+            onChange={(e) => {
+              const nextVal = e.target.value;
+              textRef.current = nextVal;
+              setText(nextVal);
+              saveMessageDraft(draftSelfKey, friend, nextVal);
+            }}
             placeholder={t('typeMessage')}
             className="flex-1 min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 text-sm text-slate-900 dark:text-white focus:border-[#1D8BF1] focus:outline-none"
           />

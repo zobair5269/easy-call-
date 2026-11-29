@@ -136,15 +136,11 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   const hasRemoteVideo = showRelayVideo || (showWebRtcVideo && webrtcVideoReady);
   const statusLabel =
     session.phase === 'calling'
-      ? language === 'bn'
-        ? 'কল করা হচ্ছে...'
-        : 'Calling...'
+      ? 'Calling...'
       : session.phase === 'ringing'
         ? session.direction === 'incoming'
           ? t('incomingCall')
-          : language === 'bn'
-            ? 'রিং হচ্ছে...'
-            : 'Ringing...'
+          : 'Ringing...'
         : session.phase === 'connecting'
           ? t('connecting')
           : session.phase === 'reconnecting'

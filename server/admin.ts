@@ -6,6 +6,12 @@ import { promisify } from 'node:util';
 import type { NextFunction, Request, Response, Router } from 'express';
 import express from 'express';
 import { compileDirectAndroidApk, detectApkToolchain } from './apkBuilder.ts';
+import {
+  computeDistBundleStamp,
+  getApkBundleStamp,
+  getApkServerUrl,
+  repackagePrebuiltApk,
+} from './apkRepackager.ts';
 
 const execFileAsync = promisify(execFile);
 import { db } from './db.ts';
@@ -26,6 +32,179 @@ const PREBUILT_DIR = path.resolve(ROOT_DIR, 'server', 'prebuilt');
 const PREBUILT_APK_PATH = path.resolve(PREBUILT_DIR, 'EASY_CALL_ANDROID.apk');
 fs.mkdirSync(BUILDS_DIR, { recursive: true });
 fs.mkdirSync(PREBUILT_DIR, { recursive: true });
+
+let syncApkPromise: Promise<void> | null = null;
+
+function cleanupOldApkArtifacts(options: { deleteBuildsApk?: boolean } = {}) {
+  if (fs.existsSync(BUILDS_DIR)) {
+    for (const entry of fs.readdirSync(BUILDS_DIR, { withFileTypes: true })) {
+      const fullPath = path.join(BUILDS_DIR, entry.name);
+      const isTemp = entry.name.startsWith('_repack_') || entry.name.endsWith('.tmp');
+      const isOldApk =
+        entry.isFile() &&
+        entry.name.toLowerCase().endsWith('.apk') &&
+        (entry.name !== 'EASY_CALL_ANDROID.apk' || Boolean(options.deleteBuildsApk));
+      if (isTemp || isOldApk) {
+        try {
+          fs.rmSync(fullPath, { recursive: true, force: true });
+        } catch {
+          // Ignore best-effort artifact cleanup failure
+        }
+      }
+    }
+  }
+  if (fs.existsSync(PREBUILT_DIR)) {
+    for (const entry of fs.readdirSync(PREBUILT_DIR, { withFileTypes: true })) {
+      if (entry.name.endsWith('.tmp')) {
+        try {
+          fs.rmSync(path.join(PREBUILT_DIR, entry.name), { recursive: true, force: true });
+        } catch {
+          // Ignore best-effort cleanup failure
+        }
+      }
+    }
+  }
+}
+
+function getLatestMtimeMs(targetPath: string): number {
+  if (!fs.existsSync(targetPath)) return 0;
+  const stat = fs.statSync(targetPath);
+  let latest = stat.mtimeMs;
+  if (stat.isDirectory()) {
+    for (const entry of fs.readdirSync(targetPath, { withFileTypes: true })) {
+      if (entry.name === 'node_modules' || entry.name === 'dist') continue;
+      const childMtime = getLatestMtimeMs(path.join(targetPath, entry.name));
+      if (childMtime > latest) {
+        latest = childMtime;
+      }
+    }
+  }
+  return latest;
+}
+
+function getLatestSourceMtimeMs(): number {
+  return Math.max(
+    getLatestMtimeMs(path.join(ROOT_DIR, 'src')),
+    getLatestMtimeMs(path.join(ROOT_DIR, 'index.html')),
+    getLatestMtimeMs(path.join(ROOT_DIR, 'package.json'))
+  );
+}
+
+function saveBuilderMeta(meta: Record<string, unknown>) {
+  db.prepare(
+    `INSERT INTO app_settings (key, value, updated_at)
+     VALUES ('android_builder_meta', ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+  ).run(JSON.stringify(meta), Date.now());
+}
+
+function copyApkToPrebuiltAtomic(sourceApkPath: string) {
+  if (!fs.existsSync(sourceApkPath)) return;
+  const tmpPath = `${PREBUILT_APK_PATH}.tmp`;
+  fs.copyFileSync(sourceApkPath, tmpPath);
+  fs.renameSync(tmpPath, PREBUILT_APK_PATH);
+}
+
+function getSavedBuilderMeta(fallbackUrl: string, baseApkPath?: string | null): Record<string, unknown> {
+  const apkUrl = baseApkPath ? getApkServerUrl(baseApkPath) : null;
+  const preferredFallback = apkUrl || fallbackUrl;
+  let savedMeta: Record<string, unknown> = {
+    appName: 'EASY CALL',
+    applicationId: 'app.easycall.global',
+    versionName: '1.0.0',
+    versionCode: 1,
+    serverUrl: preferredFallback,
+  };
+  const metaRow = db
+    .prepare(`SELECT value FROM app_settings WHERE key = 'android_builder_meta'`)
+    .get() as { value: string } | undefined;
+  if (metaRow) {
+    try {
+      const parsed = JSON.parse(metaRow.value) as Record<string, unknown>;
+      savedMeta = { ...savedMeta, ...parsed };
+      if (!savedMeta.serverUrl && preferredFallback) {
+        savedMeta.serverUrl = preferredFallback;
+      }
+    } catch {
+      // Keep defaults
+    }
+  }
+  return savedMeta;
+}
+
+export async function ensureFreshApkWithDist(fallbackUrl: string): Promise<void> {
+  if (syncApkPromise) {
+    return syncApkPromise;
+  }
+  syncApkPromise = (async () => {
+    const distDir = path.join(ROOT_DIR, 'dist');
+    const distIndexPath = path.join(distDir, 'index.html');
+    const srcDir = path.join(ROOT_DIR, 'src');
+
+    if (fs.existsSync(srcDir)) {
+      const latestSourceMs = getLatestSourceMtimeMs();
+      const distMtimeMs = fs.existsSync(distIndexPath) ? fs.statSync(distIndexPath).mtimeMs : 0;
+      if (!fs.existsSync(distIndexPath) || distMtimeMs < latestSourceMs) {
+        await execFileAsync('npm', ['run', 'build'], { cwd: ROOT_DIR, timeout: 120_000 });
+      }
+    }
+
+    if (!fs.existsSync(distIndexPath)) return;
+
+    const apkOutPath = path.resolve(BUILDS_DIR, 'EASY_CALL_ANDROID.apk');
+    const baseApkPath = fs.existsSync(PREBUILT_APK_PATH)
+      ? PREBUILT_APK_PATH
+      : fs.existsSync(apkOutPath)
+        ? apkOutPath
+        : null;
+    if (!baseApkPath) return;
+
+    const savedMeta = getSavedBuilderMeta(fallbackUrl, baseApkPath);
+    const serverUrl =
+      typeof savedMeta.serverUrl === 'string' && savedMeta.serverUrl.trim()
+        ? savedMeta.serverUrl.trim()
+        : fallbackUrl;
+    if (!serverUrl) return;
+
+    const expectedStamp = computeDistBundleStamp(distDir, serverUrl);
+    if (!expectedStamp) return;
+
+    const currentStamp = fs.existsSync(apkOutPath) ? getApkBundleStamp(apkOutPath) : null;
+    const prebuiltStamp = fs.existsSync(PREBUILT_APK_PATH) ? getApkBundleStamp(PREBUILT_APK_PATH) : null;
+    if (currentStamp === expectedStamp && prebuiltStamp === expectedStamp) {
+      cleanupOldApkArtifacts({ deleteBuildsApk: false });
+      return;
+    }
+
+    if (currentStamp === expectedStamp && prebuiltStamp !== expectedStamp) {
+      copyApkToPrebuiltAtomic(apkOutPath);
+      cleanupOldApkArtifacts({ deleteBuildsApk: false });
+      return;
+    }
+
+    // Delete old APK build and temp repack folders before generating the new APK
+    cleanupOldApkArtifacts({ deleteBuildsApk: baseApkPath !== apkOutPath });
+
+    await repackagePrebuiltApk({
+      baseApkPath,
+      distDir,
+      serverUrl,
+      buildsDir: BUILDS_DIR,
+      outputApkPath: apkOutPath,
+    });
+    copyApkToPrebuiltAtomic(apkOutPath);
+    cleanupOldApkArtifacts({ deleteBuildsApk: false });
+
+    saveBuilderMeta({
+      ...savedMeta,
+      serverUrl,
+      builtAt: Date.now(),
+    });
+  })().finally(() => {
+    syncApkPromise = null;
+  });
+  return syncApkPromise;
+}
 
 interface AdminRequest extends Request {
   usedCookieAuth?: boolean;
@@ -187,6 +366,11 @@ function createAdminSession(req: Request, res: Response): string {
 export function createAdminRouter(): Router {
   const router = express.Router();
 
+  // Automatically rebuild the APK and delete stale APK builds whenever the server boots
+  setImmediate(() => {
+    void ensureFreshApkWithDist(process.env.APP_URL || '').catch(() => {});
+  });
+
   router.get('/status', (req, res) => {
     const envPass = process.env.ADMIN_PASSCODE?.trim();
     const envNumber = process.env.ADMIN_NUMBER?.trim();
@@ -311,6 +495,17 @@ export function createAdminRouter(): Router {
   });
 
   router.get('/android-builder/info', requireAdmin, async (req, res) => {
+    const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+    const host = req.headers['x-forwarded-host'] || req.headers.host || '';
+    const inferredUrl = host ? `${proto}://${host}` : process.env.APP_URL || '';
+    const fallbackUrl = process.env.APP_URL || inferredUrl;
+
+    try {
+      await ensureFreshApkWithDist(fallbackUrl);
+    } catch {
+      // Fall back to existing APK if auto-sync fails
+    }
+
     const toolchain = await detectApkToolchain();
     const apkPath = path.resolve(BUILDS_DIR, 'EASY_CALL_ANDROID.apk');
     const activeApkPath = fs.existsSync(apkPath)
@@ -319,28 +514,9 @@ export function createAdminRouter(): Router {
         ? PREBUILT_APK_PATH
         : null;
 
-    const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
-    const host = req.headers['x-forwarded-host'] || req.headers.host || '';
-    const inferredUrl = host ? `${proto}://${host}` : process.env.APP_URL || '';
+    const savedMeta = getSavedBuilderMeta(fallbackUrl, activeApkPath);
 
-    let savedMeta: Record<string, unknown> = {
-      appName: 'EASY CALL',
-      applicationId: 'app.easycall.global',
-      versionName: '1.0.0',
-      versionCode: 1,
-      serverUrl: process.env.APP_URL || inferredUrl,
-    };
-    const metaRow = db
-      .prepare(`SELECT value FROM app_settings WHERE key = 'android_builder_meta'`)
-      .get() as { value: string } | undefined;
-    if (metaRow) {
-      try {
-        savedMeta = JSON.parse(metaRow.value);
-      } catch {
-        // Keep defaults
-      }
-    }
-
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.json({
       nativeApkCompilerAvailable: toolchain.available,
       environmentChecks: {
@@ -394,16 +570,49 @@ export function createAdminRouter(): Router {
     const toolchain = await detectApkToolchain();
 
     if (!toolchain.available) {
-      if (fs.existsSync(PREBUILT_APK_PATH)) {
-        fs.copyFileSync(PREBUILT_APK_PATH, apkOutPath);
-        const sizeBytes = fs.statSync(apkOutPath).size;
-        res.json({
-          ok: true,
-          compiledApk: true,
-          apkSizeBytes: sizeBytes,
-          config: { appName, applicationId, versionName, versionCode, serverUrl, builtAt: Date.now() },
-        });
-        return;
+      const baseApkPath = fs.existsSync(PREBUILT_APK_PATH)
+        ? PREBUILT_APK_PATH
+        : fs.existsSync(apkOutPath)
+          ? apkOutPath
+          : null;
+      if (baseApkPath) {
+        try {
+          const distDir = path.join(ROOT_DIR, 'dist');
+          if (fs.existsSync(path.join(ROOT_DIR, 'src')) || !fs.existsSync(path.join(distDir, 'index.html'))) {
+            await execFileAsync('npm', ['run', 'build'], { cwd: ROOT_DIR, timeout: 120_000 });
+          }
+          cleanupOldApkArtifacts({ deleteBuildsApk: baseApkPath !== apkOutPath });
+          const { sizeBytes } = await repackagePrebuiltApk({
+            baseApkPath,
+            distDir,
+            serverUrl,
+            buildsDir: BUILDS_DIR,
+            outputApkPath: apkOutPath,
+          });
+          copyApkToPrebuiltAtomic(apkOutPath);
+          cleanupOldApkArtifacts({ deleteBuildsApk: false });
+          const meta = {
+            appName,
+            applicationId,
+            versionName,
+            versionCode,
+            serverUrl,
+            builtAt: Date.now(),
+          };
+          saveBuilderMeta(meta);
+          res.json({
+            ok: true,
+            compiledApk: true,
+            apkSizeBytes: sizeBytes,
+            config: meta,
+          });
+          return;
+        } catch (err) {
+          res.status(500).json({
+            error: `APK repackaging failed: ${err instanceof Error ? err.message : 'Unknown error'}`,
+          });
+          return;
+        }
       }
       res.status(503).json({
         error: 'Android SDK build tools are unavailable in this runtime.',
@@ -413,6 +622,7 @@ export function createAdminRouter(): Router {
 
     try {
       await execFileAsync('npm', ['run', 'build'], { cwd: ROOT_DIR, timeout: 120_000 });
+      cleanupOldApkArtifacts({ deleteBuildsApk: true });
       const { sizeBytes } = await compileDirectAndroidApk(
         { appName, applicationId, versionName, versionCode, serverUrl },
         ROOT_DIR,
@@ -420,7 +630,8 @@ export function createAdminRouter(): Router {
         apkOutPath
       );
 
-      fs.copyFileSync(apkOutPath, PREBUILT_APK_PATH);
+      copyApkToPrebuiltAtomic(apkOutPath);
+      cleanupOldApkArtifacts({ deleteBuildsApk: false });
 
       const meta = {
         appName,
@@ -430,11 +641,7 @@ export function createAdminRouter(): Router {
         serverUrl,
         builtAt: Date.now(),
       };
-      db.prepare(
-        `INSERT INTO app_settings (key, value, updated_at)
-         VALUES ('android_builder_meta', ?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
-      ).run(JSON.stringify(meta), Date.now());
+      saveBuilderMeta(meta);
 
       res.json({
         ok: true,
@@ -472,7 +679,18 @@ export function createAdminRouter(): Router {
     }
   });
 
-  router.get('/android-builder/download', requireAdmin, (_req, res) => {
+  router.get('/android-builder/download', requireAdmin, async (req, res) => {
+    const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+    const host = req.headers['x-forwarded-host'] || req.headers.host || '';
+    const inferredUrl = host ? `${proto}://${host}` : process.env.APP_URL || '';
+    const fallbackUrl = process.env.APP_URL || inferredUrl;
+
+    try {
+      await ensureFreshApkWithDist(fallbackUrl);
+    } catch {
+      // Fall back to existing APK on disk if auto-sync fails
+    }
+
     const fileName = 'EASY_CALL_ANDROID.apk';
     const primaryPath = path.resolve(BUILDS_DIR, fileName);
     const filePath = fs.existsSync(primaryPath)
@@ -486,8 +704,13 @@ export function createAdminRouter(): Router {
       return;
     }
 
+    const stat = fs.statSync(filePath);
     res.setHeader('Content-Type', 'application/vnd.android.package-archive');
     res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.setHeader('Content-Length', String(stat.size));
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     fs.createReadStream(filePath).pipe(res);
   });

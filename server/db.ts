@@ -195,6 +195,9 @@ db.exec(`
     media_type TEXT NOT NULL,
     text_content TEXT NOT NULL DEFAULT '',
     bg_style TEXT NOT NULL DEFAULT '#1D8BF1',
+    text_color TEXT NOT NULL DEFAULT '#FFFFFF',
+    font_style TEXT NOT NULL DEFAULT 'modern',
+    text_size TEXT NOT NULL DEFAULT 'medium',
     media_upload_id TEXT,
     duration_sec INTEGER NOT NULL DEFAULT 0,
     visibility TEXT NOT NULL DEFAULT 'friends',
@@ -212,6 +215,16 @@ db.exec(`
     FOREIGN KEY (viewer_id) REFERENCES users(id) ON DELETE CASCADE
   );
 
+  CREATE TABLE IF NOT EXISTS story_reactions (
+    story_id TEXT NOT NULL,
+    reactor_id TEXT NOT NULL,
+    reaction TEXT NOT NULL DEFAULT 'heart',
+    reacted_at INTEGER NOT NULL,
+    PRIMARY KEY (story_id, reactor_id),
+    FOREIGN KEY (story_id) REFERENCES stories(id) ON DELETE CASCADE,
+    FOREIGN KEY (reactor_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
   CREATE INDEX IF NOT EXISTS idx_otp_phone ON otp_challenges(phone_e164);
   CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
   CREATE INDEX IF NOT EXISTS idx_fr_to ON friend_requests(to_user_id, status);
@@ -221,6 +234,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_messages_pair ON messages(sender_id, receiver_id, created_at);
   CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_stories_author_exp ON stories(author_id, expires_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_story_reactions_story ON story_reactions(story_id);
 `);
 
 try {
@@ -228,6 +242,21 @@ try {
   if (!cols.some((c) => c.name === 'callee_seen')) {
     db.exec('ALTER TABLE call_records ADD COLUMN callee_seen INTEGER NOT NULL DEFAULT 0');
     db.exec('UPDATE call_records SET callee_seen = 1');
+  }
+} catch {
+  // Ignore migration if already applied
+}
+
+try {
+  const storyCols = db.prepare('PRAGMA table_info(stories)').all() as Array<{ name: string }>;
+  if (!storyCols.some((c) => c.name === 'text_color')) {
+    db.exec("ALTER TABLE stories ADD COLUMN text_color TEXT NOT NULL DEFAULT '#FFFFFF'");
+  }
+  if (!storyCols.some((c) => c.name === 'font_style')) {
+    db.exec("ALTER TABLE stories ADD COLUMN font_style TEXT NOT NULL DEFAULT 'modern'");
+  }
+  if (!storyCols.some((c) => c.name === 'text_size')) {
+    db.exec("ALTER TABLE stories ADD COLUMN text_size TEXT NOT NULL DEFAULT 'medium'");
   }
 } catch {
   // Ignore migration if already applied

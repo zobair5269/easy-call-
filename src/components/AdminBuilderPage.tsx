@@ -212,10 +212,14 @@ export const AdminBuilderPage: React.FC<{ onBackToApp: () => void }> = ({ onBack
   const triggerApkDownload = useCallback(async () => {
     const headers = new Headers({ 'X-Requested-With': 'EasyCallClient' });
     if (adminToken) headers.set('Authorization', `Bearer ${adminToken}`);
-    const res = await fetch(resolveApiUrl('/api/admin/android-builder/download'), {
-      headers,
-      credentials: 'include',
-    });
+    const res = await fetch(
+      resolveApiUrl(`/api/admin/android-builder/download?t=${Date.now()}`),
+      {
+        headers,
+        credentials: 'include',
+        cache: 'no-store',
+      }
+    );
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err?.error || 'Download failed.');
@@ -456,8 +460,13 @@ export const AdminBuilderPage: React.FC<{ onBackToApp: () => void }> = ({ onBack
                       Direct Android APK Download
                     </h1>
                     <p className="text-sm text-slate-600 dark:text-slate-300">
-                      Signed installable Android <code className="font-mono">.apk</code> file ready for direct installation on Android phones. Visible only to Admin.
+                      Signed installable Android <code className="font-mono">.apk</code> file ready for direct installation on Android phones. Automatically rebuilt whenever the app updates (old APKs are deleted).
                     </p>
+                    {builderInfo?.config.builtAt ? (
+                      <p className="mt-1 text-xs font-medium text-teal-700 dark:text-teal-400 tabular-nums">
+                        Latest APK built: {new Date(builderInfo.config.builtAt).toLocaleString()}
+                      </p>
+                    ) : null}
                   </div>
                 </div>
                 <ShieldCheck className="h-6 w-6 text-emerald-600 shrink-0" />

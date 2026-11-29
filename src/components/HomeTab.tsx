@@ -464,7 +464,7 @@ export const HomeTab: React.FC<HomeTabProps> = ({
                 No calls or chats yet
               </p>
               <p className="mx-auto max-w-xs text-xs text-slate-500 dark:text-slate-400">
-                নিচের সার্চ আইকনে চাপ দিয়ে মোবাইল নাম্বার বা নাম খুঁজুন, অথবা + থেকে নতুন কন্টাক্ট অ্যাড করে কল ও চ্যাট শুরু করুন।
+                Tap the search icon below to find someone by phone number or name, or tap + to add a new contact and start calling or chatting.
               </p>
             </div>
           ) : homeFeed.length > 0 ? (

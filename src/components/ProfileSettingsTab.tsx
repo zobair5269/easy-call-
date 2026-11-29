@@ -846,7 +846,7 @@ export const ProfileSettingsTab: React.FC<ProfileSettingsTabProps> = ({
                           EASY CALL Ringtone (5 Romantic Options)
                         </p>
                         <p className="text-xs text-slate-600 dark:text-slate-400">
-                          আগে শুনুন, পছন্দেরটা বেছে নিয়ে Confirm চাপুন
+                          Preview a ringtone first, select your favorite, and tap Confirm.
                         </p>
                       </div>
                     </div>

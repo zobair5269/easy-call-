@@ -14,6 +14,11 @@ import {
   type UserRow,
 } from './db.ts';
 import {
+  normalizeStoryBgStyle,
+  normalizeStoryFontStyle,
+  normalizeStoryTextSize,
+} from '../src/lib/storyBackgrounds.ts';
+import {
   SESSION_TTL_MS,
   checkRateLimit,
   detectImageMimeFromMagicBytes,
@@ -42,6 +47,7 @@ import {
   registerBackgroundStream,
   rejectIncomingCallById,
   sendToUser,
+  terminateCallsBetweenUsers,
   unregisterBackgroundStream,
 } from './ws.ts';
 
@@ -1179,9 +1185,15 @@ export function createApiRouter(): Router {
 
   router.post('/blocks', requireAuth, (req: AuthedRequest, res) => {
     const user = req.user!;
-    const blockedId = typeof req.body?.userId === 'string' ? req.body.userId : '';
+    const blockedId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
     if (!blockedId || blockedId === user.id) {
       res.status(400).json({ error: 'Invalid user to block.' });
+      return;
+    }
+
+    const targetExists = db.prepare('SELECT id FROM users WHERE id = ?').get(blockedId);
+    if (!targetExists) {
+      res.status(404).json({ error: 'User not found.' });
       return;
     }
 
@@ -1199,6 +1211,8 @@ export function createApiRouter(): Router {
        WHERE (from_user_id = ? AND to_user_id = ?) OR (from_user_id = ? AND to_user_id = ?)`
     ).run(user.id, blockedId, blockedId, user.id);
 
+    terminateCallsBetweenUsers(user.id, blockedId);
+    sendToUser(user.id, { type: 'friends:refresh' });
     sendToUser(blockedId, { type: 'friends:refresh' });
     res.json({ ok: true });
   });
@@ -1209,6 +1223,7 @@ export function createApiRouter(): Router {
       user.id,
       req.params.userId
     );
+    sendToUser(user.id, { type: 'friends:refresh' });
     res.json({ ok: true });
   });
 
@@ -1968,23 +1983,28 @@ export function createApiRouter(): Router {
     const rows = db
       .prepare(
         `SELECT s.id AS story_id, s.author_id, s.media_type, s.text_content, s.bg_style,
-                s.media_upload_id, s.duration_sec, s.visibility,
+                s.text_color, s.font_style, s.text_size, s.media_upload_id, s.duration_sec, s.visibility,
                 s.created_at AS story_created_at, s.expires_at,
                 u.*,
                 EXISTS(SELECT 1 FROM story_views sv WHERE sv.story_id = s.id AND sv.viewer_id = ?) AS viewed_by_me,
-                (SELECT COUNT(*) FROM story_views sv WHERE sv.story_id = s.id AND sv.viewer_id != s.author_id) AS view_count
+                (SELECT COUNT(*) FROM story_views sv WHERE sv.story_id = s.id AND sv.viewer_id != s.author_id) AS view_count,
+                EXISTS(SELECT 1 FROM story_reactions sr WHERE sr.story_id = s.id AND sr.reactor_id = ?) AS liked_by_me,
+                (SELECT COUNT(*) FROM story_reactions sr WHERE sr.story_id = s.id) AS like_count
          FROM stories s
          INNER JOIN users u ON u.id = s.author_id
          WHERE s.expires_at > ?
          ORDER BY s.created_at ASC`
       )
-      .all(user.id, now) as unknown as Array<
+      .all(user.id, user.id, now) as unknown as Array<
       {
         story_id: string;
         author_id: string;
         media_type: 'text' | 'image' | 'video';
         text_content: string;
         bg_style: string;
+        text_color: string;
+        font_style: string;
+        text_size: string;
         media_upload_id: string | null;
         duration_sec: number;
         visibility: 'friends' | 'friends_of_friends';
@@ -1992,6 +2012,8 @@ export function createApiRouter(): Router {
         expires_at: number;
         viewed_by_me: number;
         view_count: number;
+        liked_by_me: number;
+        like_count: number;
       } & UserRow
     >;
 
@@ -2007,6 +2029,44 @@ export function createApiRouter(): Router {
       }
     >();
 
+    const getStoryViewers = (storyId: string, authorId: string) => {
+      const viewerRows = db
+        .prepare(
+          `SELECT u.*, sv.viewed_at,
+                  EXISTS(
+                    SELECT 1 FROM story_reactions sr
+                    WHERE sr.story_id = sv.story_id AND sr.reactor_id = sv.viewer_id
+                  ) AS has_liked
+           FROM story_views sv
+           INNER JOIN users u ON u.id = sv.viewer_id
+           WHERE sv.story_id = ? AND sv.viewer_id != ?
+           ORDER BY sv.viewed_at DESC`
+        )
+        .all(storyId, authorId) as unknown as Array<
+        { viewed_at: number; has_liked: number } & UserRow
+      >;
+
+      const list: Array<{
+        id: string;
+        displayName: string;
+        avatarUrl: string | null;
+        viewedAt: number;
+        liked: boolean;
+      }> = [];
+      for (const v of viewerRows) {
+        if (isBlockedBetween(authorId, v.id)) continue;
+        const pub = getPublicUserView(v, false);
+        list.push({
+          id: pub.id,
+          displayName: pub.displayName,
+          avatarUrl: pub.avatarUrl,
+          viewedAt: Number(v.viewed_at) || 0,
+          liked: Boolean(v.has_liked),
+        });
+      }
+      return list;
+    };
+
     for (const r of rows) {
       const isSelf = r.author_id === user.id;
       const isDirect = directIds.has(r.author_id);
@@ -2017,19 +2077,26 @@ export function createApiRouter(): Router {
         if (!isDirect && !(r.visibility === 'friends_of_friends' && isFof)) continue;
       }
 
+      const selfViewers = isSelf ? getStoryViewers(r.story_id, user.id) : undefined;
       const item = {
         id: r.story_id,
         authorId: r.author_id,
         mediaType: r.media_type,
         textContent: r.text_content,
-        bgStyle: r.bg_style,
+        bgStyle: normalizeStoryBgStyle(r.bg_style),
+        textColor: /^#[0-9a-fA-F]{6}$/.test(r.text_color || '') ? r.text_color : '#FFFFFF',
+        fontStyle: normalizeStoryFontStyle(r.font_style),
+        textSize: normalizeStoryTextSize(r.text_size),
         mediaUrl: r.media_upload_id ? `/api/uploads/${r.media_upload_id}` : null,
         durationSec: r.duration_sec,
         visibility: r.visibility,
         createdAt: r.story_created_at,
         expiresAt: r.expires_at,
         viewedByMe: Boolean(r.viewed_by_me),
-        viewCount: isSelf ? Number(r.view_count) || 0 : undefined,
+        viewCount: isSelf ? (selfViewers ? selfViewers.length : Number(r.view_count) || 0) : undefined,
+        viewers: selfViewers,
+        likedByMe: Boolean(r.liked_by_me),
+        likeCount: Number(r.like_count) || 0,
       };
 
       if (isSelf) {
@@ -2087,8 +2154,12 @@ export function createApiRouter(): Router {
     const visibility: 'friends' | 'friends_of_friends' = rawVisibility;
     const textContent =
       typeof req.body?.textContent === 'string' ? req.body.textContent.trim().slice(0, 500) : '';
-    const rawBg = typeof req.body?.bgStyle === 'string' ? req.body.bgStyle.trim() : '#1D8BF1';
-    const bgStyle = /^#[0-9a-fA-F]{6}$/.test(rawBg) ? rawBg : '#1D8BF1';
+    const bgStyle = normalizeStoryBgStyle(req.body?.bgStyle);
+    const rawTextColor =
+      typeof req.body?.textColor === 'string' ? req.body.textColor.trim() : '#FFFFFF';
+    const textColor = /^#[0-9a-fA-F]{6}$/.test(rawTextColor) ? rawTextColor : '#FFFFFF';
+    const fontStyle = normalizeStoryFontStyle(req.body?.fontStyle);
+    const textSize = normalizeStoryTextSize(req.body?.textSize);
     const uploadId =
       typeof req.body?.uploadId === 'string' && /^[0-9a-f-]{36}$/i.test(req.body.uploadId)
         ? req.body.uploadId
@@ -2124,14 +2195,17 @@ export function createApiRouter(): Router {
     const expiresAt = now + 24 * 60 * 60 * 1000;
     const storyId = crypto.randomUUID();
     db.prepare(
-      `INSERT INTO stories (id, author_id, media_type, text_content, bg_style, media_upload_id, duration_sec, visibility, created_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO stories (id, author_id, media_type, text_content, bg_style, text_color, font_style, text_size, media_upload_id, duration_sec, visibility, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       storyId,
       user.id,
       mediaType,
       textContent,
       bgStyle,
+      textColor,
+      fontStyle,
+      textSize,
       uploadId,
       mediaType === 'video' ? durationSec || 30 : 5,
       visibility,
@@ -2161,6 +2235,9 @@ export function createApiRouter(): Router {
         mediaType,
         textContent,
         bgStyle,
+        textColor,
+        fontStyle,
+        textSize,
         mediaUrl: uploadId ? `/api/uploads/${uploadId}` : null,
         durationSec: mediaType === 'video' ? durationSec || 30 : 5,
         visibility,
@@ -2168,7 +2245,86 @@ export function createApiRouter(): Router {
         expiresAt,
         viewedByMe: true,
         viewCount: 0,
+        viewers: [],
+        likedByMe: false,
+        likeCount: 0,
       },
+    });
+  });
+
+  const canUserAccessStory = (
+    viewerId: string,
+    story: { author_id: string; visibility: string }
+  ): boolean => {
+    if (story.author_id === viewerId) return true;
+    if (isBlockedBetween(viewerId, story.author_id)) return false;
+    const directIds = getStoryConnectedIds(viewerId);
+    if (directIds.has(story.author_id)) return true;
+    if (story.visibility === 'friends_of_friends') {
+      for (const fid of directIds) {
+        if (getStoryConnectedIds(fid).has(story.author_id)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  router.get('/stories/:id/viewers', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const story = db
+      .prepare('SELECT id, author_id, expires_at FROM stories WHERE id = ?')
+      .get(req.params.id) as { id: string; author_id: string; expires_at: number } | undefined;
+
+    if (!story || story.expires_at <= Date.now()) {
+      res.status(404).json({ error: 'Story not found.' });
+      return;
+    }
+
+    if (story.author_id !== user.id) {
+      res.status(403).json({ error: 'Only the story author can view who saw this story.' });
+      return;
+    }
+
+    const viewerRows = db
+      .prepare(
+        `SELECT u.*, sv.viewed_at,
+                EXISTS(
+                  SELECT 1 FROM story_reactions sr
+                  WHERE sr.story_id = sv.story_id AND sr.reactor_id = sv.viewer_id
+                ) AS has_liked
+         FROM story_views sv
+         INNER JOIN users u ON u.id = sv.viewer_id
+         WHERE sv.story_id = ? AND sv.viewer_id != ?
+         ORDER BY sv.viewed_at DESC`
+      )
+      .all(story.id, user.id) as unknown as Array<
+      { viewed_at: number; has_liked: number } & UserRow
+    >;
+
+    const viewers: Array<{
+      id: string;
+      displayName: string;
+      avatarUrl: string | null;
+      viewedAt: number;
+      liked: boolean;
+    }> = [];
+    for (const v of viewerRows) {
+      if (isBlockedBetween(user.id, v.id)) continue;
+      const pub = getPublicUserView(v, false);
+      viewers.push({
+        id: pub.id,
+        displayName: pub.displayName,
+        avatarUrl: pub.avatarUrl,
+        viewedAt: Number(v.viewed_at) || 0,
+        liked: Boolean(v.has_liked),
+      });
+    }
+
+    res.json({
+      storyId: story.id,
+      viewCount: viewers.length,
+      viewers,
     });
   });
 
@@ -2185,38 +2341,165 @@ export function createApiRouter(): Router {
       return;
     }
 
-    if (story.author_id !== user.id) {
-      if (isBlockedBetween(user.id, story.author_id)) {
-        res.status(403).json({ error: 'Not allowed.' });
-        return;
+    if (!canUserAccessStory(user.id, story)) {
+      res.status(403).json({ error: 'Not allowed to view this story.' });
+      return;
+    }
+
+    if (story.author_id === user.id) {
+      res.json({ ok: true, storyId: story.id, isNewView: false });
+      return;
+    }
+
+    const now = Date.now();
+    const info = db
+      .prepare(
+        `INSERT OR IGNORE INTO story_views (story_id, viewer_id, viewed_at) VALUES (?, ?, ?)`
+      )
+      .run(story.id, user.id, now);
+
+    const isNewView = Number(info.changes) > 0;
+    const countRow = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM story_views sv
+         WHERE sv.story_id = ?
+           AND sv.viewer_id != ?
+           AND NOT EXISTS (
+             SELECT 1 FROM blocks b
+             WHERE (b.blocker_id = ? AND b.blocked_id = sv.viewer_id)
+                OR (b.blocker_id = sv.viewer_id AND b.blocked_id = ?)
+           )`
+      )
+      .get(story.id, story.author_id, story.author_id, story.author_id) as
+      | { cnt: number }
+      | undefined;
+    const viewCount = Number(countRow?.cnt) || 0;
+
+    if (isNewView) {
+      const existingReaction = db
+        .prepare('SELECT 1 FROM story_reactions WHERE story_id = ? AND reactor_id = ?')
+        .get(story.id, user.id);
+      const pub = getPublicUserView(user, false);
+      sendToUser(story.author_id, {
+        type: 'story:viewed',
+        storyId: story.id,
+        authorId: story.author_id,
+        viewCount,
+        viewer: {
+          id: pub.id,
+          displayName: pub.displayName,
+          avatarUrl: pub.avatarUrl,
+          viewedAt: now,
+          liked: Boolean(existingReaction),
+        },
+      });
+    }
+
+    res.json({ ok: true, storyId: story.id, viewCount, isNewView });
+  });
+
+  router.post('/stories/:id/react', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    if (!checkRateLimit(`story-react:${user.id}`, 120, 60_000)) {
+      res.status(429).json({ error: 'Reaction rate limit reached.' });
+      return;
+    }
+
+    const story = db
+      .prepare('SELECT id, author_id, visibility, expires_at FROM stories WHERE id = ?')
+      .get(req.params.id) as
+      | { id: string; author_id: string; visibility: string; expires_at: number }
+      | undefined;
+
+    if (!story || story.expires_at <= Date.now()) {
+      res.status(404).json({ error: 'Story not found.' });
+      return;
+    }
+
+    if (story.author_id === user.id) {
+      res.status(400).json({ error: 'You cannot react to your own story.' });
+      return;
+    }
+
+    if (!canUserAccessStory(user.id, story)) {
+      res.status(403).json({ error: 'Not allowed to react to this story.' });
+      return;
+    }
+
+    const existing = db
+      .prepare('SELECT reaction FROM story_reactions WHERE story_id = ? AND reactor_id = ?')
+      .get(story.id, user.id) as { reaction: string } | undefined;
+
+    const desiredLiked =
+      typeof req.body?.liked === 'boolean' ? req.body.liked : !Boolean(existing);
+    const now = Date.now();
+
+    if (desiredLiked) {
+      db.prepare(
+        `INSERT INTO story_reactions (story_id, reactor_id, reaction, reacted_at)
+         VALUES (?, ?, 'heart', ?)
+         ON CONFLICT(story_id, reactor_id) DO UPDATE SET reaction = 'heart', reacted_at = excluded.reacted_at`
+      ).run(story.id, user.id, now);
+    } else {
+      db.prepare('DELETE FROM story_reactions WHERE story_id = ? AND reactor_id = ?').run(
+        story.id,
+        user.id
+      );
+    }
+
+    const countRow = db
+      .prepare('SELECT COUNT(*) AS cnt FROM story_reactions WHERE story_id = ?')
+      .get(story.id) as { cnt: number } | undefined;
+    const likeCount = Number(countRow?.cnt) || 0;
+
+    // Broadcast heart reaction in real time to story author + eligible viewers
+    const recipients = new Set<string>([story.author_id, user.id]);
+    const authorDirect = getStoryConnectedIds(story.author_id);
+    for (const fid of authorDirect) {
+      if (!isBlockedBetween(story.author_id, fid)) {
+        recipients.add(fid);
       }
-      const directIds = getStoryConnectedIds(user.id);
-      let allowed = directIds.has(story.author_id);
-      if (!allowed && story.visibility === 'friends_of_friends') {
-        for (const fid of directIds) {
-          if (getStoryConnectedIds(fid).has(story.author_id)) {
-            allowed = true;
-            break;
+      if (story.visibility === 'friends_of_friends') {
+        for (const fof of getStoryConnectedIds(fid)) {
+          if (fof !== story.author_id && !isBlockedBetween(story.author_id, fof)) {
+            recipients.add(fof);
           }
         }
       }
-      if (!allowed) {
-        res.status(403).json({ error: 'Not allowed to view this story.' });
-        return;
-      }
     }
 
-    db.prepare(
-      `INSERT OR IGNORE INTO story_views (story_id, viewer_id, viewed_at) VALUES (?, ?, ?)`
-    ).run(story.id, user.id, Date.now());
-    res.json({ ok: true });
+    const eventPayload = {
+      type: 'story:reaction',
+      storyId: story.id,
+      authorId: story.author_id,
+      reactorId: user.id,
+      reactorName: user.display_name || user.phone_e164,
+      reaction: 'heart' as const,
+      liked: desiredLiked,
+      likeCount,
+      reactedAt: now,
+    };
+
+    for (const targetId of recipients) {
+      sendToUser(targetId, eventPayload);
+    }
+
+    res.json({
+      ok: true,
+      storyId: story.id,
+      liked: desiredLiked,
+      likeCount,
+    });
   });
 
   router.delete('/stories/:id', requireAuth, (req: AuthedRequest, res) => {
     const user = req.user!;
     const story = db
-      .prepare('SELECT id, media_upload_id FROM stories WHERE id = ? AND author_id = ?')
-      .get(req.params.id, user.id) as { id: string; media_upload_id: string | null } | undefined;
+      .prepare('SELECT id, media_upload_id, visibility FROM stories WHERE id = ? AND author_id = ?')
+      .get(req.params.id, user.id) as
+      | { id: string; media_upload_id: string | null; visibility: string }
+      | undefined;
 
     if (!story) {
       res.status(404).json({ error: 'Story not found.' });
@@ -2234,6 +2517,22 @@ export function createApiRouter(): Router {
         db.prepare('DELETE FROM uploads WHERE id = ?').run(story.media_upload_id);
       }
     }
+
+    const directIds = getStoryConnectedIds(user.id);
+    const notifyIds = new Set<string>(directIds);
+    if (story.visibility === 'friends_of_friends') {
+      for (const fid of directIds) {
+        for (const fof of getStoryConnectedIds(fid)) {
+          if (fof !== user.id && !isBlockedBetween(user.id, fof)) {
+            notifyIds.add(fof);
+          }
+        }
+      }
+    }
+    for (const targetId of notifyIds) {
+      sendToUser(targetId, { type: 'stories:refresh' });
+    }
+
     res.json({ ok: true });
   });
 

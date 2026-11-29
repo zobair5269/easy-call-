@@ -17,13 +17,13 @@ const OPTIONS: Array<{
   {
     value: 'friends',
     label: 'Friends',
-    subLabel: 'ফ্রেন্ড · Only your friends',
+    subLabel: 'Only your friends',
     icon: Lock,
   },
   {
     value: 'friends_of_friends',
     label: 'Friends of Friends',
-    subLabel: 'ফ্রেন্ডস অফ ফ্রেন্ড · Extended circle',
+    subLabel: 'Extended circle',
     icon: Globe2,
   },
 ];
