@@ -2076,8 +2076,15 @@ export function createApiRouter(): Router {
       req.body?.mediaType === 'image' || req.body?.mediaType === 'video'
         ? req.body.mediaType
         : 'text';
-    const visibility =
-      req.body?.visibility === 'friends_of_friends' ? 'friends_of_friends' : 'friends';
+    const rawVisibility =
+      typeof req.body?.visibility === 'string'
+        ? req.body.visibility.trim().toLowerCase().replace(/[\s-]+/g, '_')
+        : 'friends';
+    if (rawVisibility !== 'friends' && rawVisibility !== 'friends_of_friends') {
+      res.status(400).json({ error: 'Invalid story visibility. Choose friends or friends_of_friends.' });
+      return;
+    }
+    const visibility: 'friends' | 'friends_of_friends' = rawVisibility;
     const textContent =
       typeof req.body?.textContent === 'string' ? req.body.textContent.trim().slice(0, 500) : '';
     const rawBg = typeof req.body?.bgStyle === 'string' ? req.body.bgStyle.trim() : '#1D8BF1';

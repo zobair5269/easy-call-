@@ -6,7 +6,6 @@ import {
   Image as ImageIcon,
   Loader2,
   Type,
-  Users,
   X,
 } from 'lucide-react';
 import {
@@ -17,6 +16,7 @@ import {
   resolveApiUrl,
 } from '../lib/api';
 import type { StoryMediaType, StoryVisibility } from '../types/app';
+import { StoryVisibilityToggle } from './StoryVisibilityToggle';
 
 interface StoryCreatorModalProps {
   open: boolean;
@@ -58,6 +58,7 @@ export const StoryCreatorModal: React.FC<StoryCreatorModalProps> = ({
     if (!open) {
       setError(null);
       setSubmitting(false);
+      setVisibility('friends');
       setTextContent('');
       setImagePreviewUrl(null);
       setVideoFile(null);
@@ -432,52 +433,12 @@ export const StoryCreatorModal: React.FC<StoryCreatorModalProps> = ({
             </div>
           )}
 
-          {/* Visibility Options: ফ্রেন্ড & ফ্রেন্ডস অফ ফ্রেন্ড */}
-          <div className="space-y-2">
-            <label className="flex items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-slate-300">
-              <Users className="h-3.5 w-3.5 text-[#1D8BF1]" />
-              <span>কে কে এই স্টোরি দেখতে পারবে?</span>
-            </label>
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => setVisibility('friends')}
-                className={`flex flex-col items-start rounded-xl border p-2.5 text-start transition-colors ${
-                  visibility === 'friends'
-                    ? 'border-[#1D8BF1] bg-[#1D8BF1]/10 text-slate-900 dark:text-white'
-                    : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                }`}
-              >
-                <div className="flex w-full items-center justify-between">
-                  <span className="text-xs font-bold">ফ্রেন্ড</span>
-                  {visibility === 'friends' && <Check className="h-3.5 w-3.5 text-[#1D8BF1]" />}
-                </div>
-                <span className="mt-0.5 text-[10.5px] text-slate-500 dark:text-slate-400">
-                  শুধু আপনার ফ্রেন্ডরা দেখবে
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setVisibility('friends_of_friends')}
-                className={`flex flex-col items-start rounded-xl border p-2.5 text-start transition-colors ${
-                  visibility === 'friends_of_friends'
-                    ? 'border-[#1D8BF1] bg-[#1D8BF1]/10 text-slate-900 dark:text-white'
-                    : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                }`}
-              >
-                <div className="flex w-full items-center justify-between">
-                  <span className="text-xs font-bold">ফ্রেন্ডস অফ ফ্রেন্ড</span>
-                  {visibility === 'friends_of_friends' && (
-                    <Check className="h-3.5 w-3.5 text-[#1D8BF1]" />
-                  )}
-                </div>
-                <span className="mt-0.5 text-[10.5px] text-slate-500 dark:text-slate-400">
-                  ফ্রেন্ড ও তাদের ফ্রেন্ডরাও দেখবে
-                </span>
-              </button>
-            </div>
-          </div>
+          {/* Visibility Toggle: Friends vs Friends of Friends */}
+          <StoryVisibilityToggle
+            value={visibility}
+            onChange={setVisibility}
+            disabled={submitting}
+          />
 
           {error && (
             <p className="rounded-xl bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs font-medium text-rose-600 dark:text-rose-400">
