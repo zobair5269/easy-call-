@@ -42,6 +42,10 @@ const BG_EVENT_TYPES = new Set([
   'chat:message',
   'friend_request:new',
   'friend_request:accepted',
+  'stories:refresh',
+  'story:viewed',
+  'story:reaction',
+  'groups:refresh',
 ]);
 
 export function isUserOnline(userId: string): boolean {
@@ -128,6 +132,15 @@ function broadcastPresenceToFriends(userId: string, online: boolean) {
     .all(userId, userId, userId) as Array<{ peer_id: string }>;
   for (const row of friends) peerIds.add(row.peer_id);
 
+  const syncedPeers = db
+    .prepare(
+      `SELECT contact_user_id AS peer_id FROM synced_contacts WHERE owner_id = ?
+       UNION
+       SELECT owner_id AS peer_id FROM synced_contacts WHERE contact_user_id = ?`
+    )
+    .all(userId, userId) as Array<{ peer_id: string }>;
+  for (const row of syncedPeers) peerIds.add(row.peer_id);
+
   const recentCallPeers = db
     .prepare(
       `SELECT DISTINCT CASE WHEN caller_id = ? THEN callee_id ELSE caller_id END AS peer_id
@@ -140,7 +153,7 @@ function broadcastPresenceToFriends(userId: string, online: boolean) {
   const recentMsgPeers = db
     .prepare(
       `SELECT DISTINCT CASE WHEN sender_id = ? THEN receiver_id ELSE sender_id END AS peer_id
-       FROM messages WHERE sender_id = ? OR receiver_id = ?
+       FROM messages WHERE (sender_id = ? OR receiver_id = ?) AND group_id IS NULL
        LIMIT 100`
     )
     .all(userId, userId, userId) as Array<{ peer_id: string }>;
@@ -772,6 +785,27 @@ export function initWebSocketServer(httpServer: HttpServer) {
       }
 
       if (msg.type === 'chat:typing') {
+        const groupId = typeof msg.groupId === 'string' ? msg.groupId.trim() : '';
+        if (groupId) {
+          const isMember = db
+            .prepare('SELECT 1 FROM chat_group_members WHERE group_id = ? AND user_id = ?')
+            .get(groupId, userId);
+          if (!isMember) return;
+          const members = db
+            .prepare('SELECT user_id FROM chat_group_members WHERE group_id = ? AND user_id != ?')
+            .all(groupId, userId) as Array<{ user_id: string }>;
+          for (const m of members) {
+            if (!isBlockedBetween(userId, m.user_id)) {
+              sendToUser(m.user_id, {
+                type: 'chat:typing',
+                fromUserId: userId,
+                groupId,
+                isTyping: Boolean(msg.isTyping),
+              });
+            }
+          }
+          return;
+        }
         const targetUserId = typeof msg.targetUserId === 'string' ? msg.targetUserId : '';
         if (!targetUserId || isBlockedBetween(userId, targetUserId)) {
           return;

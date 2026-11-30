@@ -9,6 +9,7 @@ import {
   ScanLine,
   Search,
   UserPlus,
+  Users,
   X,
 } from 'lucide-react';
 import { AdminBuilderPage } from './components/AdminBuilderPage';
@@ -18,6 +19,7 @@ import { CallsTab } from './components/CallsTab';
 import { ChatDrawer } from './components/ChatDrawer';
 import { ContactsPanel } from './components/ContactsPanel';
 import { ContactsTabView } from './components/ContactsTabView';
+import { GroupCreatorModal } from './components/GroupCreatorModal';
 import { HomeTab } from './components/HomeTab';
 import { NotificationsDrawer } from './components/NotificationsDrawer';
 import { PhotoViewerModal, type PhotoViewerTarget } from './components/PhotoViewerModal';
@@ -31,7 +33,7 @@ import { ApiRequestError, apiFetch, buildWsUrl, getAuthToken, initApiConfig, res
 import {
   clearNativeSessionAuth,
   consumeNativePendingAcceptCallId,
-  getNativeDeviceContacts,
+  getNativeDeviceContactsWithNames,
   hasNativeAndroidBridge,
   setNativeCallAudioMode,
   setNativeRingtone,
@@ -62,6 +64,7 @@ import type {
   ActiveTab,
   AppNotification,
   CallRecordItem,
+  ChatGroup,
   ChatMessage,
   FriendRequestItem,
   HomeFeedItem,
@@ -147,8 +150,12 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
   const [qrInitialTab, setQrInitialTab] = useState<'my' | 'scan'>('my');
   const [storyCreatorOpen, setStoryCreatorOpen] = useState(false);
   const [storyViewerTarget, setStoryViewerTarget] = useState<'self' | string | null>(null);
+  const [storyViewerScope, setStoryViewerScope] = useState<'self' | 'friends' | 'fof'>('friends');
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [activeChatFriend, setActiveChatFriend] = useState<PublicUser | null>(null);
+  const [chatGroups, setChatGroups] = useState<ChatGroup[]>([]);
+  const [activeChatGroup, setActiveChatGroup] = useState<ChatGroup | null>(null);
+  const [groupCreatorOpen, setGroupCreatorOpen] = useState(false);
   const [photoPreview, setPhotoPreview] = useState<PhotoViewerTarget | null>(null);
   const [liveMessages, setLiveMessages] = useState<ChatMessage[]>([]);
   const [isOnline, setIsOnline] = useState(() =>
@@ -157,6 +164,8 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
   const contactsSyncedUserIdRef = useRef<string | null>(null);
   const historyRestoredPhoneRef = useRef<string | null>(null);
   const blockedIdsRef = useRef<Set<string>>(new Set());
+  const lastForegroundRefreshRef = useRef<number>(0);
+  const lastContactsSyncAtRef = useRef<number>(0);
 
   // WebRTC & Signaling State
   const wsRef = useRef<WebSocket | null>(null);
@@ -340,30 +349,42 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
   const refreshAllData = useCallback(async () => {
     if (!user) return;
     try {
-      const [feedRes, friendsRes, callRes, notifRes, reqRes, snapRes, storiesRes, blocksRes] =
-        await Promise.all([
-          apiFetch<{ items: HomeFeedItem[] }>('/api/home-feed'),
-          apiFetch<{ friends: PublicUser[] }>('/api/friends'),
-          apiFetch<{ calls: CallRecordItem[] }>('/api/calls'),
-          apiFetch<{ notifications: AppNotification[] }>('/api/notifications'),
-          apiFetch<{ incoming: FriendRequestItem[]; outgoing?: FriendRequestItem[] }>(
-            '/api/friend-requests'
-          ),
-          apiFetch<{ threads: Record<string, StoredThread> }>('/api/history/snapshot').catch(
-            () => ({
-              threads: {} as Record<string, StoredThread>,
-            })
-          ),
-          apiFetch<{ myStories: StoryItem[]; groups: StoryAuthorGroup[] }>('/api/stories').catch(
-            () => ({
-              myStories: [] as StoryItem[],
-              groups: [] as StoryAuthorGroup[],
-            })
-          ),
-          apiFetch<{ blocked: PublicUser[] }>('/api/blocks').catch(() => ({
-            blocked: [] as PublicUser[],
-          })),
-        ]);
+      const [
+        feedRes,
+        friendsRes,
+        callRes,
+        notifRes,
+        reqRes,
+        snapRes,
+        storiesRes,
+        blocksRes,
+        groupsRes,
+      ] = await Promise.all([
+        apiFetch<{ items: HomeFeedItem[] }>('/api/home-feed'),
+        apiFetch<{ friends: PublicUser[] }>('/api/friends'),
+        apiFetch<{ calls: CallRecordItem[] }>('/api/calls'),
+        apiFetch<{ notifications: AppNotification[] }>('/api/notifications'),
+        apiFetch<{ incoming: FriendRequestItem[]; outgoing?: FriendRequestItem[] }>(
+          '/api/friend-requests'
+        ),
+        apiFetch<{ threads: Record<string, StoredThread> }>('/api/history/snapshot').catch(
+          () => ({
+            threads: {} as Record<string, StoredThread>,
+          })
+        ),
+        apiFetch<{ myStories: StoryItem[]; groups: StoryAuthorGroup[] }>('/api/stories').catch(
+          () => ({
+            myStories: [] as StoryItem[],
+            groups: [] as StoryAuthorGroup[],
+          })
+        ),
+        apiFetch<{ blocked: PublicUser[] }>('/api/blocks').catch(() => ({
+          blocked: [] as PublicUser[],
+        })),
+        apiFetch<{ groups: ChatGroup[] }>('/api/groups').catch(() => ({
+          groups: [] as ChatGroup[],
+        })),
+      ]);
 
       const nextBlocked = new Set((blocksRes.blocked || []).map((b) => b.id));
       for (const c of callRes.calls || []) {
@@ -406,6 +427,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       setNotifications(notifRes.notifications || []);
       setIncomingRequests(reqRes.incoming || []);
       setOutgoingRequests(reqRes.outgoing || []);
+      setChatGroups(groupsRes.groups || []);
 
       saveLocalHistory({
         selfUserId: user.id,
@@ -455,7 +477,19 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     [user?.phoneE164, refreshAllData]
   );
 
-  // Periodically prune expired stories from myStories and storyGroups
+  const handleUserUnblocked = useCallback(
+    async (unblockedUserId: string) => {
+      if (!unblockedUserId) return;
+      blockedIdsRef.current.delete(unblockedUserId);
+      setCalls((prev) =>
+        prev.map((c) => (c.peerId === unblockedUserId ? { ...c, canCallback: true } : c))
+      );
+      await refreshAllData();
+    },
+    [refreshAllData]
+  );
+
+  // Periodically prune expired stories & refresh stories/groups when app returns to foreground
   useEffect(() => {
     if (!user) return;
     const pruneExpired = () => {
@@ -464,24 +498,45 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       setStoryGroups((prev) => pruneExpiredStoryGroups(prev, now));
     };
 
+    const syncOnForeground = () => {
+      pruneExpired();
+      const now = Date.now();
+      if (now - lastForegroundRefreshRef.current >= 3000) {
+        lastForegroundRefreshRef.current = now;
+        void refreshAllData();
+      }
+      if (hasNativeAndroidBridge() && now - lastContactsSyncAtRef.current >= 60_000) {
+        const contacts = getNativeDeviceContactsWithNames();
+        if (contacts.length > 0) {
+          lastContactsSyncAtRef.current = now;
+          apiFetch('/api/contacts/match', {
+            method: 'POST',
+            body: JSON.stringify({ contacts }),
+          })
+            .then(() => refreshAllData())
+            .catch(() => {});
+        }
+      }
+    };
+
     pruneExpired();
     const intervalId = window.setInterval(pruneExpired, 30_000);
     const onVisibilityOrResume = () => {
       if (document.visibilityState === 'visible') {
-        pruneExpired();
+        syncOnForeground();
       }
     };
-    window.addEventListener('focus', pruneExpired);
-    window.addEventListener('easycall:resume', pruneExpired);
+    window.addEventListener('focus', syncOnForeground);
+    window.addEventListener('easycall:resume', syncOnForeground);
     document.addEventListener('visibilitychange', onVisibilityOrResume);
 
     return () => {
       window.clearInterval(intervalId);
-      window.removeEventListener('focus', pruneExpired);
-      window.removeEventListener('easycall:resume', pruneExpired);
+      window.removeEventListener('focus', syncOnForeground);
+      window.removeEventListener('easycall:resume', syncOnForeground);
       document.removeEventListener('visibilitychange', onVisibilityOrResume);
     };
-  }, [user]);
+  }, [user, refreshAllData]);
 
   // Close StoryViewerModal automatically if its active target no longer has non-expired stories
   useEffect(() => {
@@ -559,12 +614,13 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       let contactsTimer: number | null = null;
       if (hasNativeAndroidBridge() && contactsSyncedUserIdRef.current !== user.id) {
         contactsTimer = window.setTimeout(() => {
-          const nums = getNativeDeviceContacts();
-          if (nums.length > 0) {
+          const contacts = getNativeDeviceContactsWithNames();
+          if (contacts.length > 0) {
             contactsSyncedUserIdRef.current = user.id;
+            lastContactsSyncAtRef.current = Date.now();
             apiFetch('/api/contacts/match', {
               method: 'POST',
-              body: JSON.stringify({ numbers: nums }),
+              body: JSON.stringify({ contacts }),
             })
               .then(() => refreshAllData())
               .catch(() => {
@@ -1074,6 +1130,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
 
         if (msg.type === 'ws:ready') {
           setWsConnected(true);
+          refreshAllData();
           if (pendingOutIceRef.current.length > 0 && ws.readyState === WebSocket.OPEN) {
             const batch = pendingOutIceRef.current.splice(0);
             for (const item of batch) {
@@ -1122,7 +1179,8 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
           msg.type === 'friends:refresh' ||
           msg.type === 'notifications:refresh' ||
           msg.type === 'calls:refresh' ||
-          msg.type === 'stories:refresh'
+          msg.type === 'stories:refresh' ||
+          msg.type === 'groups:refresh'
         ) {
           refreshAllData();
         } else if (msg.type === 'story:reaction' && typeof msg.storyId === 'string') {
@@ -1173,6 +1231,8 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
               avatarUrl: typeof rawViewer.avatarUrl === 'string' ? rawViewer.avatarUrl : null,
               viewedAt: Number(rawViewer.viewedAt) || Date.now(),
               liked: Boolean(rawViewer.liked),
+              relation:
+                rawViewer.relation === 'friend_of_friend' ? 'friend_of_friend' : 'friend',
             };
             const reportedCount = Number(msg.viewCount) || 0;
             setMyStories((prev) =>
@@ -1641,8 +1701,32 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     [homeFeed]
   );
 
+  const groupCreatorContacts = useMemo(() => {
+    const byId = new Map<string, PublicUser>();
+    for (const f of friendsList) {
+      if (f?.id && f.id !== user?.id && !blockedIdsRef.current.has(f.id)) {
+        byId.set(f.id, f);
+      }
+    }
+    for (const item of homeFeed) {
+      const p = item.peer;
+      if (p?.id && p.id !== user?.id && !blockedIdsRef.current.has(p.id) && !byId.has(p.id)) {
+        byId.set(p.id, p);
+      }
+    }
+    return Array.from(byId.values());
+  }, [friendsList, homeFeed, user?.id]);
+
+  const scopedStoryGroups = useMemo(() => {
+    if (storyViewerScope === 'fof') {
+      return storyGroups.filter((g) => g.relation === 'friend_of_friend');
+    }
+    return storyGroups.filter((g) => g.relation !== 'friend_of_friend');
+  }, [storyGroups, storyViewerScope]);
+
   const openChatWithPeer = useCallback(
     (peer: PublicUser) => {
+      setActiveChatGroup(null);
       setActiveChatFriend(peer);
       apiFetch('/api/calls/mark-seen', {
         method: 'POST',
@@ -1653,6 +1737,11 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     },
     [refreshAllData]
   );
+
+  const openGroupChat = useCallback((group: ChatGroup) => {
+    setActiveChatFriend(null);
+    setActiveChatGroup(group);
+  }, []);
 
   const openCallHistoryView = useCallback(() => {
     setSubPage('calls');
@@ -1887,6 +1976,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
             language={language}
             friendsList={friendsList}
             homeFeed={homeFeed}
+            chatGroups={chatGroups}
             incomingRequests={incomingRequests}
             unreadNotificationsCount={unreadNotifsCount}
             missedCallsCount={totalMissedCalls}
@@ -1904,6 +1994,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
             onOpenCallHistory={openCallHistoryView}
             onOpenNotifications={() => setNotificationsOpen(true)}
             onOpenChat={openChatWithPeer}
+            onOpenGroupChat={openGroupChat}
             onStartCall={startOutgoingCall}
             onRespondFriendRequest={respondFriendRequest}
             onPreviewPhoto={setPhotoPreview}
@@ -1913,6 +2004,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
             selfUser={user}
             language={language}
             homeFeed={homeFeed}
+            chatGroups={chatGroups}
             recentCalls={calls}
             friendsList={friendsList}
             incomingRequests={incomingRequests}
@@ -1923,8 +2015,12 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
             onRespondFriendRequest={respondFriendRequest}
             onStartCall={startOutgoingCall}
             onOpenChat={openChatWithPeer}
+            onOpenGroupChat={openGroupChat}
             onOpenStoryCreator={() => setStoryCreatorOpen(true)}
-            onOpenStoryViewer={(target) => setStoryViewerTarget(target)}
+            onOpenStoryViewer={(target, scope) => {
+              setStoryViewerScope(scope || (target === 'self' ? 'self' : 'friends'));
+              setStoryViewerTarget(target);
+            }}
             onPreviewPhoto={setPhotoPreview}
           />
         )}
@@ -1976,6 +2072,20 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
                 <X className="h-4 w-4" />
               </button>
             </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setQuickMenuOpen(false);
+                setGroupCreatorOpen(true);
+              }}
+              className="flex w-full min-h-[48px] items-center gap-3.5 rounded-xl px-3 hover:bg-slate-50 dark:hover:bg-slate-800 text-start"
+            >
+              <Users className="h-5 w-5 text-[#1D8BF1]" />
+              <span className="text-sm font-medium text-slate-900 dark:text-white">
+                New Group Chat
+              </span>
+            </button>
 
             <button
               type="button"
@@ -2067,6 +2177,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         darkMode={darkMode}
         isAdminEligible={isAdminEligible}
         unreadNotificationsCount={unreadNotifsCount}
+        blockedIdsRef={blockedIdsRef}
         onClose={() => setMeOpen(false)}
         onToggleDarkMode={() => setDarkMode((d) => !d)}
         onUserUpdated={(updated) => {
@@ -2074,6 +2185,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
           setUser(updated);
           setLanguage('en');
         }}
+        onUserUnblocked={handleUserUnblocked}
         onOpenMyQr={() => {
           setQrInitialTab('my');
           setQrOpen(true);
@@ -2095,6 +2207,9 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
           setMeOpen(false);
           setSubPage(null);
           setActiveChatFriend(null);
+          setActiveChatGroup(null);
+          setGroupCreatorOpen(false);
+          setChatGroups([]);
           setStoryCreatorOpen(false);
           setStoryViewerTarget(null);
           setMyStories([]);
@@ -2119,6 +2234,9 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
           setMeOpen(false);
           setSubPage(null);
           setActiveChatFriend(null);
+          setActiveChatGroup(null);
+          setGroupCreatorOpen(false);
+          setChatGroups([]);
           setStoryCreatorOpen(false);
           setStoryViewerTarget(null);
           setMyStories([]);
@@ -2145,7 +2263,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         target={storyViewerTarget}
         selfUser={user}
         myStories={myStories}
-        storyGroups={storyGroups}
+        storyGroups={scopedStoryGroups}
         lastStoryReaction={lastStoryReaction}
         onStoryReacted={(storyId, liked, likeCount) => {
           setStoryGroups((prev) =>
@@ -2163,6 +2281,18 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         onClose={() => setStoryViewerTarget(null)}
         onAddMoreStory={() => setStoryCreatorOpen(true)}
         onRefreshStories={refreshAllData}
+      />
+
+      <GroupCreatorModal
+        open={groupCreatorOpen}
+        contacts={groupCreatorContacts}
+        onClose={() => setGroupCreatorOpen(false)}
+        onCreated={(grp) => {
+          setChatGroups((prev) => [grp, ...prev.filter((g) => g.id !== grp.id)]);
+          setActiveChatFriend(null);
+          setActiveChatGroup(grp);
+          void refreshAllData();
+        }}
       />
 
       <QrModal
@@ -2191,15 +2321,18 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
 
       <ChatDrawer
         friend={activeChatFriend}
+        group={activeChatGroup}
         selfUser={user}
         language={language}
         incomingMessages={liveMessages}
         onClose={() => {
           setActiveChatFriend(null);
+          setActiveChatGroup(null);
           refreshAllData();
         }}
         onStartCall={(f, type) => {
           setActiveChatFriend(null);
+          setActiveChatGroup(null);
           startOutgoingCall(f, type);
         }}
         onPreviewPhoto={setPhotoPreview}

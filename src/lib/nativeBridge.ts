@@ -11,6 +11,7 @@ interface EasyCallNativeApi {
   setRingtone?: (ringtoneId: string) => void;
   consumePendingAcceptCallId?: () => string;
   getDeviceContactsJson?: () => string;
+  getDeviceContactsWithNamesJson?: () => string;
 }
 
 declare global {
@@ -120,4 +121,33 @@ export function getNativeDeviceContacts(): string[] {
   } catch {
     return [];
   }
+}
+
+export interface NativeDeviceContactEntry {
+  number: string;
+  name: string;
+}
+
+export function getNativeDeviceContactsWithNames(): NativeDeviceContactEntry[] {
+  try {
+    const raw = window.EasyCallNative?.getDeviceContactsWithNamesJson?.();
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        const out: NativeDeviceContactEntry[] = [];
+        for (const item of parsed) {
+          if (item && typeof item.number === 'string' && item.number.trim()) {
+            out.push({
+              number: item.number.trim(),
+              name: typeof item.name === 'string' ? item.name.trim() : '',
+            });
+          }
+        }
+        if (out.length > 0) return out;
+      }
+    }
+  } catch {
+    // Fallback to numbers-only bridge
+  }
+  return getNativeDeviceContacts().map((num) => ({ number: num, name: '' }));
 }

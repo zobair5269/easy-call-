@@ -367,6 +367,9 @@ export const WelcomeAuth: React.FC<WelcomeAuthProps> = ({
                       placeholder={t('displayNamePlaceholder')}
                       className="w-full min-h-[52px] rounded-2xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-3 text-base text-slate-900 dark:text-white focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20"
                     />
+                    <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                      Returning after logout or reinstall? Sign in with your phone number to restore your permanent EASY ID and contacts.
+                    </p>
                   </div>
 
                   {error && (

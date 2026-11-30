@@ -2062,6 +2062,56 @@ public class MainActivity extends Activity {
                 }
             }
         }
+
+        @JavascriptInterface
+        public String getDeviceContactsWithNamesJson() {
+            Cursor cursor = null;
+            try {
+                if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+                    return "[]";
+                }
+                cursor = getContentResolver().query(
+                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                    new String[] {
+                        ContactsContract.CommonDataKinds.Phone.NUMBER,
+                        ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME
+                    },
+                    null,
+                    null,
+                    null
+                );
+                if (cursor == null) {
+                    return "[]";
+                }
+                java.util.LinkedHashSet<String> seen = new java.util.LinkedHashSet<>();
+                org.json.JSONArray arr = new org.json.JSONArray();
+                int numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER);
+                int nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME);
+                while (numIdx >= 0 && cursor.moveToNext() && seen.size() < 1200) {
+                    String num = cursor.getString(numIdx);
+                    if (num != null) {
+                        String trimmed = num.trim();
+                        if (!trimmed.isEmpty() && seen.add(trimmed)) {
+                            org.json.JSONObject obj = new org.json.JSONObject();
+                            obj.put("number", trimmed);
+                            String name = nameIdx >= 0 ? cursor.getString(nameIdx) : "";
+                            obj.put("name", name != null ? name.trim() : "");
+                            arr.put(obj);
+                        }
+                    }
+                }
+                return arr.toString();
+            } catch (Throwable ignored) {
+                return "[]";
+            } finally {
+                if (cursor != null) {
+                    try {
+                        cursor.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
     }
 
     private WebResourceResponse serveLocalAsset(String rawPath) {

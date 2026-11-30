@@ -250,6 +250,9 @@ export const QrModal: React.FC<QrModalProps> = ({
             <p className="text-sm text-slate-600 dark:text-slate-300 max-w-xs">
               {t('qrInstruction')}
             </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 max-w-xs">
+              Your EASY ID stays linked permanently to your phone number across logout and reinstall until you delete your account.
+            </p>
 
             <button
               type="button"

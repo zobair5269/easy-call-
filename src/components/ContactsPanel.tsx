@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { translate, type TranslationKeys } from '../i18n/translations';
 import { apiFetch } from '../lib/api';
-import { getNativeDeviceContacts, hasNativeAndroidBridge } from '../lib/nativeBridge';
+import { getNativeDeviceContactsWithNames, hasNativeAndroidBridge } from '../lib/nativeBridge';
 import type { FriendRequestItem, PublicUser } from '../types/app';
 import { Avatar } from './Avatar';
 
@@ -116,19 +116,26 @@ export const ContactsPanel: React.FC<ContactsPanelProps> = ({
     }
   };
 
-  const matchNumbers = async (numbers: string[]) => {
+  const matchContacts = async (contacts: Array<{ number: string; name?: string }>) => {
     setSyncing(true);
     setFeedback(null);
     try {
-      const res = await apiFetch<{ matches: PublicUser[] }>('/api/contacts/match', {
-        method: 'POST',
-        body: JSON.stringify({ numbers }),
-      });
+      const res = await apiFetch<{ matches: PublicUser[]; storedPhonebookCount?: number }>(
+        '/api/contacts/match',
+        {
+          method: 'POST',
+          body: JSON.stringify({ contacts }),
+        }
+      );
       setMatchedContacts(res.matches);
       if (res.matches.length === 0) {
-        setFeedback('No registered EASY CALL contacts matched those numbers.');
+        setFeedback(
+          'Phonebook saved. No registered EASY CALL users matched yet—anyone who joins later with these numbers will automatically appear in your Contacts.'
+        );
       } else {
-        setFeedback(`${res.matches.length} registered EASY CALL contact(s) added to your Contacts list.`);
+        setFeedback(
+          `${res.matches.length} registered EASY CALL contact(s) added to your Contacts list.`
+        );
         onRefreshAll();
       }
     } catch (err) {
@@ -140,24 +147,35 @@ export const ContactsPanel: React.FC<ContactsPanelProps> = ({
 
   const handleBrowserContactPicker = async () => {
     if (hasNativeAndroidBridge()) {
-      const nativeNums = getNativeDeviceContacts();
-      if (nativeNums.length > 0) {
-        await matchNumbers(nativeNums);
+      const nativeContacts = getNativeDeviceContactsWithNames();
+      if (nativeContacts.length > 0) {
+        await matchContacts(nativeContacts);
         return;
       }
     }
     const nav = navigator as unknown as {
-      contacts?: { select: (props: string[], opts?: { multiple: boolean }) => Promise<Array<{ tel?: string[] }>> };
+      contacts?: {
+        select: (
+          props: string[],
+          opts?: { multiple: boolean }
+        ) => Promise<Array<{ name?: string[]; tel?: string[] }>>;
+      };
     };
     if (!nav.contacts || typeof nav.contacts.select !== 'function') {
       setFeedback('Direct device contact picker is supported on mobile Android Chrome & EASY CALL APK. Use .vcf import or paste numbers below.');
       return;
     }
     try {
-      const picked = await nav.contacts.select(['tel'], { multiple: true });
-      const nums = picked.flatMap((p) => p.tel || []);
-      if (nums.length > 0) {
-        await matchNumbers(nums);
+      const picked = await nav.contacts.select(['name', 'tel'], { multiple: true });
+      const entries: Array<{ number: string; name?: string }> = [];
+      for (const p of picked) {
+        const contactName = Array.isArray(p.name) && p.name[0] ? String(p.name[0]).trim() : '';
+        for (const tel of p.tel || []) {
+          if (tel) entries.push({ number: tel, name: contactName });
+        }
+      }
+      if (entries.length > 0) {
+        await matchContacts(entries);
       }
     } catch {
       setFeedback('Contact permission cancelled.');
@@ -170,15 +188,34 @@ export const ContactsPanel: React.FC<ContactsPanelProps> = ({
     const reader = new FileReader();
     reader.onload = () => {
       const text = String(reader.result || '');
-      const nums: string[] = [];
-      for (const line of text.split(/\r?\n/)) {
-        if (line.toUpperCase().startsWith('TEL')) {
+      const entries: Array<{ number: string; name?: string }> = [];
+      let currentName = '';
+      for (const rawLine of text.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        const upper = line.toUpperCase();
+        if (upper.startsWith('BEGIN:VCARD')) {
+          currentName = '';
+        } else if (upper.startsWith('END:VCARD')) {
+          currentName = '';
+        } else if (upper.startsWith('FN:') || upper.startsWith('FN;')) {
           const val = line.split(':').slice(1).join(':').trim();
-          if (val) nums.push(val);
+          if (val) currentName = val;
+        } else if (!currentName && (upper.startsWith('N:') || upper.startsWith('N;'))) {
+          const parts = line
+            .split(':')
+            .slice(1)
+            .join(':')
+            .split(';')
+            .map((p) => p.trim())
+            .filter(Boolean);
+          if (parts.length > 0) currentName = parts.reverse().join(' ');
+        } else if (upper.startsWith('TEL')) {
+          const val = line.split(':').slice(1).join(':').trim();
+          if (val) entries.push({ number: val, name: currentName });
         }
       }
-      if (nums.length > 0) {
-        matchNumbers(nums);
+      if (entries.length > 0) {
+        void matchContacts(entries);
       } else {
         setFeedback('No phone numbers found in this .vcf contact file.');
       }
@@ -396,14 +433,27 @@ export const ContactsPanel: React.FC<ContactsPanelProps> = ({
             <button
               type="button"
               disabled={syncing || !syncNumbersText.trim()}
-              onClick={() =>
-                matchNumbers(
-                  syncNumbersText
-                    .split(/[\n,;]+/)
-                    .map((s) => s.trim())
-                    .filter(Boolean)
-                )
-              }
+              onClick={() => {
+                const parsedEntries = syncNumbersText
+                  .split(/[\n;]+/)
+                  .map((line) => line.trim())
+                  .filter(Boolean)
+                  .map((line) => {
+                    const commaIdx = line.indexOf(',');
+                    if (commaIdx > 0) {
+                      const left = line.slice(0, commaIdx).trim();
+                      const right = line.slice(commaIdx + 1).trim();
+                      if (/\d{5,}/.test(right) && !/\d{5,}/.test(left)) {
+                        return { name: left, number: right };
+                      }
+                      if (/\d{5,}/.test(left) && !/\d{5,}/.test(right)) {
+                        return { number: left, name: right };
+                      }
+                    }
+                    return { number: line, name: '' };
+                  });
+                void matchContacts(parsedEntries);
+              }}
               className="min-h-[44px] rounded-xl bg-slate-900 dark:bg-slate-700 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
             >
               {syncing ? '...' : t('findMatches')}

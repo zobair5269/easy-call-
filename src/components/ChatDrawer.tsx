@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Ban,
   Check,
@@ -7,17 +7,20 @@ import {
   MoreVertical,
   Phone,
   Send,
+  Users,
   Video,
   X,
 } from 'lucide-react';
 import { translate, type TranslationKeys } from '../i18n/translations';
 import { apiFetch, fileToCompressedDataUrl, resolveApiUrl } from '../lib/api';
-import type { ChatMessage, PublicUser, SelfUser } from '../types/app';
+import type { ChatGroup, ChatMessage, PublicUser, SelfUser } from '../types/app';
 import { Avatar } from './Avatar';
 import {
+  getLocalMessagesForGroup,
   getLocalMessagesForPeer,
   getMessageDraft,
   mergeThreadMessages,
+  saveLocalMessagesForGroup,
   saveLocalMessagesForPeer,
   saveMessageDraft,
 } from '../lib/localHistory';
@@ -26,6 +29,7 @@ import type { PhotoViewerTarget } from './PhotoViewerModal';
 
 interface ChatDrawerProps {
   friend: PublicUser | null;
+  group?: ChatGroup | null;
   selfUser: SelfUser;
   language: string;
   incomingMessages: ChatMessage[];
@@ -37,6 +41,7 @@ interface ChatDrawerProps {
 
 export const ChatDrawer: React.FC<ChatDrawerProps> = ({
   friend,
+  group = null,
   selfUser,
   language,
   incomingMessages,
@@ -53,10 +58,19 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirmBlockOpen, setConfirmBlockOpen] = useState(false);
   const [blocking, setBlocking] = useState(false);
+  const [participantsOpen, setParticipantsOpen] = useState(false);
   const endRef = useRef<HTMLDivElement | null>(null);
   const menuContainerRef = useRef<HTMLDivElement | null>(null);
+  const participantsContainerRef = useRef<HTMLDivElement | null>(null);
 
+  const isGroup = Boolean(group);
   const draftSelfKey = selfUser.phoneE164 || selfUser.id;
+  const draftPeerKey = useMemo(() => {
+    if (group) return { id: `group:${group.id}`, phoneE164: '' };
+    if (friend) return friend;
+    return null;
+  }, [group, friend]);
+
   const textRef = useRef(text);
   textRef.current = text;
 
@@ -64,72 +78,131 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
     setMenuOpen(false);
     setConfirmBlockOpen(false);
     setBlocking(false);
-    if (!friend) {
+    setParticipantsOpen(false);
+
+    if (!group && !friend) {
       setText('');
       return;
     }
+
     let active = true;
-    const cached = getLocalMessagesForPeer(selfUser.phoneE164, friend);
-    setMessages(cached);
-    setText(getMessageDraft(draftSelfKey, friend));
     setError(null);
 
-    apiFetch<{ messages: ChatMessage[] }>(`/api/messages/${friend.id}`)
-      .then((res) => {
-        if (!active) return;
-        const merged = mergeThreadMessages(res.messages || [], cached);
-        setMessages(merged);
-        saveLocalMessagesForPeer(selfUser.phoneE164, selfUser.id, friend, merged);
-      })
-      .catch((err) => {
-        if (active && cached.length === 0) {
-          setError(err instanceof Error ? err.message : 'Unable to load chat.');
-        }
-      });
-    return () => {
-      active = false;
-      saveMessageDraft(draftSelfKey, friend, textRef.current);
-    };
-  }, [friend, selfUser.id, selfUser.phoneE164, draftSelfKey]);
+    if (group) {
+      const cached = getLocalMessagesForGroup(selfUser.phoneE164, group.id);
+      setMessages(cached);
+      setText(getMessageDraft(draftSelfKey, { id: `group:${group.id}`, phoneE164: '' }));
+
+      apiFetch<{ messages: ChatMessage[] }>(`/api/groups/${group.id}/messages`)
+        .then((res) => {
+          if (!active) return;
+          const merged = mergeThreadMessages(res.messages || [], cached);
+          setMessages(merged);
+          saveLocalMessagesForGroup(selfUser.phoneE164, selfUser.id, group.id, merged);
+        })
+        .catch((err) => {
+          if (active && cached.length === 0) {
+            setError(err instanceof Error ? err.message : 'Unable to load group chat.');
+          }
+        });
+
+      return () => {
+        active = false;
+        saveMessageDraft(draftSelfKey, { id: `group:${group.id}`, phoneE164: '' }, textRef.current);
+      };
+    }
+
+    if (friend) {
+      const cached = getLocalMessagesForPeer(selfUser.phoneE164, friend);
+      setMessages(cached);
+      setText(getMessageDraft(draftSelfKey, friend));
+
+      apiFetch<{ messages: ChatMessage[] }>(`/api/messages/${friend.id}`)
+        .then((res) => {
+          if (!active) return;
+          const merged = mergeThreadMessages(res.messages || [], cached);
+          setMessages(merged);
+          saveLocalMessagesForPeer(selfUser.phoneE164, selfUser.id, friend, merged);
+        })
+        .catch((err) => {
+          if (active && cached.length === 0) {
+            setError(err instanceof Error ? err.message : 'Unable to load chat.');
+          }
+        });
+
+      return () => {
+        active = false;
+        saveMessageDraft(draftSelfKey, friend, textRef.current);
+      };
+    }
+  }, [group, friend, selfUser.id, selfUser.phoneE164, draftSelfKey]);
 
   useEffect(() => {
-    if (!friend) return;
-    const relevant = incomingMessages.filter(
-      (m) =>
-        (m.senderId === friend.id && m.receiverId === selfUser.id) ||
-        (m.senderId === selfUser.id && m.receiverId === friend.id)
-    );
+    if (!group && !friend) return;
+    const relevant = group
+      ? incomingMessages.filter((m) => m.groupId === group.id)
+      : friend
+      ? incomingMessages.filter(
+          (m) =>
+            !m.groupId &&
+            ((m.senderId === friend.id && m.receiverId === selfUser.id) ||
+              (m.senderId === selfUser.id && m.receiverId === friend.id))
+        )
+      : [];
+
     if (relevant.length === 0) return;
     setMessages((prev) => {
       const ids = new Set(prev.map((p) => p.id));
       const added = relevant.filter((r) => !ids.has(r.id));
       if (added.length === 0) return prev;
       const next = [...prev, ...added];
-      saveLocalMessagesForPeer(selfUser.phoneE164, selfUser.id, friend, next);
+      if (group) {
+        saveLocalMessagesForGroup(selfUser.phoneE164, selfUser.id, group.id, next);
+      } else if (friend) {
+        saveLocalMessagesForPeer(selfUser.phoneE164, selfUser.id, friend, next);
+      }
       return next;
     });
-  }, [incomingMessages, friend, selfUser.id, selfUser.phoneE164]);
+  }, [incomingMessages, group, friend, selfUser.id, selfUser.phoneE164]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length]);
 
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!menuOpen && !participantsOpen) return;
     const handleOutside = (ev: MouseEvent) => {
-      if (menuContainerRef.current && !menuContainerRef.current.contains(ev.target as Node)) {
+      if (
+        menuOpen &&
+        menuContainerRef.current &&
+        !menuContainerRef.current.contains(ev.target as Node)
+      ) {
         setMenuOpen(false);
         setConfirmBlockOpen(false);
+      }
+      if (
+        participantsOpen &&
+        participantsContainerRef.current &&
+        !participantsContainerRef.current.contains(ev.target as Node)
+      ) {
+        setParticipantsOpen(false);
       }
     };
     document.addEventListener('mousedown', handleOutside);
     return () => document.removeEventListener('mousedown', handleOutside);
-  }, [menuOpen]);
+  }, [menuOpen, participantsOpen]);
 
-  if (!friend) return null;
+  if (!group && !friend) return null;
+
+  const memberById = new Map<string, PublicUser>();
+  if (group) {
+    for (const member of group.members) {
+      memberById.set(member.id, member);
+    }
+  }
 
   const handleBlockUser = async () => {
-    if (blocking) return;
+    if (!friend || blocking) return;
     setBlocking(true);
     setError(null);
     try {
@@ -157,18 +230,27 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
     setSending(true);
     setError(null);
     try {
-      const res = await apiFetch<{ message: ChatMessage }>(`/api/messages/${friend.id}`, {
+      const endpoint = group
+        ? `/api/groups/${group.id}/messages`
+        : `/api/messages/${friend!.id}`;
+      const res = await apiFetch<{ message: ChatMessage }>(endpoint, {
         method: 'POST',
         body: JSON.stringify({ body: trimmed }),
       });
       setMessages((prev) => {
-        const next = [...prev, res.message];
-        saveLocalMessagesForPeer(selfUser.phoneE164, selfUser.id, friend, next);
+        const next = prev.some((p) => p.id === res.message.id) ? prev : [...prev, res.message];
+        if (group) {
+          saveLocalMessagesForGroup(selfUser.phoneE164, selfUser.id, group.id, next);
+        } else if (friend) {
+          saveLocalMessagesForPeer(selfUser.phoneE164, selfUser.id, friend, next);
+        }
         return next;
       });
       textRef.current = '';
       setText('');
-      saveMessageDraft(draftSelfKey, friend, '');
+      if (draftPeerKey) {
+        saveMessageDraft(draftSelfKey, draftPeerKey, '');
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to send.');
     } finally {
@@ -178,6 +260,7 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
 
   const handleImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     setSending(true);
     setError(null);
@@ -187,13 +270,20 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
         method: 'POST',
         body: JSON.stringify({ dataUrl, purpose: 'chat' }),
       });
-      const res = await apiFetch<{ message: ChatMessage }>(`/api/messages/${friend.id}`, {
+      const endpoint = group
+        ? `/api/groups/${group.id}/messages`
+        : `/api/messages/${friend!.id}`;
+      const res = await apiFetch<{ message: ChatMessage }>(endpoint, {
         method: 'POST',
         body: JSON.stringify({ body: '', imageId: uploaded.uploadId }),
       });
       setMessages((prev) => {
-        const next = [...prev, res.message];
-        saveLocalMessagesForPeer(selfUser.phoneE164, selfUser.id, friend, next);
+        const next = prev.some((p) => p.id === res.message.id) ? prev : [...prev, res.message];
+        if (group) {
+          saveLocalMessagesForGroup(selfUser.phoneE164, selfUser.id, group.id, next);
+        } else if (friend) {
+          saveLocalMessagesForPeer(selfUser.phoneE164, selfUser.id, friend, next);
+        }
         return next;
       });
     } catch (err) {
@@ -203,126 +293,181 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
     }
   };
 
+  const participantNamesSummary = group
+    ? group.members
+        .map((m) => (m.id === selfUser.id ? 'You' : m.displayName || m.phoneE164 || 'Member'))
+        .join(', ')
+    : '';
+
   return (
     <div className="fixed inset-0 z-40 flex justify-end bg-black/50 backdrop-blur-sm">
       <div className="flex h-full w-full max-w-lg flex-col bg-white dark:bg-slate-900 border-s border-slate-200 dark:border-slate-800 shadow-2xl">
         {/* Header */}
         <div className="flex items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 px-4 py-3">
-          <div className="flex items-center gap-3 min-w-0">
-            <button
-              type="button"
-              onClick={() =>
-                onPreviewPhoto({
-                  url: friend.avatarUrl,
-                  name: friend.displayName,
-                  subtitle: formatLastSeen(friend, language),
-                })
-              }
-              aria-label={`View ${friend.displayName} photo`}
-              className="rounded-full shrink-0 focus-visible:outline-2 focus-visible:outline-[#1D8BF1]"
-            >
-              <Avatar
-                src={friend.avatarUrl}
-                name={friend.displayName}
-                size="md"
-                online={friend.showOnlineStatus !== false ? friend.online : undefined}
-              />
-            </button>
-            <div className="min-w-0">
-              <p className="font-display font-bold text-slate-900 dark:text-white truncate">
-                {friend.displayName}
-              </p>
-              <p
-                className={`text-xs truncate ${
-                  friend.online && friend.showOnlineStatus !== false
-                    ? 'text-emerald-600 dark:text-emerald-400 font-medium'
-                    : 'text-slate-500 dark:text-slate-400'
-                }`}
-              >
-                {formatLastSeen(friend, language)}
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-1 shrink-0">
-            <button
-              type="button"
-              onClick={() => onStartCall(friend, 'audio')}
-              aria-label={t('audioCall')}
-              className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full text-[#1D8BF1] hover:bg-sky-50 dark:hover:bg-sky-950/50"
-            >
-              <Phone className="h-5 w-5 fill-[#1D8BF1]" />
-            </button>
-            <button
-              type="button"
-              onClick={() => onStartCall(friend, 'video')}
-              aria-label={t('videoCall')}
-              className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full text-[#1D8BF1] hover:bg-sky-50 dark:hover:bg-sky-950/50"
-            >
-              <Video className="h-5 w-5" />
-            </button>
-            <div ref={menuContainerRef} className="relative">
+          {group ? (
+            <div ref={participantsContainerRef} className="relative flex items-center gap-3 min-w-0 flex-1">
+              <div className="flex h-11 w-11 items-center justify-center rounded-full bg-[#1D8BF1]/15 text-[#1D8BF1] shrink-0">
+                <Users className="h-5 w-5" />
+              </div>
               <button
                 type="button"
-                onClick={() => {
-                  setMenuOpen((prev) => !prev);
-                  setConfirmBlockOpen(false);
-                }}
-                aria-label="More chat options"
-                aria-haspopup="menu"
-                aria-expanded={menuOpen}
-                className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                onClick={() => setParticipantsOpen((p) => !p)}
+                className="min-w-0 text-start"
               >
-                <MoreVertical className="h-5 w-5" />
+                <p className="font-display font-bold text-slate-900 dark:text-white truncate">
+                  {group.name}
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                  {group.members.length} participants · {participantNamesSummary}
+                </p>
               </button>
 
-              {menuOpen && (
-                <div
-                  role="menu"
-                  aria-label="Chat options"
-                  className="absolute end-0 top-full mt-1.5 z-50 w-60 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-1.5 shadow-xl"
-                >
-                  {!confirmBlockOpen ? (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => setConfirmBlockOpen(true)}
-                      className="flex w-full min-h-[44px] items-center gap-2.5 rounded-xl px-3 py-2 text-start text-sm font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40"
-                    >
-                      <Ban className="h-4 w-4 shrink-0" />
-                      <span>Block User</span>
-                    </button>
-                  ) : (
-                    <div className="p-2.5 space-y-2.5">
-                      <p className="text-xs font-bold text-slate-900 dark:text-white">
-                        Block {friend.displayName}?
-                      </p>
-                      <p className="text-[11.5px] leading-snug text-slate-500 dark:text-slate-400">
-                        You will no longer receive calls or messages from this contact.
-                      </p>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={blocking}
-                          onClick={() => setConfirmBlockOpen(false)}
-                          className="flex-1 min-h-[38px] rounded-xl border border-slate-200 dark:border-slate-700 px-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          type="button"
-                          disabled={blocking}
-                          onClick={() => void handleBlockUser()}
-                          className="flex-1 min-h-[38px] rounded-xl bg-rose-600 px-2.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-60"
-                        >
-                          {blocking ? 'Blocking...' : 'Block'}
-                        </button>
+              {participantsOpen && (
+                <div className="absolute start-0 top-full mt-2 z-50 w-72 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-2 shadow-xl max-h-64 overflow-y-auto">
+                  <p className="px-2 py-1 text-xs font-bold text-slate-500 dark:text-slate-400">
+                    Group Participants ({group.members.length})
+                  </p>
+                  <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {group.members.map((m) => (
+                      <div key={m.id} className="flex items-center gap-2.5 px-2 py-2">
+                        <Avatar
+                          src={m.avatarUrl}
+                          name={m.displayName || m.phoneE164 || 'Member'}
+                          size="xs"
+                          online={m.showOnlineStatus !== false ? m.online : undefined}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                            {m.id === selfUser.id ? `${m.displayName || 'You'} (You)` : m.displayName}
+                          </p>
+                        </div>
                       </div>
-                    </div>
-                  )}
+                    ))}
+                  </div>
                 </div>
               )}
             </div>
+          ) : (
+            <div className="flex items-center gap-3 min-w-0">
+              <button
+                type="button"
+                onClick={() =>
+                  onPreviewPhoto({
+                    url: friend!.avatarUrl,
+                    name: friend!.displayName,
+                    subtitle: formatLastSeen(friend!, language),
+                  })
+                }
+                aria-label={`View ${friend!.displayName} photo`}
+                className="rounded-full shrink-0 focus-visible:outline-2 focus-visible:outline-[#1D8BF1]"
+              >
+                <Avatar
+                  src={friend!.avatarUrl}
+                  name={friend!.displayName}
+                  size="md"
+                  online={friend!.showOnlineStatus !== false ? friend!.online : undefined}
+                />
+              </button>
+              <div className="min-w-0">
+                <p className="font-display font-bold text-slate-900 dark:text-white truncate">
+                  {friend!.displayName}
+                </p>
+                <p
+                  className={`text-xs truncate ${
+                    friend!.online && friend!.showOnlineStatus !== false
+                      ? 'text-emerald-600 dark:text-emerald-400 font-medium'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  {formatLastSeen(friend!, language)}
+                </p>
+              </div>
+            </div>
+          )}
+
+          <div className="flex items-center gap-1 shrink-0">
+            {!isGroup && friend && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onStartCall(friend, 'audio')}
+                  aria-label={t('audioCall')}
+                  className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full text-[#1D8BF1] hover:bg-sky-50 dark:hover:bg-sky-950/50"
+                >
+                  <Phone className="h-5 w-5 fill-[#1D8BF1]" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onStartCall(friend, 'video')}
+                  aria-label={t('videoCall')}
+                  className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full text-[#1D8BF1] hover:bg-sky-50 dark:hover:bg-sky-950/50"
+                >
+                  <Video className="h-5 w-5" />
+                </button>
+                <div ref={menuContainerRef} className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen((prev) => !prev);
+                      setConfirmBlockOpen(false);
+                    }}
+                    aria-label="More chat options"
+                    aria-haspopup="menu"
+                    aria-expanded={menuOpen}
+                    className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    <MoreVertical className="h-5 w-5" />
+                  </button>
+
+                  {menuOpen && (
+                    <div
+                      role="menu"
+                      aria-label="Chat options"
+                      className="absolute end-0 top-full mt-1.5 z-50 w-60 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-1.5 shadow-xl"
+                    >
+                      {!confirmBlockOpen ? (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => setConfirmBlockOpen(true)}
+                          className="flex w-full min-h-[44px] items-center gap-2.5 rounded-xl px-3 py-2 text-start text-sm font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                        >
+                          <Ban className="h-4 w-4 shrink-0" />
+                          <span>Block User</span>
+                        </button>
+                      ) : (
+                        <div className="p-2.5 space-y-2.5">
+                          <p className="text-xs font-bold text-slate-900 dark:text-white">
+                            Block {friend.displayName}?
+                          </p>
+                          <p className="text-[11.5px] leading-snug text-slate-500 dark:text-slate-400">
+                            You will no longer receive calls or messages from this contact.
+                          </p>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={blocking}
+                              onClick={() => setConfirmBlockOpen(false)}
+                              className="flex-1 min-h-[38px] rounded-xl border border-slate-200 dark:border-slate-700 px-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              disabled={blocking}
+                              onClick={() => void handleBlockUser()}
+                              className="flex-1 min-h-[38px] rounded-xl bg-rose-600 px-2.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-60"
+                            >
+                              {blocking ? 'Blocking...' : 'Block'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
             <button
               type="button"
               onClick={onClose}
@@ -338,13 +483,24 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
         <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-slate-50 dark:bg-slate-950">
           {messages.length === 0 && (
             <p className="py-12 text-center text-sm text-slate-500 dark:text-slate-400">
-              Say hello to {friend.displayName}
+              {group ? `Start chatting in ${group.name}` : `Say hello to ${friend!.displayName}`}
             </p>
           )}
           {messages.map((m) => {
             const mine = m.senderId === selfUser.id;
+            const senderObj = group ? memberById.get(m.senderId) : undefined;
+            const senderDisplay =
+              m.senderName || senderObj?.displayName || senderObj?.phoneE164 || 'Member';
+            const senderAvatar = m.senderAvatarUrl ?? senderObj?.avatarUrl ?? null;
+
             return (
-              <div key={m.id} className={`flex ${mine ? 'justify-end' : 'justify-start'}`}>
+              <div
+                key={m.id}
+                className={`flex items-end gap-2 ${mine ? 'justify-end' : 'justify-start'}`}
+              >
+                {group && !mine && (
+                  <Avatar src={senderAvatar} name={senderDisplay} size="xs" />
+                )}
                 <div
                   className={`max-w-[80%] rounded-2xl px-4 py-2.5 text-sm shadow-xs ${
                     mine
@@ -352,6 +508,11 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
                       : 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800'
                   }`}
                 >
+                  {group && !mine && (
+                    <p className="mb-1 text-[11px] font-bold text-[#1D8BF1] truncate">
+                      {senderDisplay}
+                    </p>
+                  )}
                   {m.imageUrl && (
                     <img
                       src={resolveApiUrl(m.imageUrl)}
@@ -411,7 +572,9 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
               const nextVal = e.target.value;
               textRef.current = nextVal;
               setText(nextVal);
-              saveMessageDraft(draftSelfKey, friend, nextVal);
+              if (draftPeerKey) {
+                saveMessageDraft(draftSelfKey, draftPeerKey, nextVal);
+              }
             }}
             placeholder={t('typeMessage')}
             className="flex-1 min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 text-sm text-slate-900 dark:text-white focus:border-[#1D8BF1] focus:outline-none"

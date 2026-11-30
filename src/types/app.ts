@@ -32,6 +32,9 @@ export interface PublicUser {
   showOnlineStatus?: boolean;
   isFriend?: boolean;
   requestStatus?: 'accepted' | 'outgoing_pending' | 'incoming_pending' | 'none';
+  blockedAt?: number;
+  savedName?: string;
+  profileName?: string;
 }
 
 export interface FriendRequestItem {
@@ -60,9 +63,29 @@ export interface ChatMessage {
   id: string;
   senderId: string;
   receiverId: string;
+  groupId?: string | null;
+  senderName?: string;
+  senderAvatarUrl?: string | null;
   body: string;
   imageUrl: string | null;
   status: 'sent' | 'delivered' | 'read';
+  createdAt: number;
+}
+
+export interface ChatGroup {
+  id: string;
+  name: string;
+  creatorId: string;
+  members: PublicUser[];
+  lastMessage?: {
+    id: string;
+    senderId: string;
+    senderName: string;
+    body: string;
+    hasImage: boolean;
+    createdAt: number;
+  } | null;
+  lastActivityAt: number;
   createdAt: number;
 }
 
@@ -107,6 +130,44 @@ export interface StoryViewerItem {
   avatarUrl: string | null;
   viewedAt: number;
   liked?: boolean;
+  relation?: 'friend' | 'friend_of_friend';
+}
+
+export interface StoryLikerItem {
+  id: string;
+  displayName: string;
+  avatarUrl: string | null;
+  reactedAt: number;
+  relation: 'friend' | 'friend_of_friend';
+}
+
+export interface StoryLikesSummary {
+  storyId: string;
+  likeCount: number;
+  friends: StoryLikerItem[];
+  friendsOfFriends: StoryLikerItem[];
+}
+
+export interface StoryHourlyEngagementBucket {
+  hourStart: number;
+  label: string;
+  shortLabel: string;
+  views: number;
+  likes: number;
+}
+
+export interface StoryEngagementResponse {
+  storyId: string;
+  windowStart: number;
+  windowEnd: number;
+  totalViews: number;
+  totalLikes: number;
+  peakHour: string | null;
+  hourly: StoryHourlyEngagementBucket[];
+  allTotalViews: number;
+  allTotalLikes: number;
+  allPeakHour: string | null;
+  allHourly: StoryHourlyEngagementBucket[];
 }
 
 export interface StoryItem {

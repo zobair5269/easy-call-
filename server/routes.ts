@@ -10,6 +10,7 @@ import {
   getFullSelfView,
   getPublicUserView,
   isBlockedBetween,
+  isFriendOrSyncedContact,
   normalizePair,
   type UserRow,
 } from './db.ts';
@@ -203,6 +204,95 @@ async function deliverSmsOtp(phoneE164: string, code: string): Promise<'twilio' 
   return 'preview';
 }
 
+function getSavedContactNamesByOwner(ownerId: string): {
+  byUserId: Map<string, string>;
+  byPhone: Map<string, string>;
+} {
+  const byUserId = new Map<string, string>();
+  const byPhone = new Map<string, string>();
+  const syncRows = db
+    .prepare(`SELECT contact_user_id, saved_name FROM synced_contacts WHERE owner_id = ? AND saved_name != ''`)
+    .all(ownerId) as Array<{ contact_user_id: string; saved_name: string }>;
+  for (const r of syncRows) {
+    if (r.saved_name) byUserId.set(r.contact_user_id, r.saved_name);
+  }
+  const phoneRows = db
+    .prepare(`SELECT phone_e164, saved_name FROM saved_phonebook_contacts WHERE owner_id = ? AND saved_name != ''`)
+    .all(ownerId) as Array<{ phone_e164: string; saved_name: string }>;
+  for (const r of phoneRows) {
+    if (r.saved_name) byPhone.set(r.phone_e164, r.saved_name);
+  }
+  return { byUserId, byPhone };
+}
+
+function applySavedNameView(
+  ownerId: string,
+  row: UserRow,
+  includePhone: boolean,
+  nameMaps?: ReturnType<typeof getSavedContactNamesByOwner>
+) {
+  const maps = nameMaps || getSavedContactNamesByOwner(ownerId);
+  const base = getPublicUserView(row, includePhone);
+  const savedName = maps.byUserId.get(row.id) || maps.byPhone.get(row.phone_e164) || '';
+  if (!savedName) {
+    return base;
+  }
+  return {
+    ...base,
+    displayName: savedName,
+    savedName,
+    profileName: base.displayName,
+  };
+}
+
+function connectPhonebookWatchersForUser(targetUser: UserRow): void {
+  if (!targetUser.discoverable_by_phone) return;
+  const watchers = db
+    .prepare(
+      `SELECT owner_id, saved_name FROM saved_phonebook_contacts WHERE phone_e164 = ?`
+    )
+    .all(targetUser.phone_e164) as Array<{ owner_id: string; saved_name: string }>;
+
+  if (watchers.length === 0) return;
+
+  const now = Date.now();
+  const insertSyncedStmt = db.prepare(
+    `INSERT OR IGNORE INTO synced_contacts (owner_id, contact_user_id, saved_name, created_at)
+     VALUES (?, ?, ?, ?)`
+  );
+  const updateSavedNameStmt = db.prepare(
+    `UPDATE synced_contacts SET saved_name = ? WHERE owner_id = ? AND contact_user_id = ? AND saved_name = ''`
+  );
+  const insertNotifStmt = db.prepare(
+    `INSERT INTO notifications (id, user_id, type, title, body, related_user_id, created_at)
+     VALUES (?, ?, 'contact_joined', 'Contact joined EASY CALL', ?, ?, ?)`
+  );
+
+  for (const w of watchers) {
+    if (!w.owner_id || w.owner_id === targetUser.id) continue;
+    if (isBlockedBetween(w.owner_id, targetUser.id)) continue;
+
+    const savedName = (w.saved_name || '').trim();
+    const res = insertSyncedStmt.run(w.owner_id, targetUser.id, savedName, now);
+    if (Number(res.changes) > 0) {
+      const label = savedName || targetUser.display_name || targetUser.phone_e164;
+      insertNotifStmt.run(
+        crypto.randomUUID(),
+        w.owner_id,
+        `${label} is now on EASY CALL and added to your Contacts.`,
+        targetUser.id,
+        now
+      );
+      sendToUser(w.owner_id, { type: 'notifications:refresh' });
+    } else if (savedName) {
+      updateSavedNameStmt.run(savedName, w.owner_id, targetUser.id);
+    }
+
+    sendToUser(w.owner_id, { type: 'friends:refresh' });
+    sendToUser(w.owner_id, { type: 'stories:refresh' });
+  }
+}
+
 export function createApiRouter(): Router {
   const router = express.Router();
 
@@ -387,6 +477,8 @@ export function createApiRouter(): Router {
       String(req.headers['user-agent'] || '').slice(0, 200)
     );
 
+    connectPhonebookWatchersForUser(user);
+
     if (!isNewUser) {
       db.prepare(
         `INSERT INTO notifications (id, user_id, type, title, body, created_at)
@@ -430,6 +522,7 @@ export function createApiRouter(): Router {
       user,
       String(req.headers['user-agent'] || '').slice(0, 200)
     );
+    connectPhonebookWatchersForUser(user);
 
     db.prepare(
       `INSERT INTO notifications (id, user_id, type, title, body, created_at)
@@ -520,6 +613,9 @@ export function createApiRouter(): Router {
     );
 
     const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id) as unknown as UserRow;
+    if (updated.discoverable_by_phone && !user.discoverable_by_phone) {
+      connectPhonebookWatchersForUser(updated);
+    }
     res.json({ user: getFullSelfView(updated) });
   });
 
@@ -774,17 +870,24 @@ export function createApiRouter(): Router {
       rows = db
         .prepare(
           `SELECT * FROM users
-           WHERE id != ? AND (display_name LIKE ? COLLATE NOCASE OR phone_e164 LIKE ? OR qr_token = ?)
+           WHERE id != ? AND (
+             display_name LIKE ? COLLATE NOCASE
+             OR phone_e164 LIKE ?
+             OR qr_token = ?
+             OR id IN (SELECT contact_user_id FROM synced_contacts WHERE owner_id = ? AND saved_name LIKE ? COLLATE NOCASE)
+             OR phone_e164 IN (SELECT phone_e164 FROM saved_phonebook_contacts WHERE owner_id = ? AND saved_name LIKE ? COLLATE NOCASE)
+           )
            ORDER BY last_seen_at DESC
            LIMIT 25`
         )
-        .all(user.id, pattern, pattern, q) as unknown as UserRow[];
+        .all(user.id, pattern, pattern, q, user.id, pattern, user.id, pattern) as unknown as UserRow[];
     }
 
+    const nameMaps = getSavedContactNamesByOwner(user.id);
     const results = rows
       .filter((r) => !isBlockedBetween(user.id, r.id))
       .map((r) => {
-        const friend = areFriends(user.id, r.id);
+        const friend = isFriendOrSyncedContact(user.id, r.id);
         const pendingOut =
           !friend &&
           Boolean(
@@ -804,7 +907,7 @@ export function createApiRouter(): Router {
               .get(r.id, user.id)
           );
         return {
-          ...getPublicUserView(r, true),
+          ...applySavedNameView(user.id, r, true, nameMaps),
           online: r.show_online_status ? isUserOnline(r.id) : false,
           showOnlineStatus: Boolean(r.show_online_status),
           isFriend: friend,
@@ -835,25 +938,29 @@ export function createApiRouter(): Router {
       return;
     }
 
-    const friend = areFriends(user.id, target.id);
-    const pendingOut = Boolean(
-      db
-        .prepare(
-          `SELECT 1 FROM friend_requests WHERE from_user_id = ? AND to_user_id = ? AND status = 'pending'`
-        )
-        .get(user.id, target.id)
-    );
-    const pendingIn = Boolean(
-      db
-        .prepare(
-          `SELECT 1 FROM friend_requests WHERE from_user_id = ? AND to_user_id = ? AND status = 'pending'`
-        )
-        .get(target.id, user.id)
-    );
+    const friend = isFriendOrSyncedContact(user.id, target.id);
+    const pendingOut =
+      !friend &&
+      Boolean(
+        db
+          .prepare(
+            `SELECT 1 FROM friend_requests WHERE from_user_id = ? AND to_user_id = ? AND status = 'pending'`
+          )
+          .get(user.id, target.id)
+      );
+    const pendingIn =
+      !friend &&
+      Boolean(
+        db
+          .prepare(
+            `SELECT 1 FROM friend_requests WHERE from_user_id = ? AND to_user_id = ? AND status = 'pending'`
+          )
+          .get(target.id, user.id)
+      );
 
     res.json({
       user: {
-        ...getPublicUserView(target, friend),
+        ...applySavedNameView(user.id, target, friend),
         isFriend: friend,
         requestStatus: friend
           ? 'accepted'
@@ -873,18 +980,41 @@ export function createApiRouter(): Router {
       return;
     }
 
+    const rawContacts = Array.isArray(req.body?.contacts) ? req.body.contacts : [];
     const rawNumbers = Array.isArray(req.body?.numbers) ? req.body.numbers : [];
-    const normalizedSet = new Set<string>();
-    for (const item of rawNumbers.slice(0, 1500)) {
-      if (typeof item === 'string') {
-        const candidates = normalizeContactCandidates(item, user.country_code || '+1');
-        for (const e164 of candidates) {
-          if (e164 !== user.phone_e164) {
-            normalizedSet.add(e164);
-          }
+    const phoneToSavedName = new Map<string, string>();
+
+    const ingestContact = (rawNum: unknown, rawName: unknown) => {
+      if (typeof rawNum !== 'string') return;
+      const savedName = typeof rawName === 'string' ? rawName.trim().slice(0, 60) : '';
+      const candidates = normalizeContactCandidates(rawNum, user.country_code || '+1');
+      for (const e164 of candidates) {
+        if (e164 === user.phone_e164) continue;
+        const prev = phoneToSavedName.get(e164);
+        if (prev === undefined || (!prev && savedName)) {
+          phoneToSavedName.set(e164, savedName);
         }
       }
+    };
+
+    for (const item of rawContacts.slice(0, 1500)) {
+      if (item && typeof item === 'object') {
+        const rec = item as { number?: unknown; phone?: unknown; name?: unknown };
+        ingestContact(rec.number ?? rec.phone, rec.name);
+      }
     }
+    for (const item of rawNumbers.slice(0, 1500)) {
+      ingestContact(item, '');
+    }
+
+    const now = Date.now();
+    const savePhonebookStmt = db.prepare(
+      `INSERT INTO saved_phonebook_contacts (owner_id, phone_e164, saved_name, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(owner_id, phone_e164) DO UPDATE SET
+         saved_name = CASE WHEN excluded.saved_name != '' THEN excluded.saved_name ELSE saved_phonebook_contacts.saved_name END,
+         updated_at = excluded.updated_at`
+    );
 
     const matched: Array<Record<string, unknown>> = [];
     const seenIds = new Set<string>();
@@ -892,52 +1022,63 @@ export function createApiRouter(): Router {
       `SELECT * FROM users WHERE phone_e164 = ? AND discoverable_by_phone = 1 LIMIT 1`
     );
     const saveSyncedStmt = db.prepare(
-      `INSERT OR IGNORE INTO synced_contacts (owner_id, contact_user_id, created_at) VALUES (?, ?, ?)`
+      `INSERT INTO synced_contacts (owner_id, contact_user_id, saved_name, created_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(owner_id, contact_user_id) DO UPDATE SET
+         saved_name = CASE WHEN excluded.saved_name != '' THEN excluded.saved_name ELSE synced_contacts.saved_name END`
     );
-    const now = Date.now();
 
-    for (const phone of normalizedSet) {
+    for (const [phone, savedName] of phoneToSavedName.entries()) {
+      savePhonebookStmt.run(user.id, phone, savedName, now);
       const target = stmt.get(phone) as UserRow | undefined;
       if (target && target.id !== user.id && !seenIds.has(target.id) && !isBlockedBetween(user.id, target.id)) {
         seenIds.add(target.id);
-        saveSyncedStmt.run(user.id, target.id, now);
-        const friend = areFriends(user.id, target.id);
-        const pendingOut = Boolean(
-          db
-            .prepare(
-              `SELECT 1 FROM friend_requests WHERE from_user_id = ? AND to_user_id = ? AND status = 'pending'`
-            )
-            .get(user.id, target.id)
-        );
-        const pendingIn = Boolean(
-          db
-            .prepare(
-              `SELECT 1 FROM friend_requests WHERE from_user_id = ? AND to_user_id = ? AND status = 'pending'`
-            )
-            .get(target.id, user.id)
-        );
+        saveSyncedStmt.run(user.id, target.id, savedName, now);
+        const basePub = getPublicUserView(target, true);
+        const finalName = savedName || basePub.displayName;
         matched.push({
-          ...getPublicUserView(target, true),
+          ...basePub,
+          displayName: finalName,
+          ...(savedName ? { savedName, profileName: basePub.displayName } : {}),
           lastSeenAt: target.show_online_status ? target.last_seen_at : 0,
           online: target.show_online_status ? isUserOnline(target.id) : false,
           showOnlineStatus: Boolean(target.show_online_status),
-          isFriend: friend,
-          requestStatus: friend
-            ? 'accepted'
-            : pendingOut
-              ? 'outgoing_pending'
-              : pendingIn
-                ? 'incoming_pending'
-                : 'none',
+          isFriend: true,
+          requestStatus: 'accepted',
         });
       }
     }
 
-    res.json({ matches: matched });
+    if (matched.length > 0) {
+      sendToUser(user.id, { type: 'friends:refresh' });
+      sendToUser(user.id, { type: 'stories:refresh' });
+    }
+
+    res.json({
+      matches: matched,
+      storedPhonebookCount: phoneToSavedName.size,
+    });
   });
 
   router.get('/friends', requireAuth, (req: AuthedRequest, res) => {
     const user = req.user!;
+    const now = Date.now();
+    // Catch-up link any saved phonebook numbers whose owners registered on EASY CALL
+    db.prepare(
+      `INSERT OR IGNORE INTO synced_contacts (owner_id, contact_user_id, saved_name, created_at)
+       SELECT sp.owner_id, u.id, sp.saved_name, ?
+       FROM saved_phonebook_contacts sp
+       INNER JOIN users u ON u.phone_e164 = sp.phone_e164
+       WHERE sp.owner_id = ?
+         AND u.id != ?
+         AND u.discoverable_by_phone = 1
+         AND NOT EXISTS (
+           SELECT 1 FROM blocks b
+           WHERE (b.blocker_id = sp.owner_id AND b.blocked_id = u.id)
+              OR (b.blocker_id = u.id AND b.blocked_id = sp.owner_id)
+         )`
+    ).run(now, user.id, user.id);
+
     const rows = db
       .prepare(
         `SELECT DISTINCT u.* FROM users u
@@ -954,22 +1095,41 @@ export function createApiRouter(): Router {
       )
       .all(user.id, user.id, user.id, user.id, user.id) as unknown as UserRow[];
 
+    const nameMaps = getSavedContactNamesByOwner(user.id);
     const friends = rows
       .filter((r) => !isBlockedBetween(user.id, r.id))
       .map((r) => ({
-        ...getPublicUserView(r, true),
+        ...applySavedNameView(user.id, r, true, nameMaps),
         lastSeenAt: r.show_online_status ? r.last_seen_at : 0,
         online: r.show_online_status ? isUserOnline(r.id) : false,
         showOnlineStatus: Boolean(r.show_online_status),
       }));
+
+    friends.sort((a, b) =>
+      String(a.displayName || '').localeCompare(String(b.displayName || ''))
+    );
 
     res.json({ friends });
   });
 
   router.delete('/friends/:friendId', requireAuth, (req: AuthedRequest, res) => {
     const user = req.user!;
-    const [a, b] = normalizePair(user.id, req.params.friendId);
+    const friendId = req.params.friendId;
+    const [a, b] = normalizePair(user.id, friendId);
     db.prepare('DELETE FROM friendships WHERE user_a = ? AND user_b = ?').run(a, b);
+    db.prepare('DELETE FROM synced_contacts WHERE owner_id = ? AND contact_user_id = ?').run(
+      user.id,
+      friendId
+    );
+    const friendRow = db
+      .prepare('SELECT phone_e164 FROM users WHERE id = ?')
+      .get(friendId) as { phone_e164: string } | undefined;
+    if (friendRow?.phone_e164) {
+      db.prepare('DELETE FROM saved_phonebook_contacts WHERE owner_id = ? AND phone_e164 = ?').run(
+        user.id,
+        friendRow.phone_e164
+      );
+    }
     res.json({ ok: true });
   });
 
@@ -1219,12 +1379,18 @@ export function createApiRouter(): Router {
 
   router.delete('/blocks/:userId', requireAuth, (req: AuthedRequest, res) => {
     const user = req.user!;
+    const targetId = typeof req.params.userId === 'string' ? req.params.userId.trim() : '';
+    if (!targetId) {
+      res.status(400).json({ error: 'Invalid user ID.' });
+      return;
+    }
     db.prepare('DELETE FROM blocks WHERE blocker_id = ? AND blocked_id = ?').run(
       user.id,
-      req.params.userId
+      targetId
     );
     sendToUser(user.id, { type: 'friends:refresh' });
-    res.json({ ok: true });
+    sendToUser(user.id, { type: 'stories:refresh' });
+    res.json({ ok: true, unblockedUserId: targetId });
   });
 
   router.post('/reports', requireAuth, (req: AuthedRequest, res) => {
@@ -1287,12 +1453,15 @@ export function createApiRouter(): Router {
       callee_country: string;
     }>;
 
+    const nameMaps = getSavedContactNamesByOwner(user.id);
     const calls = rows.map((r) => {
       const isOutgoing = r.caller_id === user.id;
       const peerId = isOutgoing ? r.callee_id : r.caller_id;
-      const peerName = isOutgoing
-        ? r.callee_name || r.callee_phone
-        : r.caller_name || r.caller_phone;
+      const peerPhone = isOutgoing ? r.callee_phone : r.caller_phone;
+      const savedName = nameMaps.byUserId.get(peerId) || nameMaps.byPhone.get(peerPhone) || '';
+      const peerName =
+        savedName ||
+        (isOutgoing ? r.callee_name || r.callee_phone : r.caller_name || r.caller_phone);
       const peerAvatar = isOutgoing ? r.callee_avatar : r.caller_avatar;
       const peerCountry = isOutgoing ? r.callee_country : r.caller_country;
       const mappedStatus = !isOutgoing && r.status === 'cancelled' ? 'missed' : r.status;
@@ -1416,7 +1585,7 @@ export function createApiRouter(): Router {
       .prepare(
         `SELECT id, sender_id, receiver_id, body, image_id, status, created_at
          FROM messages
-         WHERE sender_id = ? OR receiver_id = ?
+         WHERE (sender_id = ? OR receiver_id = ?) AND group_id IS NULL
          ORDER BY created_at DESC
          LIMIT 300`
       )
@@ -1474,6 +1643,7 @@ export function createApiRouter(): Router {
 
     const items: Array<Record<string, unknown>> = [];
     const userStmt = db.prepare('SELECT * FROM users WHERE id = ?');
+    const feedNameMaps = getSavedContactNamesByOwner(user.id);
 
     for (const [peerId, info] of peerActivity.entries()) {
       if (isBlockedBetween(user.id, peerId)) continue;
@@ -1481,7 +1651,7 @@ export function createApiRouter(): Router {
       if (!peerRow) continue;
       items.push({
         peer: {
-          ...getPublicUserView(peerRow, true),
+          ...applySavedNameView(user.id, peerRow, true, feedNameMaps),
           lastSeenAt: peerRow.show_online_status ? peerRow.last_seen_at : 0,
           online: peerRow.show_online_status ? isUserOnline(peerRow.id) : false,
           showOnlineStatus: Boolean(peerRow.show_online_status),
@@ -1514,7 +1684,7 @@ export function createApiRouter(): Router {
          FROM messages m
          INNER JOIN users su ON su.id = m.sender_id
          INNER JOIN users ru ON ru.id = m.receiver_id
-         WHERE m.sender_id = ? OR m.receiver_id = ?
+         WHERE (m.sender_id = ? OR m.receiver_id = ?) AND m.group_id IS NULL
          ORDER BY m.created_at DESC
          LIMIT 600`
       )
@@ -1701,13 +1871,14 @@ export function createApiRouter(): Router {
 
     db.prepare(
       `UPDATE messages SET status = 'read'
-       WHERE sender_id = ? AND receiver_id = ? AND status != 'read'`
+       WHERE sender_id = ? AND receiver_id = ? AND group_id IS NULL AND status != 'read'`
     ).run(friendId, user.id);
 
     const rows = db
       .prepare(
         `SELECT * FROM messages
-         WHERE (sender_id = ? AND receiver_id = ?) OR (sender_id = ? AND receiver_id = ?)
+         WHERE group_id IS NULL
+           AND ((sender_id = ? AND receiver_id = ?) OR (sender_id = ? AND receiver_id = ?))
          ORDER BY created_at ASC
          LIMIT 200`
       )
@@ -1726,6 +1897,7 @@ export function createApiRouter(): Router {
         id: m.id,
         senderId: m.sender_id,
         receiverId: m.receiver_id,
+        groupId: null,
         body: m.body,
         imageUrl: m.image_id ? `/api/uploads/${m.image_id}` : null,
         status: m.status,
@@ -1759,14 +1931,15 @@ export function createApiRouter(): Router {
     const delivered = isUserOnline(friendId) ? 'delivered' : 'sent';
 
     db.prepare(
-      `INSERT INTO messages (id, sender_id, receiver_id, body, image_id, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO messages (id, sender_id, receiver_id, group_id, body, image_id, status, created_at)
+       VALUES (?, ?, ?, NULL, ?, ?, ?, ?)`
     ).run(id, user.id, friendId, body, imageId, delivered, now);
 
     const message = {
       id,
       senderId: user.id,
       receiverId: friendId,
+      groupId: null,
       body,
       imageUrl: imageId ? `/api/uploads/${imageId}` : null,
       status: delivered,
@@ -1778,6 +1951,277 @@ export function createApiRouter(): Router {
       message,
       senderName: user.display_name || user.phone_e164,
     });
+
+    res.json({ message });
+  });
+
+  const buildChatGroupResponse = (
+    groupRow: {
+      id: string;
+      name: string;
+      creator_id: string;
+      created_at: number;
+      updated_at: number;
+    },
+    viewerId: string
+  ) => {
+    const memberRows = db
+      .prepare(
+        `SELECT u.*
+         FROM chat_group_members gm
+         INNER JOIN users u ON u.id = gm.user_id
+         WHERE gm.group_id = ?
+         ORDER BY CASE WHEN u.id = ? THEN 0 ELSE 1 END, gm.joined_at ASC`
+      )
+      .all(groupRow.id, groupRow.creator_id) as unknown as UserRow[];
+
+    const members = memberRows
+      .filter((m) => m.id === viewerId || !isBlockedBetween(viewerId, m.id))
+      .map((m) => ({
+        ...getPublicUserView(m, m.id === viewerId || areFriends(viewerId, m.id)),
+        lastSeenAt: m.show_online_status ? m.last_seen_at : 0,
+        online: m.show_online_status ? isUserOnline(m.id) : false,
+        showOnlineStatus: Boolean(m.show_online_status),
+      }));
+
+    const lastMsgRow = db
+      .prepare(
+        `SELECT m.id, m.sender_id, m.body, m.image_id, m.created_at,
+                u.display_name AS sender_name, u.phone_e164 AS sender_phone
+         FROM messages m
+         INNER JOIN users u ON u.id = m.sender_id
+         WHERE m.group_id = ?
+         ORDER BY m.created_at DESC
+         LIMIT 1`
+      )
+      .get(groupRow.id) as
+      | {
+          id: string;
+          sender_id: string;
+          body: string;
+          image_id: string | null;
+          created_at: number;
+          sender_name: string;
+          sender_phone: string;
+        }
+      | undefined;
+
+    const lastMessage =
+      lastMsgRow && !isBlockedBetween(viewerId, lastMsgRow.sender_id)
+        ? {
+            id: lastMsgRow.id,
+            senderId: lastMsgRow.sender_id,
+            senderName: lastMsgRow.sender_name || lastMsgRow.sender_phone || 'Member',
+            body: lastMsgRow.body,
+            hasImage: Boolean(lastMsgRow.image_id),
+            createdAt: lastMsgRow.created_at,
+          }
+        : null;
+
+    return {
+      id: groupRow.id,
+      name: groupRow.name,
+      creatorId: groupRow.creator_id,
+      members,
+      lastMessage,
+      lastActivityAt: lastMessage ? lastMessage.createdAt : groupRow.updated_at || groupRow.created_at,
+      createdAt: groupRow.created_at,
+    };
+  };
+
+  router.get('/groups', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const rows = db
+      .prepare(
+        `SELECT g.*
+         FROM chat_groups g
+         INNER JOIN chat_group_members gm ON gm.group_id = g.id
+         WHERE gm.user_id = ?
+         ORDER BY g.updated_at DESC`
+      )
+      .all(user.id) as Array<{
+      id: string;
+      name: string;
+      creator_id: string;
+      created_at: number;
+      updated_at: number;
+    }>;
+
+    res.json({
+      groups: rows.map((g) => buildChatGroupResponse(g, user.id)),
+    });
+  });
+
+  router.post('/groups', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    if (!checkRateLimit(`group-create:${user.id}`, 20, 60 * 60_000)) {
+      res.status(429).json({ error: 'Group creation rate limit reached.' });
+      return;
+    }
+
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 80) : '';
+    const rawMembers = Array.isArray(req.body?.memberIds) ? req.body.memberIds : [];
+    if (!name) {
+      res.status(400).json({ error: 'Group name is required.' });
+      return;
+    }
+
+    const memberIdSet = new Set<string>([user.id]);
+    const checkUserStmt = db.prepare('SELECT id FROM users WHERE id = ?');
+    for (const candidate of rawMembers) {
+      if (typeof candidate !== 'string') continue;
+      const cid = candidate.trim();
+      if (!cid || cid === user.id || isBlockedBetween(user.id, cid)) continue;
+      if (checkUserStmt.get(cid)) {
+        memberIdSet.add(cid);
+      }
+      if (memberIdSet.size >= 50) break;
+    }
+
+    if (memberIdSet.size < 2) {
+      res.status(400).json({ error: 'Select at least one participant to create a group.' });
+      return;
+    }
+
+    const groupId = crypto.randomUUID();
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO chat_groups (id, name, creator_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?)`
+    ).run(groupId, name, user.id, now, now);
+
+    const insertMemberStmt = db.prepare(
+      `INSERT OR IGNORE INTO chat_group_members (group_id, user_id, joined_at) VALUES (?, ?, ?)`
+    );
+    for (const memberId of memberIdSet) {
+      insertMemberStmt.run(groupId, memberId, now);
+    }
+
+    for (const memberId of memberIdSet) {
+      sendToUser(memberId, { type: 'groups:refresh', groupId });
+    }
+
+    const createdRow = db.prepare('SELECT * FROM chat_groups WHERE id = ?').get(groupId) as {
+      id: string;
+      name: string;
+      creator_id: string;
+      created_at: number;
+      updated_at: number;
+    };
+    res.json({ group: buildChatGroupResponse(createdRow, user.id) });
+  });
+
+  router.get('/groups/:groupId/messages', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const groupId = req.params.groupId;
+    const isMember = db
+      .prepare('SELECT 1 FROM chat_group_members WHERE group_id = ? AND user_id = ?')
+      .get(groupId, user.id);
+    if (!isMember) {
+      res.status(403).json({ error: 'You are not a participant in this group.' });
+      return;
+    }
+
+    const rows = db
+      .prepare(
+        `SELECT m.*, u.display_name AS sender_name, u.phone_e164 AS sender_phone, u.avatar_id AS sender_avatar
+         FROM messages m
+         INNER JOIN users u ON u.id = m.sender_id
+         WHERE m.group_id = ?
+         ORDER BY m.created_at ASC
+         LIMIT 250`
+      )
+      .all(groupId) as Array<{
+      id: string;
+      sender_id: string;
+      receiver_id: string;
+      group_id: string;
+      body: string;
+      image_id: string | null;
+      status: string;
+      created_at: number;
+      sender_name: string;
+      sender_phone: string;
+      sender_avatar: string | null;
+    }>;
+
+    res.json({
+      messages: rows
+        .filter((m) => m.sender_id === user.id || !isBlockedBetween(user.id, m.sender_id))
+        .map((m) => ({
+          id: m.id,
+          senderId: m.sender_id,
+          receiverId: m.receiver_id,
+          groupId: m.group_id,
+          senderName: m.sender_name || m.sender_phone || 'Member',
+          senderAvatarUrl: m.sender_avatar ? `/api/uploads/${m.sender_avatar}` : null,
+          body: m.body,
+          imageUrl: m.image_id ? `/api/uploads/${m.image_id}` : null,
+          status: m.status,
+          createdAt: m.created_at,
+        })),
+    });
+  });
+
+  router.post('/groups/:groupId/messages', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const groupId = req.params.groupId;
+    const isMember = db
+      .prepare('SELECT 1 FROM chat_group_members WHERE group_id = ? AND user_id = ?')
+      .get(groupId, user.id);
+    if (!isMember) {
+      res.status(403).json({ error: 'You are not a participant in this group.' });
+      return;
+    }
+
+    const body = typeof req.body?.body === 'string' ? req.body.body.trim().slice(0, 2000) : '';
+    const imageId =
+      typeof req.body?.imageId === 'string' && /^[0-9a-f-]{36}$/i.test(req.body.imageId)
+        ? req.body.imageId
+        : null;
+
+    if (!body && !imageId) {
+      res.status(400).json({ error: 'Message text or image is required.' });
+      return;
+    }
+
+    const id = crypto.randomUUID();
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO messages (id, sender_id, receiver_id, group_id, body, image_id, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'sent', ?)`
+    ).run(id, user.id, user.id, groupId, body, imageId, now);
+
+    db.prepare('UPDATE chat_groups SET updated_at = ? WHERE id = ?').run(now, groupId);
+
+    const senderName = user.display_name || user.phone_e164;
+    const message = {
+      id,
+      senderId: user.id,
+      receiverId: user.id,
+      groupId,
+      senderName,
+      senderAvatarUrl: user.avatar_id ? `/api/uploads/${user.avatar_id}` : null,
+      body,
+      imageUrl: imageId ? `/api/uploads/${imageId}` : null,
+      status: 'delivered',
+      createdAt: now,
+    };
+
+    const members = db
+      .prepare('SELECT user_id FROM chat_group_members WHERE group_id = ? AND user_id != ?')
+      .all(groupId, user.id) as Array<{ user_id: string }>;
+
+    for (const m of members) {
+      if (!isBlockedBetween(user.id, m.user_id)) {
+        sendToUser(m.user_id, {
+          type: 'chat:message',
+          message,
+          senderName,
+          groupId,
+        });
+      }
+    }
 
     res.json({ message });
   });
@@ -1937,17 +2381,20 @@ export function createApiRouter(): Router {
 
   const getStoryConnectedIds = (uid: string): Set<string> => {
     const connected = new Set<string>();
+    const addIfAllowed = (peerId: string | null | undefined) => {
+      if (peerId && peerId !== uid && !isBlockedBetween(uid, peerId)) {
+        connected.add(peerId);
+      }
+    };
+
     const fRows = db
       .prepare(
         `SELECT CASE WHEN user_a = ? THEN user_b ELSE user_a END AS peer_id
          FROM friendships WHERE user_a = ? OR user_b = ?`
       )
       .all(uid, uid, uid) as Array<{ peer_id: string }>;
-    for (const r of fRows) {
-      if (r.peer_id && r.peer_id !== uid && !isBlockedBetween(uid, r.peer_id)) {
-        connected.add(r.peer_id);
-      }
-    }
+    for (const r of fRows) addIfAllowed(r.peer_id);
+
     const sRows = db
       .prepare(
         `SELECT contact_user_id AS peer_id FROM synced_contacts WHERE owner_id = ?
@@ -1955,11 +2402,26 @@ export function createApiRouter(): Router {
          SELECT owner_id AS peer_id FROM synced_contacts WHERE contact_user_id = ?`
       )
       .all(uid, uid) as Array<{ peer_id: string }>;
-    for (const r of sRows) {
-      if (r.peer_id && r.peer_id !== uid && !isBlockedBetween(uid, r.peer_id)) {
-        connected.add(r.peer_id);
-      }
-    }
+    for (const r of sRows) addIfAllowed(r.peer_id);
+
+    const msgPeers = db
+      .prepare(
+        `SELECT DISTINCT CASE WHEN sender_id = ? THEN receiver_id ELSE sender_id END AS peer_id
+         FROM messages
+         WHERE (sender_id = ? OR receiver_id = ?) AND group_id IS NULL`
+      )
+      .all(uid, uid, uid) as Array<{ peer_id: string }>;
+    for (const r of msgPeers) addIfAllowed(r.peer_id);
+
+    const callPeers = db
+      .prepare(
+        `SELECT DISTINCT CASE WHEN caller_id = ? THEN callee_id ELSE caller_id END AS peer_id
+         FROM call_records
+         WHERE caller_id = ? OR callee_id = ?`
+      )
+      .all(uid, uid, uid) as Array<{ peer_id: string }>;
+    for (const r of callPeers) addIfAllowed(r.peer_id);
+
     return connected;
   };
 
@@ -2046,27 +2508,32 @@ export function createApiRouter(): Router {
         { viewed_at: number; has_liked: number } & UserRow
       >;
 
+      const authorDirectIds = getStoryConnectedIds(authorId);
       const list: Array<{
         id: string;
         displayName: string;
         avatarUrl: string | null;
         viewedAt: number;
         liked: boolean;
+        relation: 'friend' | 'friend_of_friend';
       }> = [];
+      const storyNameMaps = getSavedContactNamesByOwner(user.id);
       for (const v of viewerRows) {
         if (isBlockedBetween(authorId, v.id)) continue;
-        const pub = getPublicUserView(v, false);
+        const pub = applySavedNameView(user.id, v, false, storyNameMaps);
         list.push({
           id: pub.id,
           displayName: pub.displayName,
           avatarUrl: pub.avatarUrl,
           viewedAt: Number(v.viewed_at) || 0,
           liked: Boolean(v.has_liked),
+          relation: authorDirectIds.has(v.id) ? 'friend' : 'friend_of_friend',
         });
       }
       return list;
     };
 
+    const authorNameMaps = getSavedContactNamesByOwner(user.id);
     for (const r of rows) {
       const isSelf = r.author_id === user.id;
       const isDirect = directIds.has(r.author_id);
@@ -2106,7 +2573,7 @@ export function createApiRouter(): Router {
         if (!grp) {
           grp = {
             author: {
-              ...getPublicUserView(r, isDirect),
+              ...applySavedNameView(user.id, r, isDirect, authorNameMaps),
               lastSeenAt: r.show_online_status ? r.last_seen_at : 0,
               online: r.show_online_status ? isUserOnline(r.author_id) : false,
               showOnlineStatus: Boolean(r.show_online_status),
@@ -2302,12 +2769,14 @@ export function createApiRouter(): Router {
       { viewed_at: number; has_liked: number } & UserRow
     >;
 
+    const authorDirectIds = getStoryConnectedIds(user.id);
     const viewers: Array<{
       id: string;
       displayName: string;
       avatarUrl: string | null;
       viewedAt: number;
       liked: boolean;
+      relation: 'friend' | 'friend_of_friend';
     }> = [];
     for (const v of viewerRows) {
       if (isBlockedBetween(user.id, v.id)) continue;
@@ -2318,6 +2787,7 @@ export function createApiRouter(): Router {
         avatarUrl: pub.avatarUrl,
         viewedAt: Number(v.viewed_at) || 0,
         liked: Boolean(v.has_liked),
+        relation: authorDirectIds.has(v.id) ? 'friend' : 'friend_of_friend',
       });
     }
 
@@ -2381,6 +2851,11 @@ export function createApiRouter(): Router {
         .prepare('SELECT 1 FROM story_reactions WHERE story_id = ? AND reactor_id = ?')
         .get(story.id, user.id);
       const pub = getPublicUserView(user, false);
+      const viewerRelation: 'friend' | 'friend_of_friend' = getStoryConnectedIds(
+        story.author_id
+      ).has(user.id)
+        ? 'friend'
+        : 'friend_of_friend';
       sendToUser(story.author_id, {
         type: 'story:viewed',
         storyId: story.id,
@@ -2392,6 +2867,7 @@ export function createApiRouter(): Router {
           avatarUrl: pub.avatarUrl,
           viewedAt: now,
           liked: Boolean(existingReaction),
+          relation: viewerRelation,
         },
       });
     }
@@ -2491,6 +2967,283 @@ export function createApiRouter(): Router {
       liked: desiredLiked,
       likeCount,
     });
+  });
+
+  router.get('/stories/:id/likes', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const story = db
+      .prepare('SELECT id, author_id, visibility, expires_at FROM stories WHERE id = ?')
+      .get(req.params.id) as
+      | { id: string; author_id: string; visibility: string; expires_at: number }
+      | undefined;
+
+    if (!story || story.expires_at <= Date.now()) {
+      res.status(404).json({ error: 'Story not found.' });
+      return;
+    }
+
+    if (!canUserAccessStory(user.id, story)) {
+      res.status(403).json({ error: 'Not allowed to view likes for this story.' });
+      return;
+    }
+
+    const rows = db
+      .prepare(
+        `SELECT u.*, sr.reacted_at
+         FROM story_reactions sr
+         INNER JOIN users u ON u.id = sr.reactor_id
+         WHERE sr.story_id = ?
+         ORDER BY sr.reacted_at DESC`
+      )
+      .all(story.id) as unknown as Array<{ reacted_at: number } & UserRow>;
+
+    const viewerDirectIds = getStoryConnectedIds(user.id);
+    const friends: Array<{
+      id: string;
+      displayName: string;
+      avatarUrl: string | null;
+      reactedAt: number;
+      relation: 'friend' | 'friend_of_friend';
+    }> = [];
+    const friendsOfFriends: Array<{
+      id: string;
+      displayName: string;
+      avatarUrl: string | null;
+      reactedAt: number;
+      relation: 'friend' | 'friend_of_friend';
+    }> = [];
+
+    for (const r of rows) {
+      if (r.id !== user.id && isBlockedBetween(user.id, r.id)) continue;
+      if (r.id !== story.author_id && isBlockedBetween(story.author_id, r.id)) continue;
+      const isDirectFriend = r.id === user.id || viewerDirectIds.has(r.id);
+      const pub = getPublicUserView(r, isDirectFriend);
+      const item = {
+        id: pub.id,
+        displayName: pub.displayName,
+        avatarUrl: pub.avatarUrl,
+        reactedAt: Number(r.reacted_at) || 0,
+        relation: (isDirectFriend ? 'friend' : 'friend_of_friend') as
+          | 'friend'
+          | 'friend_of_friend',
+      };
+      if (isDirectFriend) {
+        friends.push(item);
+      } else {
+        friendsOfFriends.push(item);
+      }
+    }
+
+    res.json({
+      storyId: story.id,
+      likeCount: friends.length + friendsOfFriends.length,
+      friends,
+      friendsOfFriends,
+    });
+  });
+
+  router.get('/stories/:id/engagement', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const story = db
+      .prepare('SELECT id, author_id, expires_at FROM stories WHERE id = ?')
+      .get(req.params.id) as { id: string; author_id: string; expires_at: number } | undefined;
+
+    if (!story || story.expires_at <= Date.now()) {
+      res.status(404).json({ error: 'Story not found.' });
+      return;
+    }
+
+    if (story.author_id !== user.id) {
+      res.status(403).json({ error: 'Only the story author can view story engagement analytics.' });
+      return;
+    }
+
+    const rawOffset = Number(req.query.tzOffsetMinutes);
+    const tzOffsetMinutes =
+      Number.isFinite(rawOffset) && Math.abs(rawOffset) <= 840 ? Math.trunc(rawOffset) : 0;
+
+    const HOUR_MS = 3600_000;
+    const now = Date.now();
+    const currentHourStart = Math.floor(now / HOUR_MS) * HOUR_MS;
+    const windowStart = currentHourStart - 23 * HOUR_MS;
+    const windowEnd = currentHourStart + HOUR_MS;
+
+    const formatBucketLabels = (hourStartMs: number): { label: string; shortLabel: string } => {
+      const shifted = new Date(hourStartMs - tzOffsetMinutes * 60_000);
+      const hour24 = shifted.getUTCHours();
+      const suffix = hour24 >= 12 ? 'PM' : 'AM';
+      const hour12 = hour24 % 12 === 0 ? 12 : hour24 % 12;
+      return {
+        label: `${hour12}:00 ${suffix}`,
+        shortLabel: `${hour12}${hour24 >= 12 ? 'p' : 'a'}`,
+      };
+    };
+
+    const makeEmptyBuckets = () =>
+      Array.from({ length: 24 }, (_, idx) => {
+        const hourStart = windowStart + idx * HOUR_MS;
+        const { label, shortLabel } = formatBucketLabels(hourStart);
+        return {
+          hourStart,
+          label,
+          shortLabel,
+          views: 0,
+          likes: 0,
+        };
+      });
+
+    const storyBuckets = makeEmptyBuckets();
+    const allBuckets = makeEmptyBuckets();
+
+    const addToBucket = (
+      buckets: ReturnType<typeof makeEmptyBuckets>,
+      ts: number,
+      field: 'views' | 'likes'
+    ) => {
+      const idx = Math.floor((ts - windowStart) / HOUR_MS);
+      if (idx >= 0 && idx < 24) {
+        buckets[idx][field] += 1;
+      }
+    };
+
+    const allViewRows = db
+      .prepare(
+        `SELECT sv.story_id, sv.viewer_id, sv.viewed_at
+         FROM story_views sv
+         INNER JOIN stories s ON s.id = sv.story_id
+         WHERE s.author_id = ?
+           AND sv.viewer_id != ?
+           AND sv.viewed_at >= ?
+           AND sv.viewed_at < ?`
+      )
+      .all(user.id, user.id, windowStart, windowEnd) as Array<{
+      story_id: string;
+      viewer_id: string;
+      viewed_at: number;
+    }>;
+
+    for (const row of allViewRows) {
+      if (isBlockedBetween(user.id, row.viewer_id)) continue;
+      const ts = Number(row.viewed_at) || 0;
+      addToBucket(allBuckets, ts, 'views');
+      if (row.story_id === story.id) {
+        addToBucket(storyBuckets, ts, 'views');
+      }
+    }
+
+    const allReactionRows = db
+      .prepare(
+        `SELECT sr.story_id, sr.reactor_id, sr.reacted_at
+         FROM story_reactions sr
+         INNER JOIN stories s ON s.id = sr.story_id
+         WHERE s.author_id = ?
+           AND sr.reactor_id != ?
+           AND sr.reacted_at >= ?
+           AND sr.reacted_at < ?`
+      )
+      .all(user.id, user.id, windowStart, windowEnd) as Array<{
+      story_id: string;
+      reactor_id: string;
+      reacted_at: number;
+    }>;
+
+    for (const row of allReactionRows) {
+      if (isBlockedBetween(user.id, row.reactor_id)) continue;
+      const ts = Number(row.reacted_at) || 0;
+      addToBucket(allBuckets, ts, 'likes');
+      if (row.story_id === story.id) {
+        addToBucket(storyBuckets, ts, 'likes');
+      }
+    }
+
+    const summarize = (buckets: ReturnType<typeof makeEmptyBuckets>) => {
+      let totalViews = 0;
+      let totalLikes = 0;
+      let bestScore = 0;
+      let peakHour: string | null = null;
+      for (const b of buckets) {
+        totalViews += b.views;
+        totalLikes += b.likes;
+        const score = b.views + b.likes;
+        if (score > 0 && score >= bestScore) {
+          bestScore = score;
+          peakHour = b.label;
+        }
+      }
+      return { totalViews, totalLikes, peakHour };
+    };
+
+    const storyStats = summarize(storyBuckets);
+    const allStats = summarize(allBuckets);
+
+    res.json({
+      storyId: story.id,
+      windowStart,
+      windowEnd,
+      totalViews: storyStats.totalViews,
+      totalLikes: storyStats.totalLikes,
+      peakHour: storyStats.peakHour,
+      hourly: storyBuckets,
+      allTotalViews: allStats.totalViews,
+      allTotalLikes: allStats.totalLikes,
+      allPeakHour: allStats.peakHour,
+      allHourly: allBuckets,
+    });
+  });
+
+  router.post('/stories/:id/report', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    if (!checkRateLimit(`story-report:${user.id}`, 15, 60 * 60_000)) {
+      res.status(429).json({ error: 'Report rate limit reached. Please try again later.' });
+      return;
+    }
+
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 80) : '';
+    const details =
+      typeof req.body?.details === 'string' ? req.body.details.trim().slice(0, 500) : '';
+
+    if (!reason) {
+      res.status(400).json({ error: 'Please select a reason to report this story.' });
+      return;
+    }
+
+    const story = db
+      .prepare('SELECT id, author_id, visibility, expires_at FROM stories WHERE id = ?')
+      .get(req.params.id) as
+      | { id: string; author_id: string; visibility: string; expires_at: number }
+      | undefined;
+
+    if (!story || story.expires_at <= Date.now()) {
+      res.status(404).json({ error: 'Story not found.' });
+      return;
+    }
+
+    if (story.author_id === user.id) {
+      res.status(400).json({ error: 'You cannot report your own story.' });
+      return;
+    }
+
+    if (!canUserAccessStory(user.id, story)) {
+      res.status(403).json({ error: 'Not allowed to report this story.' });
+      return;
+    }
+
+    const existing = db
+      .prepare('SELECT id FROM reports WHERE reporter_id = ? AND story_id = ?')
+      .get(user.id, story.id) as { id: string } | undefined;
+
+    if (existing) {
+      res.status(409).json({ error: 'You have already reported this story.' });
+      return;
+    }
+
+    const reportId = crypto.randomUUID();
+    db.prepare(
+      `INSERT INTO reports (id, reporter_id, reported_id, story_id, reason, details, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(reportId, user.id, story.author_id, story.id, reason, details, Date.now());
+
+    res.json({ ok: true, reportId, storyId: story.id });
   });
 
   router.delete('/stories/:id', requireAuth, (req: AuthedRequest, res) => {

@@ -115,10 +115,20 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS synced_contacts (
     owner_id TEXT NOT NULL,
     contact_user_id TEXT NOT NULL,
+    saved_name TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
     PRIMARY KEY (owner_id, contact_user_id),
     FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE,
     FOREIGN KEY (contact_user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS saved_phonebook_contacts (
+    owner_id TEXT NOT NULL,
+    phone_e164 TEXT NOT NULL,
+    saved_name TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (owner_id, phone_e164),
+    FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE
   );
 
   CREATE TABLE IF NOT EXISTS messages (
@@ -225,6 +235,24 @@ db.exec(`
     FOREIGN KEY (reactor_id) REFERENCES users(id) ON DELETE CASCADE
   );
 
+  CREATE TABLE IF NOT EXISTS chat_groups (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    creator_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    FOREIGN KEY (creator_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS chat_group_members (
+    group_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    joined_at INTEGER NOT NULL,
+    PRIMARY KEY (group_id, user_id),
+    FOREIGN KEY (group_id) REFERENCES chat_groups(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
   CREATE INDEX IF NOT EXISTS idx_otp_phone ON otp_challenges(phone_e164);
   CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
   CREATE INDEX IF NOT EXISTS idx_fr_to ON friend_requests(to_user_id, status);
@@ -232,9 +260,11 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_calls_caller ON call_records(caller_id, started_at DESC);
   CREATE INDEX IF NOT EXISTS idx_calls_callee ON call_records(callee_id, started_at DESC);
   CREATE INDEX IF NOT EXISTS idx_messages_pair ON messages(sender_id, receiver_id, created_at);
+  CREATE INDEX IF NOT EXISTS idx_group_members_user ON chat_group_members(user_id);
   CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_stories_author_exp ON stories(author_id, expires_at DESC);
   CREATE INDEX IF NOT EXISTS idx_story_reactions_story ON story_reactions(story_id);
+  CREATE INDEX IF NOT EXISTS idx_phonebook_phone ON saved_phonebook_contacts(phone_e164);
 `);
 
 try {
@@ -257,6 +287,35 @@ try {
   }
   if (!storyCols.some((c) => c.name === 'text_size')) {
     db.exec("ALTER TABLE stories ADD COLUMN text_size TEXT NOT NULL DEFAULT 'medium'");
+  }
+} catch {
+  // Ignore migration if already applied
+}
+
+try {
+  const msgCols = db.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>;
+  if (!msgCols.some((c) => c.name === 'group_id')) {
+    db.exec('ALTER TABLE messages ADD COLUMN group_id TEXT');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_messages_group ON messages(group_id, created_at)');
+} catch {
+  // Ignore migration if already applied
+}
+
+try {
+  const reportCols = db.prepare('PRAGMA table_info(reports)').all() as Array<{ name: string }>;
+  if (!reportCols.some((c) => c.name === 'story_id')) {
+    db.exec('ALTER TABLE reports ADD COLUMN story_id TEXT');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_reports_story ON reports(story_id)');
+} catch {
+  // Ignore migration if already applied
+}
+
+try {
+  const syncCols = db.prepare('PRAGMA table_info(synced_contacts)').all() as Array<{ name: string }>;
+  if (!syncCols.some((c) => c.name === 'saved_name')) {
+    db.exec("ALTER TABLE synced_contacts ADD COLUMN saved_name TEXT NOT NULL DEFAULT ''");
   }
 } catch {
   // Ignore migration if already applied
@@ -291,6 +350,14 @@ export function areFriends(userA: string, userB: string): boolean {
     .prepare('SELECT 1 FROM friendships WHERE user_a = ? AND user_b = ?')
     .get(a, b);
   return Boolean(row);
+}
+
+export function isFriendOrSyncedContact(ownerId: string, targetId: string): boolean {
+  if (areFriends(ownerId, targetId)) return true;
+  const synced = db
+    .prepare('SELECT 1 FROM synced_contacts WHERE owner_id = ? AND contact_user_id = ?')
+    .get(ownerId, targetId);
+  return Boolean(synced);
 }
 
 export function isBlockedBetween(userA: string, userB: string): boolean {

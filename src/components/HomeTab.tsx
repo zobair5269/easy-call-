@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
   Check,
-  Loader2,
+  FolderOpen,
   Phone,
   PhoneIncoming,
   PhoneMissed,
@@ -10,13 +10,14 @@ import {
   Plus,
   Search,
   UserPlus,
-  Video,
+  Users,
   X,
 } from 'lucide-react';
 import { translate, type TranslationKeys } from '../i18n/translations';
 import { apiFetch } from '../lib/api';
 import type {
   CallRecordItem,
+  ChatGroup,
   FriendRequestItem,
   HomeFeedItem,
   PublicUser,
@@ -25,13 +26,21 @@ import type {
   StoryItem,
 } from '../types/app';
 import { Avatar } from './Avatar';
+import { FriendsOfFriendsStoriesModal } from './FriendsOfFriendsStoriesModal';
 import { formatLastSeen } from '../lib/formatLastSeen';
 import type { PhotoViewerTarget } from './PhotoViewerModal';
+import {
+  SearchFilterBar,
+  SearchResultsPanel,
+  filterSearchCollections,
+  type SearchFilterCategory,
+} from './SearchFilterView';
 
 interface HomeTabProps {
   selfUser: SelfUser;
   language: string;
   homeFeed: HomeFeedItem[];
+  chatGroups?: ChatGroup[];
   recentCalls: CallRecordItem[];
   friendsList: PublicUser[];
   incomingRequests?: FriendRequestItem[];
@@ -42,8 +51,9 @@ interface HomeTabProps {
   onRespondFriendRequest?: (requestId: string, action: 'accept' | 'reject') => Promise<void> | void;
   onStartCall: (peer: PublicUser, callType: 'audio' | 'video') => void;
   onOpenChat: (peer: PublicUser) => void;
+  onOpenGroupChat?: (group: ChatGroup) => void;
   onOpenStoryCreator: () => void;
-  onOpenStoryViewer: (target: 'self' | string) => void;
+  onOpenStoryViewer: (target: 'self' | string, scope?: 'self' | 'friends' | 'fof') => void;
   onPreviewPhoto: (target: PhotoViewerTarget) => void;
 }
 
@@ -73,6 +83,7 @@ export const HomeTab: React.FC<HomeTabProps> = ({
   selfUser,
   language,
   homeFeed,
+  chatGroups = [],
   recentCalls,
   friendsList,
   incomingRequests = [],
@@ -83,16 +94,19 @@ export const HomeTab: React.FC<HomeTabProps> = ({
   onRespondFriendRequest,
   onStartCall,
   onOpenChat,
+  onOpenGroupChat,
   onOpenStoryCreator,
   onOpenStoryViewer,
   onPreviewPhoto,
 }) => {
   const t = (key: TranslationKeys) => translate(language, key);
   const [query, setQuery] = useState('');
+  const [searchFilter, setSearchFilter] = useState<SearchFilterCategory>('all');
   const [searching, setSearching] = useState(false);
   const [searchResults, setSearchResults] = useState<PublicUser[]>([]);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [respondingId, setRespondingId] = useState<string | null>(null);
+  const [fofFolderOpen, setFofFolderOpen] = useState(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const trimmedQuery = query.trim();
@@ -102,6 +116,7 @@ export const HomeTab: React.FC<HomeTabProps> = ({
       window.setTimeout(() => searchInputRef.current?.focus(), 60);
     } else {
       setQuery('');
+      setSearchFilter('all');
       setSearchResults([]);
       setSearchError(null);
     }
@@ -143,10 +158,25 @@ export const HomeTab: React.FC<HomeTabProps> = ({
     };
   }, [trimmedQuery]);
 
+  const directFriendGroups = useMemo(
+    () => storyGroups.filter((g) => g.relation !== 'friend_of_friend'),
+    [storyGroups]
+  );
+
+  const fofGroups = useMemo(
+    () => storyGroups.filter((g) => g.relation === 'friend_of_friend'),
+    [storyGroups]
+  );
+
+  const fofHasUnviewed = useMemo(
+    () => fofGroups.some((g) => g.hasUnviewed),
+    [fofGroups]
+  );
+
   // Quick-access contact strip combining feed peers (with unread badges) and connected friends
   const quickStripPeers = useMemo(() => {
     const seen = new Set<string>([selfUser.id]);
-    for (const grp of storyGroups) {
+    for (const grp of directFriendGroups) {
       seen.add(grp.author.id);
     }
     const list: Array<{ peer: PublicUser; unreadCount: number }> = [];
@@ -163,7 +193,39 @@ export const HomeTab: React.FC<HomeTabProps> = ({
       }
     }
     return list.slice(0, 14);
-  }, [homeFeed, friendsList, storyGroups, selfUser.id]);
+  }, [homeFeed, friendsList, directFriendGroups, selfUser.id]);
+
+  type CombinedFeedRow =
+    | { kind: 'peer'; sortAt: number; item: HomeFeedItem }
+    | { kind: 'group'; sortAt: number; group: ChatGroup };
+
+  const combinedFeed = useMemo<CombinedFeedRow[]>(() => {
+    const rows: CombinedFeedRow[] = [];
+    for (const item of homeFeed) {
+      rows.push({ kind: 'peer', sortAt: Number(item.lastActivityAt) || 0, item });
+    }
+    for (const group of chatGroups) {
+      rows.push({ kind: 'group', sortAt: Number(group.lastActivityAt) || group.createdAt || 0, group });
+    }
+    rows.sort((a, b) => b.sortAt - a.sortAt);
+    return rows;
+  }, [homeFeed, chatGroups]);
+
+  const filteredSearch = useMemo(
+    () =>
+      filterSearchCollections({
+        query: trimmedQuery,
+        homeFeed,
+        chatGroups,
+        friendsList,
+        remoteResults: searchResults,
+        selfUserId: selfUser.id,
+      }),
+    [trimmedQuery, homeFeed, chatGroups, friendsList, searchResults, selfUser.id]
+  );
+
+  const showFilteredResults =
+    trimmedQuery.length >= 1 || (searchOpen && searchFilter !== 'all');
 
   return (
     <div className="bg-white dark:bg-slate-900 min-h-[calc(100vh-116px)]">
@@ -196,6 +258,7 @@ export const HomeTab: React.FC<HomeTabProps> = ({
               type="button"
               onClick={() => {
                 setQuery('');
+                setSearchFilter('all');
                 onCloseSearch();
               }}
               className="text-sm font-medium text-[#1D8BF1] px-2 py-1 whitespace-nowrap"
@@ -203,6 +266,15 @@ export const HomeTab: React.FC<HomeTabProps> = ({
               {t('close')}
             </button>
           </div>
+          <SearchFilterBar
+            activeFilter={searchFilter}
+            onChangeFilter={setSearchFilter}
+            counts={{
+              recent: filteredSearch.recentItems.length,
+              groups: filteredSearch.groupItems.length,
+              friends: filteredSearch.friendItems.length,
+            }}
+          />
         </div>
       )}
 
@@ -272,76 +344,24 @@ export const HomeTab: React.FC<HomeTabProps> = ({
       )}
 
       {/* Search Results Mode */}
-      {trimmedQuery.length >= 2 ? (
-        <div>
-          {searching ? (
-            <div className="flex items-center justify-center gap-2 py-12 text-sm text-slate-500 dark:text-slate-400">
-              <Loader2 className="h-4 w-4 animate-spin text-[#1D8BF1]" />
-              <span>Searching accounts...</span>
-            </div>
-          ) : searchError ? (
-            <p className="py-10 text-center text-sm text-rose-600 dark:text-rose-400 px-4">
-              {searchError}
-            </p>
-          ) : searchResults.length === 0 ? (
-            <div className="py-12 text-center px-4 space-y-1">
-              <p className="text-sm font-semibold text-slate-800 dark:text-slate-200">
-                No account found for "{trimmedQuery}"
-              </p>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Search by mobile number or registered EASY CALL display name.
-              </p>
-            </div>
-          ) : (
-            <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
-              {searchResults.map((person) => (
-                <div
-                  key={person.id}
-                  className="flex items-center justify-between gap-3 px-4 py-3 hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
-                >
-                  <button
-                    type="button"
-                    onClick={() => onOpenChat(person)}
-                    className="flex flex-1 items-center gap-3 min-w-0 text-start"
-                  >
-                    <Avatar
-                      src={person.avatarUrl}
-                      name={person.displayName || person.phoneE164 || 'User'}
-                      size="md"
-                      verifiedCheck={person.showOnlineStatus && person.online}
-                    />
-                    <div className="min-w-0 flex-1">
-                      <p className="text-[15.5px] font-semibold text-slate-900 dark:text-white truncate">
-                        {person.displayName || person.phoneE164}
-                      </p>
-                      <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                        {person.phoneE164 || person.countryIso}
-                      </p>
-                    </div>
-                  </button>
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => onStartCall(person, 'video')}
-                      aria-label={`${t('videoCall')} ${person.displayName}`}
-                      className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-                    >
-                      <Video className="h-5 w-5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onStartCall(person, 'audio')}
-                      aria-label={`${t('audioCall')} ${person.displayName}`}
-                      className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full text-[#1D8BF1] hover:bg-sky-50 dark:hover:bg-sky-950/40"
-                    >
-                      <Phone className="h-5 w-5 fill-[#1D8BF1]" />
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+      {showFilteredResults ? (
+        <SearchResultsPanel
+          selfUserId={selfUser.id}
+          language={language}
+          query={query}
+          activeFilter={searchFilter}
+          searchingRemote={searching}
+          searchError={searchError}
+          recentItems={filteredSearch.recentItems}
+          groupItems={filteredSearch.groupItems}
+          friendItems={filteredSearch.friendItems}
+          directoryItems={filteredSearch.directoryItems}
+          onOpenChat={onOpenChat}
+          onOpenGroupChat={onOpenGroupChat}
+          onStartCall={onStartCall}
+          videoCallLabel={t('videoCall')}
+          audioCallLabel={t('audioCall')}
+        />
       ) : (
         <>
           {/* Top Horizontal Story & Active Circles Strip */}
@@ -363,48 +383,35 @@ export const HomeTab: React.FC<HomeTabProps> = ({
               </span>
             </button>
 
-            {/* My Story Tile */}
-            <button
-              type="button"
-              onClick={() => {
-                if (myStories.length > 0) {
-                  onOpenStoryViewer('self');
-                } else {
-                  onOpenStoryCreator();
-                }
-              }}
-              className="flex flex-col items-center gap-1.5 w-[62px] shrink-0 group"
-            >
-              <div
-                className={`relative rounded-full ${
-                  myStories.length > 0
-                    ? 'p-[2px] ring-2 ring-[#22C55E] ring-offset-1 dark:ring-offset-slate-900'
-                    : ''
-                }`}
+            {/* Self Story Circle (only shown once the user actually has an active story) */}
+            {myStories.length > 0 && (
+              <button
+                type="button"
+                onClick={() => onOpenStoryViewer('self', 'self')}
+                className="flex flex-col items-center gap-1.5 w-[62px] shrink-0 group"
               >
-                <Avatar
-                  src={selfUser.avatarUrl}
-                  name={selfUser.displayName || selfUser.phoneE164}
-                  size="md"
-                  online={myStories.length === 0 ? true : undefined}
-                />
-                {myStories.length > 0 && (
+                <div className="relative rounded-full p-[2px] ring-2 ring-[#22C55E] ring-offset-1 dark:ring-offset-slate-900">
+                  <Avatar
+                    src={selfUser.avatarUrl}
+                    name={selfUser.displayName || selfUser.phoneE164}
+                    size="md"
+                  />
                   <span className="absolute -top-0.5 -end-0.5 flex h-5 min-w-[20px] items-center justify-center rounded-full bg-[#22C55E] px-1 text-[11px] font-bold text-white border-2 border-white dark:border-slate-900">
                     {myStories.length}
                   </span>
-                )}
-              </div>
-              <span className="text-[11.5px] text-slate-600 dark:text-slate-300 truncate w-full text-center">
-                My Story
-              </span>
-            </button>
+                </div>
+                <span className="text-[11.5px] text-slate-600 dark:text-slate-300 truncate w-full text-center">
+                  {selfUser.displayName || 'You'}
+                </span>
+              </button>
+            )}
 
-            {/* Friend & Friends-of-Friends Story Circles */}
-            {storyGroups.map((group) => (
+            {/* Direct Friend Story Circles (serial order with profile picture) */}
+            {directFriendGroups.map((group) => (
               <button
                 key={`story-${group.author.id}`}
                 type="button"
-                onClick={() => onOpenStoryViewer(group.author.id)}
+                onClick={() => onOpenStoryViewer(group.author.id, 'friends')}
                 className="flex flex-col items-center gap-1.5 w-[62px] shrink-0 group"
               >
                 <div
@@ -428,6 +435,32 @@ export const HomeTab: React.FC<HomeTabProps> = ({
                 </span>
               </button>
             ))}
+
+            {/* Separate Friends of Friends Folder */}
+            {fofGroups.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setFofFolderOpen(true)}
+                aria-label="Friends of Friends stories folder"
+                className="flex flex-col items-center gap-1.5 w-[68px] shrink-0 group"
+              >
+                <div
+                  className={`relative flex h-[50px] w-[50px] items-center justify-center rounded-full bg-sky-50 dark:bg-sky-950/60 text-[#1D8BF1] ${
+                    fofHasUnviewed
+                      ? 'ring-2 ring-[#22C55E] ring-offset-1 dark:ring-offset-slate-900'
+                      : 'ring-2 ring-slate-300 dark:ring-slate-600 ring-offset-1 dark:ring-offset-slate-900'
+                  }`}
+                >
+                  <FolderOpen className="h-5 w-5" />
+                  <span className="absolute -top-0.5 -end-0.5 flex h-5 min-w-[20px] items-center justify-center rounded-full bg-[#1D8BF1] px-1 text-[11px] font-bold text-white border-2 border-white dark:border-slate-900">
+                    {fofGroups.length}
+                  </span>
+                </div>
+                <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300 truncate w-full text-center">
+                  Friends of Friends
+                </span>
+              </button>
+            )}
 
             {/* Connected Contacts / Recent Active Circles */}
             {quickStripPeers.map(({ peer, unreadCount }) => (
@@ -457,8 +490,8 @@ export const HomeTab: React.FC<HomeTabProps> = ({
             ))}
           </div>
 
-          {/* Screenshot 3 Main Call & Chat Feed */}
-          {homeFeed.length === 0 && recentCalls.length === 0 ? (
+          {/* Main Call, Group & Chat Feed */}
+          {combinedFeed.length === 0 && recentCalls.length === 0 ? (
             <div className="py-16 px-6 text-center space-y-2.5">
               <p className="text-base font-semibold text-slate-800 dark:text-slate-200">
                 No calls or chats yet
@@ -467,9 +500,49 @@ export const HomeTab: React.FC<HomeTabProps> = ({
                 Tap the search icon below to find someone by phone number or name, or tap + to add a new contact and start calling or chatting.
               </p>
             </div>
-          ) : homeFeed.length > 0 ? (
+          ) : combinedFeed.length > 0 ? (
             <div className="divide-y divide-slate-100/90 dark:divide-slate-800/70">
-              {homeFeed.map((item) => {
+              {combinedFeed.map((row) => {
+                if (row.kind === 'group') {
+                  const group = row.group;
+                  const lastMsg = group.lastMessage;
+                  return (
+                    <div
+                      key={`group-${group.id}`}
+                      className="flex items-center justify-between gap-2 px-4 py-3 hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onOpenGroupChat?.(group)}
+                        className="flex flex-1 items-center gap-3.5 min-w-0 text-start"
+                      >
+                        <div className="flex h-12 w-12 items-center justify-center rounded-full bg-[#1D8BF1]/15 text-[#1D8BF1] shrink-0">
+                          <Users className="h-5 w-5" />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <p className="text-[15.5px] font-semibold text-slate-900 dark:text-white truncate">
+                              {group.name}
+                            </p>
+                            <span className="text-[12px] text-slate-400 dark:text-slate-500 shrink-0 tabular-nums">
+                              {formatImoTimestamp(group.lastActivityAt)}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 flex items-center justify-between gap-2 text-[13.5px] min-w-0">
+                            <span className="truncate text-slate-500 dark:text-slate-400">
+                              {lastMsg
+                                ? `${lastMsg.senderId === selfUser.id ? 'You' : lastMsg.senderName}: ${
+                                    lastMsg.hasImage && !lastMsg.body ? 'Photo' : lastMsg.body
+                                  }`
+                                : `${group.members.length} participants`}
+                            </span>
+                          </div>
+                        </div>
+                      </button>
+                    </div>
+                  );
+                }
+                const item = row.item;
                 const { peer, lastCall, lastMessage, lastActivityAt, unreadCount } = item;
                 const missedCount = item.missedCount || 0;
                 const callNewer =
@@ -663,6 +736,13 @@ export const HomeTab: React.FC<HomeTabProps> = ({
           )}
         </>
       )}
+
+      <FriendsOfFriendsStoriesModal
+        open={fofFolderOpen}
+        groups={fofGroups}
+        onClose={() => setFofFolderOpen(false)}
+        onSelectAuthor={(authorId) => onOpenStoryViewer(authorId, 'fof')}
+      />
     </div>
   );
 };

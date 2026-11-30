@@ -4,28 +4,33 @@ import {
   Bell,
   Check,
   ChevronRight,
-  Loader2,
   Phone,
   PhoneCall,
   QrCode,
   Search,
   UserPlus,
   Users,
-  Video,
   X,
 } from 'lucide-react';
 import { translate, type TranslationKeys } from '../i18n/translations';
 import { apiFetch } from '../lib/api';
-import type { FriendRequestItem, HomeFeedItem, PublicUser, SelfUser } from '../types/app';
+import type { ChatGroup, FriendRequestItem, HomeFeedItem, PublicUser, SelfUser } from '../types/app';
 import { Avatar } from './Avatar';
 import { formatLastSeen } from '../lib/formatLastSeen';
 import type { PhotoViewerTarget } from './PhotoViewerModal';
+import {
+  SearchFilterBar,
+  SearchResultsPanel,
+  filterSearchCollections,
+  type SearchFilterCategory,
+} from './SearchFilterView';
 
 interface ContactsTabViewProps {
   selfUser: SelfUser;
   language: string;
   friendsList: PublicUser[];
   homeFeed: HomeFeedItem[];
+  chatGroups?: ChatGroup[];
   incomingRequests: FriendRequestItem[];
   unreadNotificationsCount: number;
   missedCallsCount?: number;
@@ -37,6 +42,7 @@ interface ContactsTabViewProps {
   onOpenCallHistory: () => void;
   onOpenNotifications: () => void;
   onOpenChat: (peer: PublicUser) => void;
+  onOpenGroupChat?: (group: ChatGroup) => void;
   onStartCall: (peer: PublicUser, callType: 'audio' | 'video') => void;
   onRespondFriendRequest: (requestId: string, action: 'accept' | 'reject') => Promise<void> | void;
   onPreviewPhoto: (target: PhotoViewerTarget) => void;
@@ -54,6 +60,7 @@ export const ContactsTabView: React.FC<ContactsTabViewProps> = ({
   language,
   friendsList,
   homeFeed,
+  chatGroups = [],
   incomingRequests,
   unreadNotificationsCount,
   missedCallsCount = 0,
@@ -65,6 +72,7 @@ export const ContactsTabView: React.FC<ContactsTabViewProps> = ({
   onOpenCallHistory,
   onOpenNotifications,
   onOpenChat,
+  onOpenGroupChat,
   onStartCall,
   onRespondFriendRequest,
   onPreviewPhoto,
@@ -72,6 +80,7 @@ export const ContactsTabView: React.FC<ContactsTabViewProps> = ({
   const t = (key: TranslationKeys) => translate(language, key);
   const [sortMode, setSortMode] = useState<'name' | 'recent'>('name');
   const [query, setQuery] = useState('');
+  const [searchFilter, setSearchFilter] = useState<SearchFilterCategory>('all');
   const [searching, setSearching] = useState(false);
   const [searchResults, setSearchResults] = useState<PublicUser[]>([]);
   const [respondingId, setRespondingId] = useState<string | null>(null);
@@ -85,6 +94,7 @@ export const ContactsTabView: React.FC<ContactsTabViewProps> = ({
       window.setTimeout(() => searchInputRef.current?.focus(), 60);
     } else {
       setQuery('');
+      setSearchFilter('all');
       setSearchResults([]);
     }
   }, [searchOpen]);
@@ -165,6 +175,22 @@ export const ContactsTabView: React.FC<ContactsTabViewProps> = ({
     }
   };
 
+  const filteredSearch = useMemo(
+    () =>
+      filterSearchCollections({
+        query: trimmedQuery,
+        homeFeed,
+        chatGroups,
+        friendsList,
+        remoteResults: searchResults,
+        selfUserId: selfUser.id,
+      }),
+    [trimmedQuery, homeFeed, chatGroups, friendsList, searchResults, selfUser.id]
+  );
+
+  const showFilteredPanel =
+    trimmedQuery.length >= 1 || (searchOpen && searchFilter !== 'all');
+
   return (
     <div className="relative bg-white dark:bg-slate-900 min-h-[calc(100vh-116px)]">
       {/* Slide-down Search Bar */}
@@ -196,6 +222,7 @@ export const ContactsTabView: React.FC<ContactsTabViewProps> = ({
               type="button"
               onClick={() => {
                 setQuery('');
+                setSearchFilter('all');
                 onCloseSearch();
               }}
               className="text-sm font-medium text-[#1D8BF1] px-2 py-1 whitespace-nowrap"
@@ -203,6 +230,15 @@ export const ContactsTabView: React.FC<ContactsTabViewProps> = ({
               {t('close')}
             </button>
           </div>
+          <SearchFilterBar
+            activeFilter={searchFilter}
+            onChangeFilter={setSearchFilter}
+            counts={{
+              recent: filteredSearch.recentItems.length,
+              groups: filteredSearch.groupItems.length,
+              friends: filteredSearch.friendItems.length,
+            }}
+          />
         </div>
       )}
 
@@ -266,66 +302,25 @@ export const ContactsTabView: React.FC<ContactsTabViewProps> = ({
         </div>
       )}
 
-      {/* Global Search Matches (when searching >= 2 chars) */}
-      {trimmedQuery.length >= 2 && (
-        <div className="border-b-[8px] border-[#F3F4F6] dark:border-slate-950">
-          <div className="px-4 py-2 text-xs font-semibold text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-900/70">
-            {t('searchResults')}
-          </div>
-          {searching ? (
-            <div className="flex items-center justify-center gap-2 py-6 text-sm text-slate-500">
-              <Loader2 className="h-4 w-4 animate-spin text-[#1D8BF1]" />
-              <span>Searching...</span>
-            </div>
-          ) : searchResults.length === 0 ? (
-            <p className="px-4 py-4 text-xs text-slate-500 dark:text-slate-400">
-              No additional EASY CALL accounts matched "{trimmedQuery}".
-            </p>
-          ) : (
-            <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
-              {searchResults.map((person) => (
-                <div
-                  key={person.id}
-                  className="flex items-center justify-between gap-2 px-4 py-2.5 pe-8"
-                >
-                  <button
-                    type="button"
-                    onClick={() => onOpenChat(person)}
-                    className="flex flex-1 items-center gap-3 min-w-0 text-start"
-                  >
-                    <Avatar src={person.avatarUrl} name={person.displayName} size="sm" />
-                    <div className="min-w-0">
-                      <p className="text-[15px] font-medium text-slate-900 dark:text-white truncate">
-                        {person.displayName}
-                      </p>
-                      <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                        {person.phoneE164 || person.countryIso}
-                      </p>
-                    </div>
-                  </button>
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => onStartCall(person, 'video')}
-                      aria-label={t('videoCall')}
-                      className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-full text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
-                    >
-                      <Video className="h-4 w-4" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onStartCall(person, 'audio')}
-                      aria-label={t('audioCall')}
-                      className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-full text-[#1D8BF1] hover:bg-sky-50 dark:hover:bg-sky-950/40"
-                    >
-                      <Phone className="h-5 w-5 fill-[#1D8BF1]" />
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+      {/* Filtered Search Results */}
+      {showFilteredPanel && (
+        <SearchResultsPanel
+          selfUserId={selfUser.id}
+          language={language}
+          query={query}
+          activeFilter={searchFilter}
+          searchingRemote={searching}
+          searchError={null}
+          recentItems={filteredSearch.recentItems}
+          groupItems={filteredSearch.groupItems}
+          friendItems={filteredSearch.friendItems}
+          directoryItems={filteredSearch.directoryItems}
+          onOpenChat={onOpenChat}
+          onOpenGroupChat={onOpenGroupChat}
+          onStartCall={onStartCall}
+          videoCallLabel={t('videoCall')}
+          audioCallLabel={t('audioCall')}
+        />
       )}
 
       {/* Screenshot 1 Top Action Rows */}
@@ -547,6 +542,11 @@ export const ContactsTabView: React.FC<ContactsTabViewProps> = ({
                         }`}
                       >
                         {lastSeenLabel || person.phoneE164 || person.countryIso}
+                        {person.savedName &&
+                        person.profileName &&
+                        person.profileName !== person.savedName
+                          ? ` · ${person.profileName}`
+                          : ''}
                       </p>
                     </button>
                   </div>

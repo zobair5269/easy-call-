@@ -362,6 +362,33 @@ export function saveLocalMessagesForPeer(
   saveLocalHistory(snap);
 }
 
+export function getLocalMessagesForGroup(
+  phoneE164: string,
+  groupId: string
+): ChatMessage[] {
+  if (!phoneE164 || !groupId) return [];
+  const snap = loadLocalHistory(phoneE164);
+  return snap.threads[`group:${groupId}`]?.messages || [];
+}
+
+export function saveLocalMessagesForGroup(
+  phoneE164: string,
+  selfUserId: string,
+  groupId: string,
+  messages: ChatMessage[]
+): void {
+  if (!phoneE164 || !groupId) return;
+  const snap = loadLocalHistory(phoneE164);
+  if (selfUserId) snap.selfUserId = selfUserId;
+  const key = `group:${groupId}`;
+  snap.threads[key] = {
+    peerId: key,
+    peerPhone: '',
+    messages: messages.slice(-200),
+  };
+  saveLocalHistory(snap);
+}
+
 export function buildHistoryRestorePayload(
   snap: LocalHistorySnapshot,
   currentSelfUserId: string
