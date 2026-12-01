@@ -149,6 +149,193 @@ function collectDistFiles(srcDir: string, relPrefix = ''): Array<{ zipName: stri
   return out;
 }
 
+export function prepareApkIndexHtml(indexHtml: string, distDir: string): string {
+  const jsMatch = indexHtml.match(/<script[^>]+type=["']module["'][^>]+src=["'](\/assets\/[^"']+\.js)["'][^>]*>\s*<\/script>/i);
+  const cssMatch = indexHtml.match(/<link[^>]+rel=["']stylesheet["'][^>]+href=["'](\/assets\/[^"']+\.css)["'][^>]*>/i);
+  const entryJs = jsMatch?.[1] || '';
+  if (!entryJs) return indexHtml;
+  const entryCss = cssMatch?.[1] || '';
+
+  let buildId = indexHtml.match(/<meta\s+name=["']easycall-build-id["']\s+content=["']([^"']+)["']/i)?.[1] || '';
+  if (!buildId) {
+    try {
+      const manifestPath = path.join(distDir, 'ota-manifest.json');
+      if (fs.existsSync(manifestPath)) {
+        const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as { buildId?: unknown };
+        if (typeof parsed?.buildId === 'string') buildId = parsed.buildId.trim();
+      }
+    } catch {
+      // Ignore
+    }
+  }
+  if (!buildId) {
+    buildId = `ec-${crypto.createHash('sha256').update(indexHtml).digest('hex').slice(0, 16)}`;
+  }
+
+  let nextHtml = indexHtml
+    .replace(/<script[^>]+type=["']module["'][^>]+src=["']\/assets\/[^"']+\.js["'][^>]*>\s*<\/script>\s*/gi, '')
+    .replace(/<link[^>]+rel=["']stylesheet["'][^>]+href=["']\/assets\/[^"']+\.css["'][^>]*>\s*/gi, '');
+
+  const bootstrapScript = `
+    <script>
+      (function () {
+        var EMBEDDED_ID = ${JSON.stringify(buildId)};
+        var EMBEDDED_JS = ${JSON.stringify(entryJs)};
+        var EMBEDDED_CSS = ${JSON.stringify(entryCss)};
+        var loaded = false;
+
+        function loadCss(href) {
+          if (!href) return;
+          var link = document.createElement('link');
+          link.rel = 'stylesheet';
+          link.href = href;
+          document.head.appendChild(link);
+        }
+
+        function clearSavedOta() {
+          try {
+            var req = indexedDB.open('easycall_ota_db', 1);
+            req.onsuccess = function () {
+              try {
+                var db = req.result;
+                if (db.objectStoreNames.contains('bundles')) {
+                  var tx = db.transaction('bundles', 'readwrite');
+                  tx.objectStore('bundles').delete('active');
+                  tx.oncomplete = function () { db.close(); };
+                  tx.onerror = function () { db.close(); };
+                } else {
+                  db.close();
+                }
+              } catch (_) {}
+            };
+          } catch (_) {}
+        }
+
+        function loadFallback(clearCorrupt) {
+          if (loaded) return;
+          loaded = true;
+          try { window.__EASYCALL_ACTIVE_BUILD_ID__ = EMBEDDED_ID; } catch (_) {}
+          try { window.__EASYCALL_EMBEDDED_BUILD_ID__ = EMBEDDED_ID; } catch (_) {}
+          if (clearCorrupt) clearSavedOta();
+          loadCss(EMBEDDED_CSS);
+          var s = document.createElement('script');
+          s.type = 'module';
+          s.src = EMBEDDED_JS;
+          document.head.appendChild(s);
+        }
+
+        function loadOtaRecord(rec) {
+          if (
+            !rec ||
+            typeof rec.buildId !== 'string' ||
+            !rec.buildId ||
+            typeof rec.jsText !== 'string' ||
+            !rec.jsText ||
+            rec.embeddedBuildId !== EMBEDDED_ID ||
+            rec.buildId === EMBEDDED_ID
+          ) {
+            if (rec && rec.embeddedBuildId !== EMBEDDED_ID) clearSavedOta();
+            loadFallback(false);
+            return;
+          }
+          try {
+            var settled = false;
+            window.__EASYCALL_ACTIVE_BUILD_ID__ = rec.buildId;
+            window.__EASYCALL_EMBEDDED_BUILD_ID__ = EMBEDDED_ID;
+            if (typeof rec.cssText === 'string' && rec.cssText) {
+              var st = document.createElement('style');
+              st.setAttribute('data-easycall-ota', rec.buildId);
+              st.textContent = rec.cssText;
+              document.head.appendChild(st);
+            } else {
+              loadCss(EMBEDDED_CSS);
+            }
+            var blob = new Blob([rec.jsText], { type: 'application/javascript' });
+            var blobUrl = URL.createObjectURL(blob);
+            var s = document.createElement('script');
+            s.type = 'module';
+            s.src = blobUrl;
+            s.onload = function () {
+              settled = true;
+              loaded = true;
+              setTimeout(function () {
+                try { URL.revokeObjectURL(blobUrl); } catch (_) {}
+              }, 5000);
+            };
+            s.onerror = function () {
+              if (!settled) loadFallback(true);
+            };
+            document.head.appendChild(s);
+            setTimeout(function () {
+              var rootEl = document.getElementById('root');
+              if (rootEl && rootEl.childElementCount === 0) {
+                loaded = false;
+                loadFallback(true);
+              }
+            }, 5000);
+          } catch (_) {
+            loadFallback(true);
+          }
+        }
+
+        try {
+          window.__EASYCALL_EMBEDDED_BUILD_ID__ = EMBEDDED_ID;
+          if (typeof indexedDB === 'undefined') {
+            loadFallback(false);
+            return;
+          }
+          var timer = setTimeout(function () { loadFallback(false); }, 900);
+          var req = indexedDB.open('easycall_ota_db', 1);
+          req.onupgradeneeded = function () {
+            try {
+              if (!req.result.objectStoreNames.contains('bundles')) {
+                req.result.createObjectStore('bundles');
+              }
+            } catch (_) {}
+          };
+          req.onerror = function () {
+            clearTimeout(timer);
+            loadFallback(false);
+          };
+          req.onsuccess = function () {
+            try {
+              var db = req.result;
+              if (!db.objectStoreNames.contains('bundles')) {
+                clearTimeout(timer);
+                db.close();
+                loadFallback(false);
+                return;
+              }
+              var tx = db.transaction('bundles', 'readonly');
+              var getReq = tx.objectStore('bundles').get('active');
+              getReq.onsuccess = function () {
+                clearTimeout(timer);
+                var val = getReq.result;
+                db.close();
+                if (!loaded) loadOtaRecord(val);
+              };
+              getReq.onerror = function () {
+                clearTimeout(timer);
+                db.close();
+                loadFallback(false);
+              };
+            } catch (_) {
+              clearTimeout(timer);
+              loadFallback(false);
+            }
+          };
+        } catch (_) {
+          loadFallback(false);
+        }
+      })();
+    </script>`;
+
+  if (nextHtml.includes('</body>')) {
+    return nextHtml.replace('</body>', `${bootstrapScript}\n  </body>`);
+  }
+  return `${nextHtml}\n${bootstrapScript}`;
+}
+
 function shouldStoreUncompressed(zipName: string): boolean {
   const lower = zipName.toLowerCase();
   return (
@@ -416,6 +603,9 @@ export async function repackagePrebuiltApk(opts: {
       wwwEntries.push(
         makeZipEntry(file.zipName, Buffer.from(JSON.stringify({ serverUrl: cleanServerUrl }), 'utf8'))
       );
+    } else if (file.zipName === 'assets/www/index.html') {
+      const apkHtml = prepareApkIndexHtml(file.data.toString('utf8'), distDir);
+      wwwEntries.push(makeZipEntry(file.zipName, Buffer.from(apkHtml, 'utf8')));
     } else {
       wwwEntries.push(makeZipEntry(file.zipName, file.data));
     }

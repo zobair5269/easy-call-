@@ -6,7 +6,8 @@ import {
   verifySignedSessionToken,
 } from './security.ts';
 
-const SLIDING_RENEW_THRESHOLD_MS = SESSION_TTL_MS - 60 * 60 * 1000;
+const TOKEN_REFRESH_INTERVAL_MS = 12 * 60 * 60 * 1000;
+const SLIDING_RENEW_THRESHOLD_MS = SESSION_TTL_MS - TOKEN_REFRESH_INTERVAL_MS;
 
 export function createPersistentSession(
   user: UserRow,
@@ -28,7 +29,12 @@ export function createPersistentSession(
 export function resolveOrRestoreSessionUser(
   rawToken: string | null | undefined,
   userAgent = ''
-): { user: UserRow; expiresAt: number } | null {
+): {
+  user: UserRow;
+  expiresAt: number;
+  refreshedToken?: string;
+  accountDeleted?: false;
+} | { accountDeleted: true } | null {
   if (!rawToken || typeof rawToken !== 'string') return null;
   const trimmed = rawToken.trim();
   if (!trimmed) return null;
@@ -36,10 +42,30 @@ export function resolveOrRestoreSessionUser(
   const now = Date.now();
   const tokenHash = hashWithServerSecret(trimmed);
 
+  const payload = verifySignedSessionToken(trimmed);
+  if (payload) {
+    const deleted = db
+      .prepare('SELECT 1 FROM deleted_users WHERE user_id = ?')
+      .get(payload.uid);
+    if (deleted) return { accountDeleted: true };
+  }
+
   const revoked = db
     .prepare('SELECT 1 FROM revoked_tokens WHERE token_hash = ?')
     .get(tokenHash);
   if (revoked) return null;
+
+  const maybeIssueFreshSignedToken = (user: UserRow): string | undefined => {
+    const currentDisplay = (user.display_name || '').slice(0, 60);
+    const needsRefresh =
+      !payload ||
+      now - payload.iat >= TOKEN_REFRESH_INTERVAL_MS ||
+      payload.dn !== currentDisplay ||
+      payload.qt !== user.qr_token;
+    if (!needsRefresh) return undefined;
+    const { rawToken: fresh } = createPersistentSession(user, userAgent);
+    return fresh;
+  };
 
   const existing = db
     .prepare('SELECT user_id, expires_at FROM sessions WHERE token_hash = ?')
@@ -49,6 +75,11 @@ export function resolveOrRestoreSessionUser(
     if (existing.expires_at <= now) {
       return null;
     }
+    const deletedExisting = db
+      .prepare('SELECT 1 FROM deleted_users WHERE user_id = ?')
+      .get(existing.user_id);
+    if (deletedExisting) return { accountDeleted: true };
+
     const user = db.prepare('SELECT * FROM users WHERE id = ?').get(existing.user_id) as
       | UserRow
       | undefined;
@@ -62,17 +93,12 @@ export function resolveOrRestoreSessionUser(
         tokenHash
       );
     }
-    return { user, expiresAt };
+    const refreshedToken = maybeIssueFreshSignedToken(user);
+    return { user, expiresAt, refreshedToken };
   }
 
-  // Fallback for signed tokens when session store was reset across container restarts
-  const payload = verifySignedSessionToken(trimmed);
+  // Fallback for signed tokens when session store was reset across container restarts / updates
   if (!payload) return null;
-
-  const deleted = db
-    .prepare('SELECT 1 FROM deleted_users WHERE user_id = ?')
-    .get(payload.uid);
-  if (deleted) return null;
 
   let user = db
     .prepare('SELECT * FROM users WHERE id = ? OR phone_e164 = ? LIMIT 1')
@@ -106,7 +132,8 @@ export function resolveOrRestoreSessionUser(
      VALUES (?, ?, ?, ?, ?)`
   ).run(tokenHash, user.id, expiresAt, now, userAgent.slice(0, 200));
 
-  return { user, expiresAt };
+  const refreshedToken = maybeIssueFreshSignedToken(user);
+  return { user, expiresAt, refreshedToken };
 }
 
 export function revokeSessionToken(rawToken: string | null | undefined): void {

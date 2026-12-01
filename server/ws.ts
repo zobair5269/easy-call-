@@ -172,7 +172,7 @@ function broadcastPresenceToFriends(userId: string, online: boolean) {
 
 function authenticateToken(rawToken: string | null): string | null {
   const resolved = resolveOrRestoreSessionUser(rawToken);
-  return resolved ? resolved.user.id : null;
+  return resolved && 'user' in resolved ? resolved.user.id : null;
 }
 
 function parseCookieToken(cookieHeader: string | undefined): string | null {

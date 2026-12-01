@@ -5,6 +5,9 @@ interface EasyCallNativeApi {
   saveHistorySnapshot?: (phoneKey: string, json: string) => void;
   getHistorySnapshot?: (phoneKey: string) => string;
   clearHistorySnapshot?: (phoneKey: string) => void;
+  saveSelfProfile?: (json: string) => void;
+  getSelfProfile?: () => string;
+  clearSelfProfile?: () => void;
   stopRinging?: () => void;
   setCallAudioMode?: (inCall: boolean, speakerOn: boolean) => void;
   setSpeakerphone?: (speakerOn: boolean) => void;
@@ -67,6 +70,30 @@ export function getNativeHistorySnapshot(phoneKey: string): string {
 export function clearNativeHistorySnapshot(phoneKey: string): void {
   try {
     window.EasyCallNative?.clearHistorySnapshot?.(phoneKey);
+  } catch {
+    // Ignore when running outside APK
+  }
+}
+
+export function saveNativeSelfProfile(json: string): void {
+  try {
+    window.EasyCallNative?.saveSelfProfile?.(json);
+  } catch {
+    // Ignore when running outside APK
+  }
+}
+
+export function getNativeSelfProfile(): string {
+  try {
+    return window.EasyCallNative?.getSelfProfile?.() || '';
+  } catch {
+    return '';
+  }
+}
+
+export function clearNativeSelfProfile(): void {
+  try {
+    window.EasyCallNative?.clearSelfProfile?.();
   } catch {
     // Ignore when running outside APK
   }

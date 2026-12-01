@@ -62,7 +62,8 @@ export function verifyPin(pin: string, stored: string): boolean {
   return crypto.timingSafeEqual(actualBuf, expectedBuf);
 }
 
-export const SESSION_TTL_MS = 180 * 24 * 60 * 60 * 1000;
+export const SESSION_TTL_MS = 10 * 365 * 24 * 60 * 60 * 1000;
+export const COOKIE_MAX_AGE_MS = 400 * 24 * 60 * 60 * 1000;
 
 export interface SignedSessionPayload {
   uid: string;

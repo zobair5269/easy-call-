@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { prepareApkIndexHtml } from './apkRepackager.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -294,6 +295,11 @@ export async function compileDirectAndroidApk(
 
     // 2. Copy compiled dist/ web app directly into APK assets/www/
     copyDistForApk(distDir, wwwDir);
+    const wwwIndexPath = path.join(wwwDir, 'index.html');
+    if (fs.existsSync(wwwIndexPath)) {
+      const preparedHtml = prepareApkIndexHtml(fs.readFileSync(wwwIndexPath, 'utf8'), distDir);
+      fs.writeFileSync(wwwIndexPath, preparedHtml, 'utf8');
+    }
     fs.writeFileSync(
       path.join(wwwDir, 'easycall-config.json'),
       JSON.stringify({ serverUrl: targetUrl }),
@@ -645,14 +651,13 @@ public class EasyCallService extends Service {
 
                 int code = conn.getResponseCode();
                 if (code == 401) {
-                    String sessionHeader = conn.getHeaderField("X-EasyCall-Session");
-                    if ("invalid".equalsIgnoreCase(sessionHeader)) {
-                        prefs.edit().remove("authToken").apply();
-                        running = false;
-                        stopSelf();
-                        return;
+                    String accountHeader = conn.getHeaderField("X-EasyCall-Account");
+                    if ("deleted".equalsIgnoreCase(accountHeader)) {
+                        prefs.edit().remove("authToken").remove("userId").commit();
                     }
-                    throw new RuntimeException("Transient HTTP 401");
+                    running = false;
+                    stopSelf();
+                    return;
                 }
                 if (code != 200) {
                     throw new RuntimeException("HTTP " + code);
@@ -1823,7 +1828,20 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         EasyCallService.isAppForeground = false;
+        try {
+            CookieManager.getInstance().flush();
+        } catch (Throwable ignored) {
+        }
         super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        try {
+            CookieManager.getInstance().flush();
+        } catch (Throwable ignored) {
+        }
+        super.onStop();
     }
 
     @Override
@@ -1876,7 +1894,12 @@ public class MainActivity extends Activity {
                 if (userId != null && !userId.trim().isEmpty()) {
                     editor.putString("userId", userId.trim());
                 }
-                editor.apply();
+                editor.commit();
+
+                try {
+                    CookieManager.getInstance().flush();
+                } catch (Throwable ignored) {
+                }
 
                 String activeToken = prefs.getString("authToken", "");
                 if (activeToken != null && !activeToken.trim().isEmpty()) {
@@ -1915,8 +1938,42 @@ public class MainActivity extends Activity {
         public void clearSessionAuth() {
             try {
                 SharedPreferences prefs = getSharedPreferences(EasyCallService.PREFS_NAME, MODE_PRIVATE);
-                prefs.edit().remove("authToken").remove("userId").apply();
+                prefs.edit().remove("authToken").remove("userId").commit();
+                try {
+                    CookieManager.getInstance().flush();
+                } catch (Throwable ignored) {
+                }
                 stopService(new Intent(MainActivity.this, EasyCallService.class));
+            } catch (Throwable ignored) {
+            }
+        }
+
+        @JavascriptInterface
+        public void saveSelfProfile(final String json) {
+            try {
+                if (json == null || json.trim().isEmpty()) return;
+                SharedPreferences prefs = getSharedPreferences("easycall_history_store", MODE_PRIVATE);
+                prefs.edit().putString("self_profile_v1", json).commit();
+            } catch (Throwable ignored) {
+            }
+        }
+
+        @JavascriptInterface
+        public String getSelfProfile() {
+            try {
+                SharedPreferences prefs = getSharedPreferences("easycall_history_store", MODE_PRIVATE);
+                String val = prefs.getString("self_profile_v1", "");
+                return val != null ? val : "";
+            } catch (Throwable ignored) {
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public void clearSelfProfile() {
+            try {
+                SharedPreferences prefs = getSharedPreferences("easycall_history_store", MODE_PRIVATE);
+                prefs.edit().remove("self_profile_v1").commit();
             } catch (Throwable ignored) {
             }
         }
@@ -1927,7 +1984,7 @@ public class MainActivity extends Activity {
                 if (phoneKey == null || phoneKey.trim().isEmpty() || json == null) return;
                 String safeKey = "hist_" + phoneKey.trim().replaceAll("[^0-9+]", "");
                 SharedPreferences prefs = getSharedPreferences("easycall_history_store", MODE_PRIVATE);
-                prefs.edit().putString(safeKey, json).apply();
+                prefs.edit().putString(safeKey, json).commit();
             } catch (Throwable ignored) {
             }
         }
@@ -1951,7 +2008,7 @@ public class MainActivity extends Activity {
                 if (phoneKey == null || phoneKey.trim().isEmpty()) return;
                 String safeKey = "hist_" + phoneKey.trim().replaceAll("[^0-9+]", "");
                 SharedPreferences prefs = getSharedPreferences("easycall_history_store", MODE_PRIVATE);
-                prefs.edit().remove(safeKey).apply();
+                prefs.edit().remove(safeKey).commit();
             } catch (Throwable ignored) {
             }
         }

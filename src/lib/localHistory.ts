@@ -1,8 +1,11 @@
 import type { CallRecordItem, ChatMessage, HomeFeedItem, PublicUser, SelfUser } from '../types/app';
 import {
   clearNativeHistorySnapshot,
+  clearNativeSelfProfile,
   getNativeHistorySnapshot,
+  getNativeSelfProfile,
   saveNativeHistorySnapshot,
+  saveNativeSelfProfile,
 } from './nativeBridge';
 
 const STORAGE_PREFIX = 'easycall_history_v1:';
@@ -11,10 +14,17 @@ const SELF_PROFILE_KEY = 'easycall_self_profile_v1';
 
 export function loadCachedSelfProfile(): SelfUser | null {
   try {
-    const raw = window.localStorage.getItem(SELF_PROFILE_KEY);
+    const raw = window.localStorage.getItem(SELF_PROFILE_KEY) || getNativeSelfProfile();
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<SelfUser>;
     if (typeof parsed?.id === 'string' && typeof parsed?.phoneE164 === 'string' && parsed.id && parsed.phoneE164) {
+      try {
+        if (!window.localStorage.getItem(SELF_PROFILE_KEY)) {
+          window.localStorage.setItem(SELF_PROFILE_KEY, raw);
+        }
+      } catch {
+        // Ignore storage errors
+      }
       return parsed as SelfUser;
     }
     return null;
@@ -24,11 +34,13 @@ export function loadCachedSelfProfile(): SelfUser | null {
 }
 
 export function saveCachedSelfProfile(user: SelfUser): void {
+  const json = JSON.stringify(user);
   try {
-    window.localStorage.setItem(SELF_PROFILE_KEY, JSON.stringify(user));
+    window.localStorage.setItem(SELF_PROFILE_KEY, json);
   } catch {
     // Ignore storage errors
   }
+  saveNativeSelfProfile(json);
 }
 
 export function clearCachedSelfProfile(): void {
@@ -37,6 +49,7 @@ export function clearCachedSelfProfile(): void {
   } catch {
     // Ignore storage errors
   }
+  clearNativeSelfProfile();
 }
 
 export interface StoredThread {

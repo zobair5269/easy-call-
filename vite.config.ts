@@ -1,5 +1,6 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import crypto from 'node:crypto';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
@@ -10,6 +11,55 @@ export default defineConfig(() => {
     plugins: [
       react(),
       tailwindcss(),
+      {
+        name: 'easycall-ota-manifest',
+        apply: 'build',
+        writeBundle() {
+          const distDir = path.resolve(import.meta.dirname, 'dist');
+          const indexPath = path.join(distDir, 'index.html');
+          if (!fs.existsSync(indexPath)) return;
+          const html = fs.readFileSync(indexPath, 'utf8');
+          const jsMatch = html.match(/<script[^>]+src=["'](\/assets\/[^"']+\.js)["']/i);
+          const cssMatch = html.match(/<link[^>]+href=["'](\/assets\/[^"']+\.css)["']/i);
+          const entryJs = jsMatch?.[1] || '';
+          const entryCss = cssMatch?.[1] || '';
+          if (!entryJs) return;
+
+          const assetsDir = path.join(distDir, 'assets');
+          const hasher = crypto.createHash('sha256');
+          if (fs.existsSync(assetsDir)) {
+            const files = fs
+              .readdirSync(assetsDir)
+              .filter((f) => f.endsWith('.js') || f.endsWith('.css'))
+              .sort();
+            for (const f of files) {
+              hasher.update(f).update(':');
+              hasher.update(fs.readFileSync(path.join(assetsDir, f)));
+              hasher.update('\n');
+            }
+          }
+          const buildId = `ec-${hasher.digest('hex').slice(0, 16)}`;
+
+          if (!html.includes('name="easycall-build-id"')) {
+            const updatedHtml = html.replace(
+              '</head>',
+              `  <meta name="easycall-build-id" content="${buildId}" />\n  </head>`
+            );
+            fs.writeFileSync(indexPath, updatedHtml, 'utf8');
+          }
+
+          fs.writeFileSync(
+            path.join(distDir, 'ota-manifest.json'),
+            JSON.stringify({
+              buildId,
+              builtAt: Date.now(),
+              entryJs,
+              entryCss: entryCss || null,
+            }),
+            'utf8'
+          );
+        },
+      },
       VitePWA({
         registerType: 'autoUpdate',
         includeAssets: ['favicon.png', 'easycall-logo.png', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
@@ -46,11 +96,12 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,jpg,wav}'],
+          globIgnores: ['ota-manifest.json'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           cleanupOutdatedCaches: true,
           skipWaiting: true,
           clientsClaim: true,
-          navigateFallbackDenylist: [/^\/api\//, /^\/ws/, /^\/easycall-config\.json$/],
+          navigateFallbackDenylist: [/^\/api\//, /^\/ws/, /^\/easycall-config\.json$/, /^\/ota-manifest\.json$/],
         },
         devOptions: {
           enabled: false,

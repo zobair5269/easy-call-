@@ -28,7 +28,7 @@ import {
   X,
 } from 'lucide-react';
 import { SUPPORTED_LANGUAGES, translate, type TranslationKeys } from '../i18n/translations';
-import { apiFetch, fileToCompressedDataUrl } from '../lib/api';
+import { apiFetch, fileToCompressedDataUrl, setAuthToken } from '../lib/api';
 import {
   getSelectedRingtoneId,
   ringtone,
@@ -174,10 +174,13 @@ export const ProfileSettingsTab: React.FC<ProfileSettingsTabProps> = ({
     setError(null);
     setSavedFlag(false);
     try {
-      const res = await apiFetch<{ user: SelfUser }>('/api/users/me', {
+      const res = await apiFetch<{ user: SelfUser; token?: string }>('/api/users/me', {
         method: 'PATCH',
         body: JSON.stringify(patch),
       });
+      if (res.token) {
+        setAuthToken(res.token);
+      }
       onUserUpdated(res.user);
       setRecoveryPin('');
       setSavedFlag(true);

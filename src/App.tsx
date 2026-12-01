@@ -27,9 +27,15 @@ import { ProfileSettingsTab } from './components/ProfileSettingsTab';
 import { QrModal } from './components/QrModal';
 import { StoryCreatorModal } from './components/StoryCreatorModal';
 import { StoryViewerModal } from './components/StoryViewerModal';
+import { UpdateNotificationBanner } from './components/UpdateNotificationBanner';
 import { WelcomeAuth } from './components/WelcomeAuth';
 import { getLanguageMeta, translate, type TranslationKeys } from './i18n/translations';
 import { ApiRequestError, apiFetch, buildWsUrl, getAuthToken, initApiConfig, resolveApiUrl, setAuthToken } from './lib/api';
+import {
+  applyLiveOtaUpdate,
+  checkForLiveOtaUpdate,
+  dismissOtaUpdateForSession,
+} from './lib/otaUpdate';
 import {
   clearNativeSessionAuth,
   consumeNativePendingAcceptCallId,
@@ -115,6 +121,10 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
   const [sessionReconnectError, setSessionReconnectError] = useState<string | null>(null);
   const [user, setUser] = useState<SelfUser | null>(() => loadCachedSelfProfile());
   const [isAdminEligible, setIsAdminEligible] = useState(false);
+  const [pendingUpdateBuildId, setPendingUpdateBuildId] = useState<string | null>(null);
+  const [applyingOtaUpdate, setApplyingOtaUpdate] = useState(false);
+  const [otaUpdateError, setOtaUpdateError] = useState<string | null>(null);
+  const lastOtaCheckAtRef = useRef<number>(0);
   const [language, setLanguage] = useState<string>('en');
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
@@ -263,6 +273,62 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     };
   }, []);
 
+  // Silent background check for newly deployed OTA updates on app launch & resume
+  useEffect(() => {
+    let cancelled = false;
+    const runOtaCheck = async (force = false) => {
+      if (applyingOtaUpdate) return;
+      const now = Date.now();
+      if (!force && now - lastOtaCheckAtRef.current < 60_000) return;
+      lastOtaCheckAtRef.current = now;
+      const result = await checkForLiveOtaUpdate();
+      if (!cancelled) {
+        if (result.available && result.buildId) {
+          setPendingUpdateBuildId(result.buildId);
+          setOtaUpdateError(null);
+        } else {
+          setPendingUpdateBuildId(null);
+        }
+      }
+    };
+
+    void runOtaCheck(true);
+
+    const onResumeCheck = () => {
+      if (document.visibilityState === 'hidden') return;
+      void runOtaCheck(false);
+    };
+    window.addEventListener('easycall:resume', onResumeCheck);
+    window.addEventListener('visibilitychange', onResumeCheck);
+    window.addEventListener('online', onResumeCheck);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('easycall:resume', onResumeCheck);
+      window.removeEventListener('visibilitychange', onResumeCheck);
+      window.removeEventListener('online', onResumeCheck);
+    };
+  }, [applyingOtaUpdate]);
+
+  const handleApplyOtaUpdate = useCallback(async () => {
+    if (!pendingUpdateBuildId || applyingOtaUpdate) return;
+    setApplyingOtaUpdate(true);
+    setOtaUpdateError(null);
+    try {
+      await applyLiveOtaUpdate(pendingUpdateBuildId);
+    } catch (err) {
+      setApplyingOtaUpdate(false);
+      setOtaUpdateError(err instanceof Error ? err.message : 'Update failed. Please retry.');
+    }
+  }, [pendingUpdateBuildId, applyingOtaUpdate]);
+
+  const handleDismissOtaUpdate = useCallback(() => {
+    if (pendingUpdateBuildId) {
+      dismissOtaUpdateForSession(pendingUpdateBuildId);
+    }
+    setPendingUpdateBuildId(null);
+    setOtaUpdateError(null);
+  }, [pendingUpdateBuildId]);
+
   useEffect(() => {
     if (wsConnected) {
       setIsOnline(true);
@@ -296,18 +362,22 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     try {
       const hasCached = Boolean(loadCachedSelfProfile());
       const res = await apiFetch<{ user: SelfUser; token?: string }>('/api/users/me', {
-        maxRetries: hasCached ? 1 : 2,
-        timeoutMs: 8000,
+        maxRetries: hasCached ? 2 : 3,
+        timeoutMs: 9000,
       });
+      const resolvedTok = res.token || getAuthToken();
       if (res.token) {
         setAuthToken(res.token);
+      }
+      if (resolvedTok) {
+        syncNativeSessionAuth(resolveApiUrl(''), resolvedTok, res.user.id);
       }
       saveCachedSelfProfile(res.user);
       setSessionReconnectError(null);
       setUser(res.user);
       setLanguage('en');
     } catch (err) {
-      if (err instanceof ApiRequestError && err.sessionInvalid) {
+      if (err instanceof ApiRequestError && (err.accountDeleted || err.sessionInvalid)) {
         clearCachedSelfProfile();
         clearNativeSessionAuth();
         setAuthToken(null);
@@ -575,26 +645,47 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       if (localSnap.friendsList.length > 0) setFriendsList(localSnap.friendsList);
       if (localSnap.calls.length > 0) setCalls(localSnap.calls);
 
-      // Fetch live data immediately without blocking UI on backup restore
-      void refreshAllData();
+      let cancelled = false;
+      let contactsTimer: number | null = null;
+      setNativeRingtone(getSelectedRingtoneId());
 
-      if (historyRestoredPhoneRef.current !== user.phoneE164) {
-        historyRestoredPhoneRef.current = user.phoneE164;
-        const hasLocalData =
-          localSnap.calls.length > 0 ||
-          Object.keys(localSnap.threads).length > 0 ||
-          localSnap.friendsList.length > 0 ||
-          localSnap.homeFeed.length > 0;
-        if (hasLocalData) {
+      void (async () => {
+        await initApiConfig();
+        if (cancelled) return;
+
+        const activeTok = getAuthToken();
+        if (activeTok) {
+          syncNativeSessionAuth(resolveApiUrl(''), activeTok, user.id);
+        }
+
+        // Fetch live data without blocking UI on backup restore
+        void refreshAllData();
+
+        if (historyRestoredPhoneRef.current !== user.phoneE164) {
+          historyRestoredPhoneRef.current = user.phoneE164;
+          const hasLocalData =
+            localSnap.calls.length > 0 ||
+            Object.keys(localSnap.threads).length > 0 ||
+            localSnap.friendsList.length > 0 ||
+            localSnap.homeFeed.length > 0;
           const payload = buildHistoryRestorePayload(localSnap, user.id);
           if (
-            payload.calls.length > 0 ||
-            payload.messages.length > 0 ||
-            payload.peers.length > 0
+            (hasLocalData &&
+              (payload.calls.length > 0 ||
+                payload.messages.length > 0 ||
+                payload.peers.length > 0)) ||
+            Boolean(user.displayName) ||
+            Boolean(user.bio)
           ) {
             apiFetch<{ restoredCalls?: number; restoredMessages?: number }>('/api/history/restore', {
               method: 'POST',
-              body: JSON.stringify(payload),
+              body: JSON.stringify({
+                ...payload,
+                selfProfile: {
+                  displayName: user.displayName,
+                  bio: user.bio,
+                },
+              }),
             })
               .then((res) => {
                 if ((res?.restoredCalls || 0) + (res?.restoredMessages || 0) > 0) {
@@ -604,45 +695,42 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
               .catch(() => {});
           }
         }
-      }
 
-      const activeTok = getAuthToken();
-      if (activeTok) {
-        syncNativeSessionAuth(resolveApiUrl(''), activeTok, user.id);
-      }
-      setNativeRingtone(getSelectedRingtoneId());
-      let contactsTimer: number | null = null;
-      if (hasNativeAndroidBridge() && contactsSyncedUserIdRef.current !== user.id) {
-        contactsTimer = window.setTimeout(() => {
-          const contacts = getNativeDeviceContactsWithNames();
-          if (contacts.length > 0) {
-            contactsSyncedUserIdRef.current = user.id;
-            lastContactsSyncAtRef.current = Date.now();
-            apiFetch('/api/contacts/match', {
-              method: 'POST',
-              body: JSON.stringify({ contacts }),
-            })
-              .then(() => refreshAllData())
-              .catch(() => {
-                contactsSyncedUserIdRef.current = null;
-              });
-          }
-        }, 700);
-      }
-      const tok = getAuthToken();
-      fetch(resolveApiUrl('/api/admin/status'), {
-        headers: tok ? { 'X-User-Token': tok } : {},
-        credentials: 'include',
-      })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((st) => {
-          if (st) {
-            setIsAdminEligible(Boolean(st.isAdminUser || st.authenticated));
-          }
+        if (hasNativeAndroidBridge() && contactsSyncedUserIdRef.current !== user.id) {
+          contactsTimer = window.setTimeout(() => {
+            if (cancelled) return;
+            const contacts = getNativeDeviceContactsWithNames();
+            if (contacts.length > 0) {
+              contactsSyncedUserIdRef.current = user.id;
+              lastContactsSyncAtRef.current = Date.now();
+              apiFetch('/api/contacts/match', {
+                method: 'POST',
+                body: JSON.stringify({ contacts }),
+              })
+                .then(() => refreshAllData())
+                .catch(() => {
+                  contactsSyncedUserIdRef.current = null;
+                });
+            }
+          }, 700);
+        }
+
+        const tok = getAuthToken();
+        fetch(resolveApiUrl('/api/admin/status'), {
+          headers: tok ? { 'X-User-Token': tok } : {},
+          credentials: 'include',
         })
-        .catch(() => {});
+          .then((r) => (r.ok ? r.json() : null))
+          .then((st) => {
+            if (!cancelled && st) {
+              setIsAdminEligible(Boolean(st.isAdminUser || st.authenticated));
+            }
+          })
+          .catch(() => {});
+      })();
 
       return () => {
+        cancelled = true;
         if (contactsTimer !== null) window.clearTimeout(contactsTimer);
       };
     } else {
@@ -1098,17 +1186,19 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         window.clearTimeout(reconnectTimer);
         reconnectTimer = null;
       }
-      const prev = wsRef.current;
-      if (prev && (prev.readyState === WebSocket.OPEN || prev.readyState === WebSocket.CONNECTING)) {
-        try {
-          prev.onclose = null;
-          prev.close();
-        } catch {
-          // Ignore close errors
+      void initApiConfig().then(() => {
+        if (disposed) return;
+        const prev = wsRef.current;
+        if (prev && (prev.readyState === WebSocket.OPEN || prev.readyState === WebSocket.CONNECTING)) {
+          try {
+            prev.onclose = null;
+            prev.close();
+          } catch {
+            // Ignore close errors
+          }
         }
-      }
-      const ws = new WebSocket(buildWsUrl());
-      wsRef.current = ws;
+        const ws = new WebSocket(buildWsUrl());
+        wsRef.current = ws;
 
       ws.onopen = () => {
         lastPongAtRef.current = Date.now();
@@ -1438,12 +1528,17 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         }
       };
 
-      ws.onclose = () => {
-        if (!disposed) {
-          setWsConnected(false);
-          reconnectTimer = window.setTimeout(connectWs, 1200);
-        }
-      };
+        ws.onclose = () => {
+          if (!disposed) {
+            setWsConnected(false);
+            reconnectTimer = window.setTimeout(connectWs, 1200);
+          }
+        };
+
+        ws.onerror = () => {
+          // onclose handles reconnect
+        };
+      });
     };
 
     reconnectWsRef.current = connectWs;
@@ -1814,20 +1909,30 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
 
   if (!user) {
     return (
-      <WelcomeAuth
-        language={language}
-        onChangeLanguage={setLanguage}
-        darkMode={darkMode}
-        onToggleDarkMode={() => setDarkMode((d) => !d)}
-        onAuthenticated={(u, tok) => {
-          setAuthToken(tok);
-          saveCachedSelfProfile(u);
-          setSessionReconnectError(null);
-          setUser(u);
-          setLanguage('en');
-        }}
-        onOpenAdmin={onOpenAdmin}
-      />
+      <>
+        <UpdateNotificationBanner
+          visible={Boolean(pendingUpdateBuildId)}
+          updating={applyingOtaUpdate}
+          error={otaUpdateError}
+          onUpdate={() => void handleApplyOtaUpdate()}
+          onDismiss={handleDismissOtaUpdate}
+        />
+        <WelcomeAuth
+          language={language}
+          onChangeLanguage={setLanguage}
+          darkMode={darkMode}
+          onToggleDarkMode={() => setDarkMode((d) => !d)}
+          onAuthenticated={(u, tok) => {
+            setAuthToken(tok);
+            syncNativeSessionAuth(resolveApiUrl(''), tok, u.id);
+            saveCachedSelfProfile(u);
+            setSessionReconnectError(null);
+            setUser(u);
+            setLanguage('en');
+          }}
+          onOpenAdmin={onOpenAdmin}
+        />
+      </>
     );
   }
 
@@ -1836,6 +1941,13 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
 
   return (
     <div className="min-h-screen bg-[#F3F4F6] dark:bg-slate-950 text-slate-900 dark:text-slate-100 pb-16">
+      <UpdateNotificationBanner
+        visible={Boolean(pendingUpdateBuildId)}
+        updating={applyingOtaUpdate}
+        error={otaUpdateError}
+        onUpdate={() => void handleApplyOtaUpdate()}
+        onDismiss={handleDismissOtaUpdate}
+      />
       {/* Screenshot 1 & 3 Top Header: Left Avatar + Chats Tab + Contacts Tab */}
       <header className="sticky top-0 z-30 border-b border-slate-100 dark:border-slate-800 bg-white dark:bg-slate-900 pt-safe">
         <div className="mx-auto flex h-14 max-w-3xl items-stretch px-3">

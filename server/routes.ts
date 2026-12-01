@@ -20,6 +20,7 @@ import {
   normalizeStoryTextSize,
 } from '../src/lib/storyBackgrounds.ts';
 import {
+  COOKIE_MAX_AGE_MS,
   SESSION_TTL_MS,
   checkRateLimit,
   detectImageMimeFromMagicBytes,
@@ -56,6 +57,7 @@ interface AuthedRequest extends Request {
   user?: UserRow;
   usedCookieAuth?: boolean;
   authToken?: string;
+  refreshedToken?: string;
 }
 
 const COUNTRY_DIAL_MAP: Record<string, { iso: string; code: string; name: string }> = {
@@ -83,12 +85,12 @@ const COUNTRY_DIAL_MAP: Record<string, { iso: string; code: string; name: string
   AU: { iso: 'AU', code: '+61', name: 'Australia' },
 };
 
-function setSessionCookie(req: Request, res: Response, token: string, maxAgeMs: number) {
+function setSessionCookie(req: Request, res: Response, token: string, maxAgeMs: number = COOKIE_MAX_AGE_MS) {
   const isHttps =
     req.secure ||
     req.headers['x-forwarded-proto'] === 'https' ||
     (process.env.APP_URL || '').startsWith('https://');
-  const maxAgeSec = Math.floor(maxAgeMs / 1000);
+  const maxAgeSec = Math.min(Math.floor(COOKIE_MAX_AGE_MS / 1000), Math.floor(maxAgeMs / 1000));
   const parts = [
     `easycall_sid=${encodeURIComponent(token)}`,
     'Path=/',
@@ -161,14 +163,23 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
     return;
   }
 
+  if (resolved.accountDeleted) {
+    res.setHeader('X-EasyCall-Session', 'invalid');
+    res.setHeader('X-EasyCall-Account', 'deleted');
+    res.status(401).json({ error: 'Account was deleted.', sessionInvalid: true, accountDeleted: true });
+    return;
+  }
+
   const user = resolved.user;
+  const activeToken = resolved.refreshedToken || token;
   db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(now, user.id);
-  if (usedCookie || req.path === '/users/me') {
-    setSessionCookie(req, res, token, SESSION_TTL_MS);
+  if (usedCookie || req.path === '/users/me' || resolved.refreshedToken) {
+    setSessionCookie(req, res, activeToken, COOKIE_MAX_AGE_MS);
   }
   req.user = user;
   req.usedCookieAuth = usedCookie;
   req.authToken = token;
+  req.refreshedToken = resolved.refreshedToken;
   next();
 }
 
@@ -298,6 +309,82 @@ export function createApiRouter(): Router {
 
   router.get('/health', (_req, res) => {
     res.json({ ok: true, service: 'easy-call', ts: Date.now() });
+  });
+
+  const readOtaManifest = (): {
+    buildId: string;
+    builtAt: number;
+    entryJs: string;
+    entryCss: string | null;
+  } | null => {
+    try {
+      const distDir = path.resolve(process.cwd(), 'dist');
+      const manifestPath = path.resolve(distDir, 'ota-manifest.json');
+      if (!fs.existsSync(manifestPath)) return null;
+      const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+        buildId?: unknown;
+        builtAt?: unknown;
+        entryJs?: unknown;
+        entryCss?: unknown;
+      };
+      if (typeof parsed?.buildId !== 'string' || !parsed.buildId.trim()) return null;
+      if (typeof parsed?.entryJs !== 'string' || !parsed.entryJs.trim()) return null;
+      return {
+        buildId: parsed.buildId.trim(),
+        builtAt: typeof parsed.builtAt === 'number' ? parsed.builtAt : 0,
+        entryJs: parsed.entryJs.trim(),
+        entryCss: typeof parsed.entryCss === 'string' && parsed.entryCss.trim() ? parsed.entryCss.trim() : null,
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const resolveDistAssetText = (relWebPath: string | null): string | null => {
+    if (!relWebPath) return null;
+    const distDir = path.resolve(process.cwd(), 'dist');
+    const cleanRel = relWebPath.replace(/^\/+/, '');
+    if (!cleanRel || cleanRel.includes('..')) return null;
+    const fullPath = path.resolve(distDir, cleanRel);
+    if (!fullPath.startsWith(distDir + path.sep) || !fs.existsSync(fullPath)) return null;
+    return fs.readFileSync(fullPath, 'utf8');
+  };
+
+  router.get('/ota/manifest', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const manifest = readOtaManifest();
+    if (!manifest) {
+      res.json({ available: false, buildId: null, builtAt: 0 });
+      return;
+    }
+    res.json({
+      available: true,
+      buildId: manifest.buildId,
+      builtAt: manifest.builtAt,
+    });
+  });
+
+  router.get('/ota/bundle', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const manifest = readOtaManifest();
+    if (!manifest) {
+      res.status(404).json({ error: 'Update bundle not available.' });
+      return;
+    }
+    const jsText = resolveDistAssetText(manifest.entryJs);
+    if (!jsText) {
+      res.status(404).json({ error: 'Update bundle script not found.' });
+      return;
+    }
+    const cssText = resolveDistAssetText(manifest.entryCss) || '';
+    const jsSha256 = crypto.createHash('sha256').update(jsText, 'utf8').digest('hex');
+    res.json({
+      buildId: manifest.buildId,
+      builtAt: manifest.builtAt,
+      jsText,
+      cssText,
+      jsSha256,
+    });
   });
 
   router.get('/geo/detect', (req, res) => {
@@ -551,7 +638,10 @@ export function createApiRouter(): Router {
   });
 
   router.get('/users/me', requireAuth, (req: AuthedRequest, res) => {
-    res.json({ user: getFullSelfView(req.user!), token: req.authToken });
+    res.json({
+      user: getFullSelfView(req.user!),
+      token: req.refreshedToken || req.authToken,
+    });
   });
 
   router.patch('/users/me', requireAuth, (req: AuthedRequest, res) => {
@@ -616,7 +706,16 @@ export function createApiRouter(): Router {
     if (updated.discoverable_by_phone && !user.discoverable_by_phone) {
       connectPhonebookWatchersForUser(updated);
     }
-    res.json({ user: getFullSelfView(updated) });
+    let nextToken = req.refreshedToken || req.authToken;
+    if (updated.display_name !== user.display_name || !nextToken) {
+      const fresh = createPersistentSession(
+        updated,
+        String(req.headers['user-agent'] || '').slice(0, 200)
+      );
+      nextToken = fresh.rawToken;
+      setSessionCookie(req, res, nextToken, COOKIE_MAX_AGE_MS);
+    }
+    res.json({ user: getFullSelfView(updated), token: nextToken });
   });
 
   router.delete('/users/me', requireAuth, (req: AuthedRequest, res) => {
@@ -1727,6 +1826,21 @@ export function createApiRouter(): Router {
   router.post('/history/restore', requireAuth, (req: AuthedRequest, res) => {
     const user = req.user!;
     const now = Date.now();
+    const rawSelf = req.body?.selfProfile;
+    if (rawSelf && typeof rawSelf === 'object') {
+      const safeName =
+        typeof rawSelf.displayName === 'string' ? rawSelf.displayName.trim().slice(0, 60) : '';
+      const safeBio = typeof rawSelf.bio === 'string' ? rawSelf.bio.trim().slice(0, 160) : '';
+      const nextName = !user.display_name && safeName ? safeName : user.display_name;
+      const nextBio = !user.bio && safeBio ? safeBio : user.bio;
+      if (nextName !== user.display_name || nextBio !== user.bio) {
+        db.prepare('UPDATE users SET display_name = ?, bio = ? WHERE id = ?').run(
+          nextName,
+          nextBio,
+          user.id
+        );
+      }
+    }
     const rawPeers = Array.isArray(req.body?.peers) ? req.body.peers.slice(0, 200) : [];
     const rawCalls = Array.isArray(req.body?.calls) ? req.body.calls.slice(0, 200) : [];
     const rawMessages = Array.isArray(req.body?.messages) ? req.body.messages.slice(0, 500) : [];

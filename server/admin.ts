@@ -348,7 +348,7 @@ function getAuthenticatedUserPhone(req: Request): string | null {
         ? cookieToken
         : null;
   const resolved = resolveOrRestoreSessionUser(rawToken);
-  return resolved ? resolved.user.phone_e164 : null;
+  return resolved && 'user' in resolved ? resolved.user.phone_e164 : null;
 }
 
 function createAdminSession(req: Request, res: Response): string {
