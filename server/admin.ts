@@ -141,12 +141,13 @@ export async function ensureFreshApkWithDist(fallbackUrl: string): Promise<void>
     const distIndexPath = path.join(distDir, 'index.html');
     const srcDir = path.join(ROOT_DIR, 'src');
 
-    if (fs.existsSync(srcDir)) {
-      const latestSourceMs = getLatestSourceMtimeMs();
-      const distMtimeMs = fs.existsSync(distIndexPath) ? fs.statSync(distIndexPath).mtimeMs : 0;
-      if (!fs.existsSync(distIndexPath) || distMtimeMs < latestSourceMs) {
-        await execFileAsync('npm', ['run', 'build'], { cwd: ROOT_DIR, timeout: 120_000 });
-      }
+    if (
+      !fs.existsSync(distIndexPath) ||
+      (process.env.NODE_ENV !== 'production' &&
+        fs.existsSync(srcDir) &&
+        fs.statSync(distIndexPath).mtimeMs < getLatestSourceMtimeMs())
+    ) {
+      await execFileAsync('npm', ['run', 'build'], { cwd: ROOT_DIR, timeout: 120_000 });
     }
 
     if (!fs.existsSync(distIndexPath)) return;
@@ -578,7 +579,13 @@ export function createAdminRouter(): Router {
       if (baseApkPath) {
         try {
           const distDir = path.join(ROOT_DIR, 'dist');
-          if (fs.existsSync(path.join(ROOT_DIR, 'src')) || !fs.existsSync(path.join(distDir, 'index.html'))) {
+          const distIndexPath = path.join(distDir, 'index.html');
+          const needsBuild =
+            !fs.existsSync(distIndexPath) ||
+            (process.env.NODE_ENV !== 'production' &&
+              fs.existsSync(path.join(ROOT_DIR, 'src')) &&
+              getLatestSourceMtimeMs() > fs.statSync(distIndexPath).mtimeMs);
+          if (needsBuild) {
             await execFileAsync('npm', ['run', 'build'], { cwd: ROOT_DIR, timeout: 120_000 });
           }
           cleanupOldApkArtifacts({ deleteBuildsApk: baseApkPath !== apkOutPath });

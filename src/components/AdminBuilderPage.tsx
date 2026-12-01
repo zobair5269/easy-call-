@@ -89,7 +89,13 @@ export const AdminBuilderPage: React.FC<{ onBackToApp: () => void }> = ({ onBack
       const res = await fetch(resolveApiUrl(path), { ...options, headers, credentials: 'include' });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(typeof data?.error === 'string' ? data.error : `Error (${res.status})`);
+        if (typeof data?.error === 'string' && data.error) {
+          throw new Error(data.error);
+        }
+        if (res.status === 502 || res.status === 503 || res.status === 504) {
+          throw new Error(`Server is restarting or busy (HTTP ${res.status}). Wait a moment and try again.`);
+        }
+        throw new Error(`Error (${res.status})`);
       }
       return data as T;
     },
