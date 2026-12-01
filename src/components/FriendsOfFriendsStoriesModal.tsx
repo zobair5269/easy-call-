@@ -81,51 +81,55 @@ export const FriendsOfFriendsStoriesModal: React.FC<FriendsOfFriendsStoriesModal
               No Friends of Friends stories right now.
             </p>
           ) : (
-            groups.map((grp) => (
-              <button
-                key={grp.author.id}
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onSelectAuthor(grp.author.id);
-                }}
-                className="flex w-full min-h-[60px] items-center justify-between gap-3 rounded-2xl px-3 py-2.5 text-start hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors"
-              >
-                <div className="flex items-center gap-3 min-w-0">
-                  <div
-                    className={`relative rounded-full shrink-0 ${
-                      grp.hasUnviewed
-                        ? 'p-[2px] ring-2 ring-[#22C55E] ring-offset-1 dark:ring-offset-slate-900'
-                        : 'p-[2px] ring-2 ring-slate-300 dark:ring-slate-600 ring-offset-1 dark:ring-offset-slate-900'
+            groups.map((grp) => {
+              const unviewedCount = grp.stories.filter((s) => !s.viewedByMe).length;
+              const hasUnviewed = unviewedCount > 0;
+              return (
+                <button
+                  key={grp.author.id}
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onSelectAuthor(grp.author.id);
+                  }}
+                  className="flex w-full min-h-[60px] items-center justify-between gap-3 rounded-2xl px-3 py-2.5 text-start hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div
+                      className={`relative rounded-full shrink-0 ${
+                        hasUnviewed
+                          ? 'p-[2px] ring-2 ring-[#22C55E] ring-offset-1 dark:ring-offset-slate-900'
+                          : 'p-[2px] ring-2 ring-slate-300 dark:ring-slate-600 ring-offset-1 dark:ring-offset-slate-900'
+                      }`}
+                    >
+                      <Avatar
+                        src={grp.author.avatarUrl}
+                        name={grp.author.displayName || grp.author.phoneE164 || 'User'}
+                        size="md"
+                      />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                        {grp.author.displayName || grp.author.phoneE164 || 'User'}
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                        {grp.stories.length} {grp.stories.length === 1 ? 'story' : 'stories'} ·{' '}
+                        {formatFolderAgo(grp.latestCreatedAt)}
+                      </p>
+                    </div>
+                  </div>
+                  <span
+                    className={`text-xs font-semibold shrink-0 ${
+                      hasUnviewed
+                        ? 'text-[#22C55E]'
+                        : 'text-slate-400 dark:text-slate-500'
                     }`}
                   >
-                    <Avatar
-                      src={grp.author.avatarUrl}
-                      name={grp.author.displayName || grp.author.phoneE164 || 'User'}
-                      size="md"
-                    />
-                  </div>
-                  <div className="min-w-0">
-                    <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                      {grp.author.displayName || grp.author.phoneE164 || 'User'}
-                    </p>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                      {grp.stories.length} {grp.stories.length === 1 ? 'story' : 'stories'} ·{' '}
-                      {formatFolderAgo(grp.latestCreatedAt)}
-                    </p>
-                  </div>
-                </div>
-                <span
-                  className={`text-xs font-semibold shrink-0 ${
-                    grp.hasUnviewed
-                      ? 'text-[#22C55E]'
-                      : 'text-slate-400 dark:text-slate-500'
-                  }`}
-                >
-                  {grp.hasUnviewed ? 'New' : 'Viewed'}
-                </span>
-              </button>
-            ))
+                    {hasUnviewed ? `${unviewedCount} new` : 'Viewed'}
+                  </span>
+                </button>
+              );
+            })
           )}
         </div>
       </div>

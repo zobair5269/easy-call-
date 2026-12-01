@@ -407,60 +407,74 @@ export const HomeTab: React.FC<HomeTabProps> = ({
             )}
 
             {/* Direct Friend Story Circles (serial order with profile picture) */}
-            {directFriendGroups.map((group) => (
-              <button
-                key={`story-${group.author.id}`}
-                type="button"
-                onClick={() => onOpenStoryViewer(group.author.id, 'friends')}
-                className="flex flex-col items-center gap-1.5 w-[62px] shrink-0 group"
-              >
-                <div
-                  className={`relative rounded-full ${
-                    group.hasUnviewed
-                      ? 'p-[2px] ring-2 ring-[#22C55E] ring-offset-1 dark:ring-offset-slate-900'
-                      : 'p-[2px] ring-2 ring-slate-300 dark:ring-slate-600 ring-offset-1 dark:ring-offset-slate-900'
-                  }`}
+            {directFriendGroups.map((group) => {
+              const unviewedCount = group.stories.filter((s) => !s.viewedByMe).length;
+              const hasUnviewed = unviewedCount > 0;
+              return (
+                <button
+                  key={`story-${group.author.id}`}
+                  type="button"
+                  onClick={() => onOpenStoryViewer(group.author.id, 'friends')}
+                  className="flex flex-col items-center gap-1.5 w-[62px] shrink-0 group"
                 >
-                  <Avatar
-                    src={group.author.avatarUrl}
-                    name={group.author.displayName || group.author.phoneE164 || 'User'}
-                    size="md"
-                  />
-                  <span className="absolute -top-0.5 -end-0.5 flex h-5 min-w-[20px] items-center justify-center rounded-full bg-[#22C55E] px-1 text-[11px] font-bold text-white border-2 border-white dark:border-slate-900">
-                    {group.stories.length}
+                  <div
+                    className={`relative rounded-full ${
+                      hasUnviewed
+                        ? 'p-[2px] ring-2 ring-[#22C55E] ring-offset-1 dark:ring-offset-slate-900'
+                        : 'p-[2px] ring-2 ring-slate-300 dark:ring-slate-600 ring-offset-1 dark:ring-offset-slate-900'
+                    }`}
+                  >
+                    <Avatar
+                      src={group.author.avatarUrl}
+                      name={group.author.displayName || group.author.phoneE164 || 'User'}
+                      size="md"
+                    />
+                    {unviewedCount > 0 && (
+                      <span className="absolute -top-0.5 -end-0.5 flex h-5 min-w-[20px] items-center justify-center rounded-full bg-[#22C55E] px-1 text-[11px] font-bold text-white border-2 border-white dark:border-slate-900">
+                        {unviewedCount}
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-[11.5px] text-slate-600 dark:text-slate-300 truncate w-full text-center">
+                    {group.author.displayName || group.author.phoneE164}
                   </span>
-                </div>
-                <span className="text-[11.5px] text-slate-600 dark:text-slate-300 truncate w-full text-center">
-                  {group.author.displayName || group.author.phoneE164}
-                </span>
-              </button>
-            ))}
+                </button>
+              );
+            })}
 
             {/* Separate Friends of Friends Folder */}
-            {fofGroups.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setFofFolderOpen(true)}
-                aria-label="Friends of Friends stories folder"
-                className="flex flex-col items-center gap-1.5 w-[68px] shrink-0 group"
-              >
-                <div
-                  className={`relative flex h-[50px] w-[50px] items-center justify-center rounded-full bg-sky-50 dark:bg-sky-950/60 text-[#1D8BF1] ${
-                    fofHasUnviewed
-                      ? 'ring-2 ring-[#22C55E] ring-offset-1 dark:ring-offset-slate-900'
-                      : 'ring-2 ring-slate-300 dark:ring-slate-600 ring-offset-1 dark:ring-offset-slate-900'
-                  }`}
+            {fofGroups.length > 0 && (() => {
+              const fofUnviewedCount = fofGroups.reduce(
+                (sum, g) => sum + g.stories.filter((s) => !s.viewedByMe).length,
+                0
+              );
+              return (
+                <button
+                  type="button"
+                  onClick={() => setFofFolderOpen(true)}
+                  aria-label="Friends of Friends stories folder"
+                  className="flex flex-col items-center gap-1.5 w-[68px] shrink-0 group"
                 >
-                  <FolderOpen className="h-5 w-5" />
-                  <span className="absolute -top-0.5 -end-0.5 flex h-5 min-w-[20px] items-center justify-center rounded-full bg-[#1D8BF1] px-1 text-[11px] font-bold text-white border-2 border-white dark:border-slate-900">
-                    {fofGroups.length}
+                  <div
+                    className={`relative flex h-[50px] w-[50px] items-center justify-center rounded-full bg-sky-50 dark:bg-sky-950/60 text-[#1D8BF1] ${
+                      fofUnviewedCount > 0 || fofHasUnviewed
+                        ? 'ring-2 ring-[#22C55E] ring-offset-1 dark:ring-offset-slate-900'
+                        : 'ring-2 ring-slate-300 dark:ring-slate-600 ring-offset-1 dark:ring-offset-slate-900'
+                    }`}
+                  >
+                    <FolderOpen className="h-5 w-5" />
+                    {fofUnviewedCount > 0 && (
+                      <span className="absolute -top-0.5 -end-0.5 flex h-5 min-w-[20px] items-center justify-center rounded-full bg-[#1D8BF1] px-1 text-[11px] font-bold text-white border-2 border-white dark:border-slate-900">
+                        {fofUnviewedCount}
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300 truncate w-full text-center">
+                    Friends of Friends
                   </span>
-                </div>
-                <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300 truncate w-full text-center">
-                  Friends of Friends
-                </span>
-              </button>
-            )}
+                </button>
+              );
+            })()}
 
             {/* Connected Contacts / Recent Active Circles */}
             {quickStripPeers.map(({ peer, unreadCount }) => (

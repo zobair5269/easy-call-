@@ -51,6 +51,7 @@ interface StoryViewerModalProps {
   myStories: StoryItem[];
   storyGroups: StoryAuthorGroup[];
   lastStoryReaction?: StoryReactionEvent | null;
+  onStoryViewed?: (storyId: string) => void;
   onStoryReacted?: (storyId: string, liked: boolean, likeCount: number) => void;
   onStoryDeleted?: (storyId: string) => void;
   onClose: () => void;
@@ -98,6 +99,7 @@ export const StoryViewerModal: React.FC<StoryViewerModalProps> = ({
   myStories,
   storyGroups,
   lastStoryReaction,
+  onStoryViewed,
   onStoryReacted,
   onStoryDeleted,
   onClose,
@@ -175,12 +177,14 @@ export const StoryViewerModal: React.FC<StoryViewerModalProps> = ({
   const viewedIdsRef = useRef<Set<string>>(new Set());
   const heartCounterRef = useRef(0);
   const lastHandledEventRef = useRef<number>(0);
+  const prevTargetRef = useRef<string | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const centerBurstTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (!target) {
+      prevTargetRef.current = null;
       setFloatingHearts([]);
       setCenterHeartKey(0);
       setButtonHeartPopKey(0);
@@ -194,6 +198,10 @@ export const StoryViewerModal: React.FC<StoryViewerModalProps> = ({
       setReportToast(null);
       return;
     }
+    if (prevTargetRef.current === target) {
+      return;
+    }
+    prevTargetRef.current = target;
     setViewersOpen(false);
     setLikesOpen(false);
     setEngagementOpen(false);
@@ -208,7 +216,7 @@ export const StoryViewerModal: React.FC<StoryViewerModalProps> = ({
     } else {
       setItemIdx(0);
     }
-  }, [target, initialSeqIdx]);
+  }, [target, initialSeqIdx, sequences]);
 
   const currentSeq = sequences[seqIdx];
   const currentStory = currentSeq?.stories[itemIdx];
@@ -428,17 +436,20 @@ export const StoryViewerModal: React.FC<StoryViewerModalProps> = ({
     }
   }, [itemIdx, seqIdx, sequences]);
 
-  // Mark viewed on backend
+  // Mark viewed on backend and update local story group badge immediately
   useEffect(() => {
     if (!target || !currentSeq || !currentStory || currentSeq.isSelf) return;
     if (currentStory.viewedByMe || viewedIdsRef.current.has(currentStory.id)) return;
     viewedIdsRef.current.add(currentStory.id);
+    onStoryViewed?.(currentStory.id);
     apiFetch(`/api/stories/${encodeURIComponent(currentStory.id)}/view`, {
       method: 'POST',
     })
       .then(() => onRefreshStories())
-      .catch(() => {});
-  }, [target, currentSeq, currentStory, onRefreshStories]);
+      .catch(() => {
+        viewedIdsRef.current.delete(currentStory.id);
+      });
+  }, [target, currentSeq, currentStory, onStoryViewed, onRefreshStories]);
 
   // Auto-advance for text and image stories (paused while drawers, menus, or deletion are active)
   useEffect(() => {

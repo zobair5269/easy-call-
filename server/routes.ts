@@ -2795,17 +2795,48 @@ export function createApiRouter(): Router {
     );
 
     const directIds = getStoryConnectedIds(user.id);
-    const notifyIds = new Set<string>(directIds);
+    const fofNotifyIds = new Set<string>();
     if (visibility === 'friends_of_friends') {
       for (const fid of directIds) {
         for (const fof of getStoryConnectedIds(fid)) {
-          if (fof !== user.id && !isBlockedBetween(user.id, fof)) {
-            notifyIds.add(fof);
+          if (fof !== user.id && !directIds.has(fof) && !isBlockedBetween(user.id, fof)) {
+            fofNotifyIds.add(fof);
           }
         }
       }
     }
-    for (const targetId of notifyIds) {
+
+    const insertStoryNotifStmt = db.prepare(
+      `INSERT INTO notifications (id, user_id, type, title, body, related_user_id, created_at)
+       VALUES (?, ?, 'story_new', 'New Story', ?, ?, ?)`
+    );
+    const defaultAuthorName = user.display_name || user.phone_e164;
+
+    for (const targetId of directIds) {
+      const friendNameMap = getSavedContactNamesByOwner(targetId);
+      const visibleName =
+        friendNameMap.byUserId.get(user.id) ||
+        friendNameMap.byPhone.get(user.phone_e164) ||
+        defaultAuthorName;
+      insertStoryNotifStmt.run(
+        crypto.randomUUID(),
+        targetId,
+        `${visibleName} posted a new story.`,
+        user.id,
+        now
+      );
+      sendToUser(targetId, { type: 'stories:refresh' });
+      sendToUser(targetId, { type: 'notifications:refresh' });
+      sendToUser(targetId, {
+        type: 'story:new',
+        storyId,
+        authorId: user.id,
+        authorName: visibleName,
+        mediaType,
+        createdAt: now,
+      });
+    }
+    for (const targetId of fofNotifyIds) {
       sendToUser(targetId, { type: 'stories:refresh' });
     }
 
@@ -2984,6 +3015,32 @@ export function createApiRouter(): Router {
           relation: viewerRelation,
         },
       });
+    }
+
+    const remainingUnviewed = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM stories s
+         WHERE s.author_id = ?
+           AND s.expires_at > ?
+           AND NOT EXISTS (
+             SELECT 1 FROM story_views sv
+             WHERE sv.story_id = s.id AND sv.viewer_id = ?
+           )`
+      )
+      .get(story.author_id, now, user.id) as { cnt: number } | undefined;
+
+    if ((Number(remainingUnviewed?.cnt) || 0) === 0) {
+      const readRes = db
+        .prepare(
+          `UPDATE notifications
+           SET is_read = 1
+           WHERE user_id = ? AND type = 'story_new' AND related_user_id = ? AND is_read = 0`
+        )
+        .run(user.id, story.author_id);
+      if (Number(readRes.changes) > 0) {
+        sendToUser(user.id, { type: 'notifications:refresh' });
+      }
     }
 
     res.json({ ok: true, storyId: story.id, viewCount, isNewView });

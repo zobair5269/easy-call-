@@ -2377,6 +2377,21 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         myStories={myStories}
         storyGroups={scopedStoryGroups}
         lastStoryReaction={lastStoryReaction}
+        onStoryViewed={(storyId) => {
+          setStoryGroups((prev) =>
+            prev.map((grp) => {
+              if (!grp.stories.some((st) => st.id === storyId)) return grp;
+              const nextStories = grp.stories.map((st) =>
+                st.id === storyId ? { ...st, viewedByMe: true } : st
+              );
+              return {
+                ...grp,
+                hasUnviewed: nextStories.some((st) => !st.viewedByMe),
+                stories: nextStories,
+              };
+            })
+          );
+        }}
         onStoryReacted={(storyId, liked, likeCount) => {
           setStoryGroups((prev) =>
             prev.map((grp) => ({

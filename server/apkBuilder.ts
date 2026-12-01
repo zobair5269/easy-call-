@@ -739,6 +739,11 @@ public class EasyCallService extends Service {
                     String name = fromUser != null ? fromUser.optString("displayName", "Someone") : "Someone";
                     showMessageNotification("New Connection", name + " wants to connect on EASY CALL");
                 }
+            } else if ("story:new".equals(type)) {
+                if (!isAppForeground) {
+                    String authorName = obj.optString("authorName", "A friend");
+                    showMessageNotification("New Story", authorName + " posted a new story.");
+                }
             }
         } catch (Throwable ignored) {
         }
