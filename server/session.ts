@@ -3,7 +3,7 @@ import {
   SESSION_TTL_MS,
   createSignedSessionToken,
   hashWithServerSecret,
-  verifySignedSessionToken,
+  verifySignedSessionTokenWithMeta,
 } from './security.ts';
 
 const TOKEN_REFRESH_INTERVAL_MS = 12 * 60 * 60 * 1000;
@@ -42,7 +42,9 @@ export function resolveOrRestoreSessionUser(
   const now = Date.now();
   const tokenHash = hashWithServerSecret(trimmed);
 
-  const payload = verifySignedSessionToken(trimmed);
+  const verified = verifySignedSessionTokenWithMeta(trimmed);
+  const payload = verified?.payload || null;
+  const usedFallbackSecret = Boolean(verified?.usedFallbackSecret);
   if (payload) {
     const deleted = db
       .prepare('SELECT 1 FROM deleted_users WHERE user_id = ?')
@@ -59,6 +61,7 @@ export function resolveOrRestoreSessionUser(
     const currentDisplay = (user.display_name || '').slice(0, 60);
     const needsRefresh =
       !payload ||
+      usedFallbackSecret ||
       now - payload.iat >= TOKEN_REFRESH_INTERVAL_MS ||
       payload.dn !== currentDisplay ||
       payload.qt !== user.qr_token;

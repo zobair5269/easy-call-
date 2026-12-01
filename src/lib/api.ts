@@ -103,7 +103,7 @@ function readTokenFromIdb(): Promise<string | null> {
       settled = true;
       resolve(val);
     };
-    const timer = typeof window !== 'undefined' ? window.setTimeout(() => finish(null), 800) : null;
+    const timer = typeof window !== 'undefined' ? window.setTimeout(() => finish(null), 2500) : null;
     try {
       const req = indexedDB.open(IDB_NAME, 1);
       req.onupgradeneeded = () => {
@@ -152,6 +152,7 @@ let inMemoryToken: string | null = readStoredTokenSync();
 let apkConfigServerUrl = '';
 let apkConfigLoaded = false;
 let apkConfigPromise: Promise<void> | null = null;
+let idbTokenPromise: Promise<string | null> | null = null;
 
 export class ApiRequestError extends Error {
   status: number;
@@ -209,7 +210,12 @@ export async function initApiConfig(): Promise<void> {
   }
 
   if (!inMemoryToken) {
-    const idbTok = await readTokenFromIdb();
+    if (!idbTokenPromise) {
+      idbTokenPromise = readTokenFromIdb().finally(() => {
+        idbTokenPromise = null;
+      });
+    }
+    const idbTok = await idbTokenPromise;
     if (idbTok && !inMemoryToken) {
       inMemoryToken = idbTok;
       writeStoredTokenSync(idbTok);

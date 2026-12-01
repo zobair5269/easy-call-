@@ -3,28 +3,51 @@ import path from 'node:path';
 import type { Request } from 'express';
 import { db, UPLOAD_DIR } from './db.ts';
 
-function resolveServerSecret(): string {
+function deriveRenderFallbackSecret(): string | null {
+  const serviceId = process.env.RENDER_SERVICE_ID?.trim();
+  if (!serviceId) return null;
+  return crypto
+    .createHmac('sha256', 'easycall-render-persistent-session-key-v1')
+    .update(serviceId)
+    .digest('hex');
+}
+
+function resolveServerSecrets(): { primary: string; accepted: string[] } {
   const envSecret = process.env.SESSION_SECRET?.trim();
-  if (envSecret) return envSecret;
+  const renderSecret = deriveRenderFallbackSecret();
+  let dbSecret: string | null = null;
+
   try {
     const row = db
       .prepare(`SELECT value FROM app_settings WHERE key = 'server_secret'`)
       .get() as { value: string } | undefined;
-    if (row?.value) return row.value;
-    const generated = crypto.randomBytes(32).toString('hex');
-    db.prepare(
-      `INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('server_secret', ?, ?)`
-    ).run(generated, Date.now());
-    const saved = db
-      .prepare(`SELECT value FROM app_settings WHERE key = 'server_secret'`)
-      .get() as { value: string } | undefined;
-    return saved?.value || generated;
+    if (row?.value) {
+      dbSecret = row.value;
+    } else if (!envSecret && !renderSecret) {
+      const generated = crypto.randomBytes(32).toString('hex');
+      db.prepare(
+        `INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('server_secret', ?, ?)`
+      ).run(generated, Date.now());
+      const saved = db
+        .prepare(`SELECT value FROM app_settings WHERE key = 'server_secret'`)
+        .get() as { value: string } | undefined;
+      dbSecret = saved?.value || generated;
+    }
   } catch {
-    return crypto.randomBytes(32).toString('hex');
+    if (!envSecret && !renderSecret) {
+      dbSecret = crypto.randomBytes(32).toString('hex');
+    }
   }
+
+  const primary = envSecret || renderSecret || dbSecret || crypto.randomBytes(32).toString('hex');
+  const acceptedSet = new Set<string>([primary]);
+  if (renderSecret) acceptedSet.add(renderSecret);
+  if (dbSecret) acceptedSet.add(dbSecret);
+
+  return { primary, accepted: Array.from(acceptedSet) };
 }
 
-const SERVER_SECRET = resolveServerSecret();
+const { primary: SERVER_SECRET, accepted: ACCEPTED_SECRETS } = resolveServerSecrets();
 
 export function hashWithServerSecret(value: string): string {
   return crypto.createHmac('sha256', SERVER_SECRET).update(value).digest('hex');
@@ -116,7 +139,12 @@ export function createSignedSessionToken(
   return `${signingInput}.${sigB64}`;
 }
 
-export function verifySignedSessionToken(rawToken: string): SignedSessionPayload | null {
+export interface VerifiedSignedSessionResult {
+  payload: SignedSessionPayload;
+  usedFallbackSecret: boolean;
+}
+
+export function verifySignedSessionTokenWithMeta(rawToken: string): VerifiedSignedSessionResult | null {
   if (!rawToken || !rawToken.startsWith('ec1.')) return null;
   const parts = rawToken.split('.');
   if (parts.length !== 3) return null;
@@ -125,9 +153,19 @@ export function verifySignedSessionToken(rawToken: string): SignedSessionPayload
 
   try {
     const signingInput = `ec1.${payloadB64}`;
-    const expectedSig = crypto.createHmac('sha256', SERVER_SECRET).update(signingInput).digest();
     const actualSig = Buffer.from(sigB64, 'base64url');
-    if (actualSig.length !== expectedSig.length || !crypto.timingSafeEqual(actualSig, expectedSig)) {
+    let matchedIndex = -1;
+    for (let i = 0; i < ACCEPTED_SECRETS.length; i++) {
+      const expectedSig = crypto
+        .createHmac('sha256', ACCEPTED_SECRETS[i])
+        .update(signingInput)
+        .digest();
+      if (actualSig.length === expectedSig.length && crypto.timingSafeEqual(actualSig, expectedSig)) {
+        matchedIndex = i;
+        break;
+      }
+    }
+    if (matchedIndex === -1) {
       return null;
     }
 
@@ -149,20 +187,27 @@ export function verifySignedSessionToken(rawToken: string): SignedSessionPayload
     if (!normalizedPhone) return null;
 
     return {
-      uid: parsed.uid,
-      ph: normalizedPhone,
-      ci: typeof parsed.ci === 'string' ? parsed.ci.slice(0, 4) : 'US',
-      cc: typeof parsed.cc === 'string' ? parsed.cc.slice(0, 8) : '+1',
-      dn: typeof parsed.dn === 'string' ? parsed.dn.slice(0, 60) : '',
-      lg: typeof parsed.lg === 'string' ? parsed.lg.slice(0, 8) : 'en',
-      qt: parsed.qt,
-      iat: typeof parsed.iat === 'number' ? parsed.iat : Date.now(),
-      exp: parsed.exp,
-      jti: parsed.jti,
+      payload: {
+        uid: parsed.uid,
+        ph: normalizedPhone,
+        ci: typeof parsed.ci === 'string' ? parsed.ci.slice(0, 4) : 'US',
+        cc: typeof parsed.cc === 'string' ? parsed.cc.slice(0, 8) : '+1',
+        dn: typeof parsed.dn === 'string' ? parsed.dn.slice(0, 60) : '',
+        lg: typeof parsed.lg === 'string' ? parsed.lg.slice(0, 8) : 'en',
+        qt: parsed.qt,
+        iat: typeof parsed.iat === 'number' ? parsed.iat : Date.now(),
+        exp: parsed.exp,
+        jti: parsed.jti,
+      },
+      usedFallbackSecret: matchedIndex > 0,
     };
   } catch {
     return null;
   }
+}
+
+export function verifySignedSessionToken(rawToken: string): SignedSessionPayload | null {
+  return verifySignedSessionTokenWithMeta(rawToken)?.payload || null;
 }
 
 export function generateOtpCode(): string {

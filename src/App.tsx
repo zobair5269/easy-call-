@@ -692,7 +692,11 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
                   void refreshAllData();
                 }
               })
-              .catch(() => {});
+              .catch(() => {
+                if (historyRestoredPhoneRef.current === user.phoneE164) {
+                  historyRestoredPhoneRef.current = null;
+                }
+              });
           }
         }
 
