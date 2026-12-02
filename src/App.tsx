@@ -58,6 +58,7 @@ import {
   mergeHomeFeed,
   mergeThreadMessages,
   migrateSelfUserId,
+  readHistoryFromIdb,
   removePeerFromLocalHistory,
   saveCachedSelfProfile,
   saveLocalHistory,
@@ -640,10 +641,10 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
   useEffect(() => {
     if (user) {
       saveCachedSelfProfile(user);
-      const localSnap = migrateSelfUserId(loadLocalHistory(user.phoneE164), user.id);
-      if (localSnap.homeFeed.length > 0) setHomeFeed(localSnap.homeFeed);
-      if (localSnap.friendsList.length > 0) setFriendsList(localSnap.friendsList);
-      if (localSnap.calls.length > 0) setCalls(localSnap.calls);
+      let activeLocalSnap = migrateSelfUserId(loadLocalHistory(user.phoneE164), user.id);
+      if (activeLocalSnap.homeFeed.length > 0) setHomeFeed(activeLocalSnap.homeFeed);
+      if (activeLocalSnap.friendsList.length > 0) setFriendsList(activeLocalSnap.friendsList);
+      if (activeLocalSnap.calls.length > 0) setCalls(activeLocalSnap.calls);
 
       let cancelled = false;
       let contactsTimer: number | null = null;
@@ -653,22 +654,43 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         await initApiConfig();
         if (cancelled) return;
 
+        const hasInlineLocalData =
+          activeLocalSnap.calls.length > 0 ||
+          Object.keys(activeLocalSnap.threads).length > 0 ||
+          activeLocalSnap.friendsList.length > 0 ||
+          activeLocalSnap.homeFeed.length > 0;
+        if (!hasInlineLocalData) {
+          const idbSnap = await readHistoryFromIdb(user.phoneE164);
+          if (!cancelled && idbSnap) {
+            const hasIdbData =
+              idbSnap.calls.length > 0 ||
+              Object.keys(idbSnap.threads).length > 0 ||
+              idbSnap.friendsList.length > 0 ||
+              idbSnap.homeFeed.length > 0;
+            if (hasIdbData) {
+              activeLocalSnap = migrateSelfUserId(idbSnap, user.id);
+              saveLocalHistory(activeLocalSnap);
+              if (activeLocalSnap.homeFeed.length > 0) setHomeFeed(activeLocalSnap.homeFeed);
+              if (activeLocalSnap.friendsList.length > 0) setFriendsList(activeLocalSnap.friendsList);
+              if (activeLocalSnap.calls.length > 0) setCalls(activeLocalSnap.calls);
+            }
+          }
+        }
+        if (cancelled) return;
+
         const activeTok = getAuthToken();
         if (activeTok) {
           syncNativeSessionAuth(resolveApiUrl(''), activeTok, user.id);
         }
 
-        // Fetch live data without blocking UI on backup restore
-        void refreshAllData();
-
         if (historyRestoredPhoneRef.current !== user.phoneE164) {
           historyRestoredPhoneRef.current = user.phoneE164;
           const hasLocalData =
-            localSnap.calls.length > 0 ||
-            Object.keys(localSnap.threads).length > 0 ||
-            localSnap.friendsList.length > 0 ||
-            localSnap.homeFeed.length > 0;
-          const payload = buildHistoryRestorePayload(localSnap, user.id);
+            activeLocalSnap.calls.length > 0 ||
+            Object.keys(activeLocalSnap.threads).length > 0 ||
+            activeLocalSnap.friendsList.length > 0 ||
+            activeLocalSnap.homeFeed.length > 0;
+          const payload = buildHistoryRestorePayload(activeLocalSnap, user.id);
           if (
             (hasLocalData &&
               (payload.calls.length > 0 ||
@@ -677,27 +699,31 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
             Boolean(user.displayName) ||
             Boolean(user.bio)
           ) {
-            apiFetch<{ restoredCalls?: number; restoredMessages?: number }>('/api/history/restore', {
-              method: 'POST',
-              body: JSON.stringify({
-                ...payload,
-                selfProfile: {
-                  displayName: user.displayName,
-                  bio: user.bio,
-                },
-              }),
-            })
-              .then((res) => {
-                if ((res?.restoredCalls || 0) + (res?.restoredMessages || 0) > 0) {
-                  void refreshAllData();
+            try {
+              await apiFetch<{ restoredCalls?: number; restoredMessages?: number }>(
+                '/api/history/restore',
+                {
+                  method: 'POST',
+                  timeoutMs: 8000,
+                  body: JSON.stringify({
+                    ...payload,
+                    selfProfile: {
+                      displayName: user.displayName,
+                      bio: user.bio,
+                    },
+                  }),
                 }
-              })
-              .catch(() => {
-                if (historyRestoredPhoneRef.current === user.phoneE164) {
-                  historyRestoredPhoneRef.current = null;
-                }
-              });
+              );
+            } catch {
+              if (historyRestoredPhoneRef.current === user.phoneE164) {
+                historyRestoredPhoneRef.current = null;
+              }
+            }
           }
+        }
+
+        if (!cancelled) {
+          void refreshAllData();
         }
 
         if (hasNativeAndroidBridge() && contactsSyncedUserIdRef.current !== user.id) {

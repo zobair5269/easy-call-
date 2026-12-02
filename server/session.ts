@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { db, type UserRow } from './db.ts';
 import {
   SESSION_TTL_MS,
@@ -125,6 +126,27 @@ export function resolveOrRestoreSessionUser(
     user = db
       .prepare('SELECT * FROM users WHERE id = ? OR phone_e164 = ? LIMIT 1')
       .get(payload.uid, payload.ph) as UserRow | undefined;
+
+    if (!user) {
+      const fallbackQr = `EC-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+      db.prepare(
+        `INSERT OR IGNORE INTO users (id, phone_e164, country_iso, country_code, display_name, language, qr_token, created_at, last_seen_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        payload.uid,
+        payload.ph,
+        payload.ci,
+        payload.cc,
+        payload.dn,
+        payload.lg,
+        fallbackQr,
+        payload.iat,
+        now
+      );
+      user = db
+        .prepare('SELECT * FROM users WHERE id = ? OR phone_e164 = ? LIMIT 1')
+        .get(payload.uid, payload.ph) as UserRow | undefined;
+    }
   }
 
   if (!user) return null;

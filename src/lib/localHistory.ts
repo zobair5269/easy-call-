@@ -11,6 +11,8 @@ import {
 const STORAGE_PREFIX = 'easycall_history_v1:';
 const DRAFTS_PREFIX = 'easycall_drafts_v1:';
 const SELF_PROFILE_KEY = 'easycall_self_profile_v1';
+const HISTORY_IDB_NAME = 'easycall_history_db';
+const HISTORY_IDB_STORE = 'snapshots';
 
 export function loadCachedSelfProfile(): SelfUser | null {
   try {
@@ -111,6 +113,119 @@ export function loadLocalHistory(phoneE164: string): LocalHistorySnapshot {
   }
 }
 
+function syncHistoryToIdb(phoneE164: string, snapshot: LocalHistorySnapshot | null): void {
+  if (!phoneE164 || typeof indexedDB === 'undefined') return;
+  try {
+    const req = indexedDB.open(HISTORY_IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+      try {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(HISTORY_IDB_STORE)) {
+          db.createObjectStore(HISTORY_IDB_STORE);
+        }
+      } catch {
+        // Ignore upgrade errors
+      }
+    };
+    req.onsuccess = () => {
+      try {
+        const db = req.result;
+        const tx = db.transaction(HISTORY_IDB_STORE, 'readwrite');
+        const store = tx.objectStore(HISTORY_IDB_STORE);
+        if (snapshot) {
+          store.put(JSON.stringify(snapshot), phoneE164);
+        } else {
+          store.delete(phoneE164);
+        }
+        tx.oncomplete = () => db.close();
+        tx.onerror = () => db.close();
+      } catch {
+        // Ignore IDB tx errors
+      }
+    };
+  } catch {
+    // Ignore IDB errors
+  }
+}
+
+export function readHistoryFromIdb(phoneE164: string): Promise<LocalHistorySnapshot | null> {
+  if (!phoneE164 || typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val: LocalHistorySnapshot | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    const timer = typeof window !== 'undefined' ? window.setTimeout(() => finish(null), 2000) : null;
+    try {
+      const req = indexedDB.open(HISTORY_IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        try {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(HISTORY_IDB_STORE)) {
+            db.createObjectStore(HISTORY_IDB_STORE);
+          }
+        } catch {
+          // Ignore
+        }
+      };
+      req.onerror = () => {
+        if (timer !== null) window.clearTimeout(timer);
+        finish(null);
+      };
+      req.onsuccess = () => {
+        try {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(HISTORY_IDB_STORE)) {
+            if (timer !== null) window.clearTimeout(timer);
+            db.close();
+            finish(null);
+            return;
+          }
+          const tx = db.transaction(HISTORY_IDB_STORE, 'readonly');
+          const getReq = tx.objectStore(HISTORY_IDB_STORE).get(phoneE164);
+          getReq.onsuccess = () => {
+            if (timer !== null) window.clearTimeout(timer);
+            const raw = typeof getReq.result === 'string' ? getReq.result : '';
+            db.close();
+            if (!raw) {
+              finish(null);
+              return;
+            }
+            try {
+              const parsed = JSON.parse(raw) as Partial<LocalHistorySnapshot>;
+              finish({
+                selfUserId: typeof parsed.selfUserId === 'string' ? parsed.selfUserId : '',
+                phoneE164,
+                homeFeed: Array.isArray(parsed.homeFeed) ? parsed.homeFeed : [],
+                friendsList: Array.isArray(parsed.friendsList) ? parsed.friendsList : [],
+                calls: Array.isArray(parsed.calls) ? parsed.calls : [],
+                threads:
+                  parsed.threads && typeof parsed.threads === 'object' ? parsed.threads : {},
+                updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
+              });
+            } catch {
+              finish(null);
+            }
+          };
+          getReq.onerror = () => {
+            if (timer !== null) window.clearTimeout(timer);
+            db.close();
+            finish(null);
+          };
+        } catch {
+          if (timer !== null) window.clearTimeout(timer);
+          finish(null);
+        }
+      };
+    } catch {
+      if (timer !== null) window.clearTimeout(timer);
+      finish(null);
+    }
+  });
+}
+
 export function saveLocalHistory(snapshot: LocalHistorySnapshot): void {
   if (!snapshot.phoneE164) return;
   const trimmed: LocalHistorySnapshot = {
@@ -128,6 +243,7 @@ export function saveLocalHistory(snapshot: LocalHistorySnapshot): void {
       // Ignore quota errors
     }
     saveNativeHistorySnapshot(snapshot.phoneE164, json);
+    syncHistoryToIdb(snapshot.phoneE164, trimmed);
   } catch {
     // Ignore serialization errors
   }
@@ -142,6 +258,7 @@ export function clearLocalHistory(phoneE164: string): void {
     // Ignore storage errors
   }
   clearNativeHistorySnapshot(phoneE164);
+  syncHistoryToIdb(phoneE164, null);
 }
 
 function readDraftMap(selfKey: string): Record<string, string> {
@@ -232,9 +349,15 @@ export function migrateSelfUserId(
       })),
     };
   }
+  const nextFeed = snap.homeFeed.map((item) =>
+    item.lastMessage && item.lastMessage.senderId === oldId
+      ? { ...item, lastMessage: { ...item.lastMessage, senderId: newSelfUserId } }
+      : item
+  );
   const updated: LocalHistorySnapshot = {
     ...snap,
     selfUserId: newSelfUserId,
+    homeFeed: nextFeed,
     threads: nextThreads,
   };
   saveLocalHistory(updated);
@@ -445,6 +568,18 @@ export function buildHistoryRestorePayload(
 
   for (const f of snap.friendsList) registerPeer(f);
   for (const h of snap.homeFeed) registerPeer(h.peer);
+  for (const [key, thread] of Object.entries(snap.threads)) {
+    const tPhone = thread.peerPhone || (key.startsWith('+') ? key : '');
+    if (tPhone && thread.peerId && !peerById.has(thread.peerId)) {
+      const entry = peersByPhone.get(tPhone) || {
+        phoneE164: tPhone,
+        displayName: '',
+        countryIso: 'US',
+      };
+      peerById.set(thread.peerId, entry);
+      peersByPhone.set(tPhone, entry);
+    }
+  }
 
   const calls: Array<{
     id: string;
