@@ -44,6 +44,7 @@ import {
 } from './session.ts';
 import {
   acceptIncomingCallById,
+  endCallById,
   isUserOnline,
   notifyCallerRinging,
   registerBackgroundStream,
@@ -2393,6 +2394,8 @@ export function createApiRouter(): Router {
 
   router.get('/events/stream', requireAuth, (req: AuthedRequest, res) => {
     const user = req.user!;
+    req.socket?.setKeepAlive?.(true, 10_000);
+    res.socket?.setNoDelay?.(true);
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
@@ -2429,10 +2432,18 @@ export function createApiRouter(): Router {
     }
 
     const heartbeat = setInterval(() => {
-      if (!res.writableEnded) {
-        res.write(': ping\n\n');
+      if (res.destroyed || res.writableEnded) {
+        clearInterval(heartbeat);
+        unregisterBackgroundStream(user.id, res);
+        return;
       }
-    }, 9_000);
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(heartbeat);
+        unregisterBackgroundStream(user.id, res);
+      }
+    }, 8_000);
 
     req.on('close', () => {
       clearInterval(heartbeat);
@@ -2491,6 +2502,12 @@ export function createApiRouter(): Router {
     const user = req.user!;
     const declined = rejectIncomingCallById(req.params.id, user.id);
     res.json({ ok: true, declined });
+  });
+
+  router.post('/calls/:id/end', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const ended = endCallById(req.params.id, user.id);
+    res.json({ ok: true, ended });
   });
 
   const getStoryConnectedIds = (uid: string): Set<string> => {

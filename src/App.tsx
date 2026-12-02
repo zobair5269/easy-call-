@@ -202,6 +202,10 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
   const cameraOffRef = useRef(false);
   const speakerOnRef = useRef(true);
   const dataSaverRef = useRef(false);
+  const handledCallIdsRef = useRef<Set<string>>(new Set());
+  const cancelledPendingOutgoingRef = useRef(false);
+  const stopRingFollowupTimerRef = useRef<number | null>(null);
+  const hadCallSessionRef = useRef(false);
 
   const [callSession, setCallSession] = useState<ActiveCallSession | null>(null);
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
@@ -770,6 +774,34 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     }
   }, [user, refreshAllData]);
 
+  const stopAllRinging = useCallback((withNativeFollowup = true) => {
+    ringtone.stop();
+    stopNativeRinging();
+    if (stopRingFollowupTimerRef.current !== null) {
+      window.clearTimeout(stopRingFollowupTimerRef.current);
+      stopRingFollowupTimerRef.current = null;
+    }
+    if (withNativeFollowup) {
+      stopRingFollowupTimerRef.current = window.setTimeout(() => {
+        stopRingFollowupTimerRef.current = null;
+        if (!callSessionRef.current || callSessionRef.current.phase !== 'ringing') {
+          ringtone.stop();
+          stopNativeRinging();
+        }
+      }, 350);
+    }
+  }, []);
+
+  const markCallIdHandled = useCallback((callId: string | null | undefined) => {
+    if (!callId || callId === 'pending') return;
+    const set = handledCallIdsRef.current;
+    set.add(callId);
+    if (set.size > 100) {
+      const oldest = set.values().next().value;
+      if (oldest) set.delete(oldest);
+    }
+  }, []);
+
   const checkPendingIncomingCall = useCallback(async () => {
     if (!user) return;
     const nativeAcceptId = consumeNativePendingAcceptCallId();
@@ -801,11 +833,15 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       }>('/api/calls/active-incoming');
       if (res.incoming && !callSessionRef.current) {
         const inc = res.incoming;
+        if (handledCallIdsRef.current.has(inc.callId)) {
+          stopAllRinging(false);
+          return;
+        }
         const shouldAutoAccept = pendingAcceptCallIdRef.current === inc.callId;
         if (shouldAutoAccept) {
           pendingAcceptCallIdRef.current = null;
-        }
-        if (!hasNativeAndroidBridge() && !shouldAutoAccept) {
+          stopAllRinging(true);
+        } else if (!hasNativeAndroidBridge()) {
           ringtone.startIncoming();
         }
         const nextSession: ActiveCallSession = {
@@ -825,7 +861,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     } catch {
       // Ignore transient check errors
     }
-  }, [user]);
+  }, [user, stopAllRinging]);
 
   useEffect(() => {
     if (!user) return;
@@ -858,6 +894,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     const onNativeAction = (ev: Event) => {
       const detail = (ev as CustomEvent<{ action?: string; callId?: string }>).detail;
       if (detail?.action === 'accept' && detail.callId) {
+        stopAllRinging(true);
         pendingAcceptCallIdRef.current = detail.callId;
         verifyWsLiveness();
         checkPendingIncomingCall();
@@ -880,11 +917,22 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       window.removeEventListener('easycall:resume', onVisibleOrResume);
       document.removeEventListener('visibilitychange', onVisibleOrResume);
     };
-  }, [user, refreshAllData, checkPendingIncomingCall]);
+  }, [user, refreshAllData, checkPendingIncomingCall, stopAllRinging]);
+
+  useEffect(() => {
+    if (callSession) {
+      hadCallSessionRef.current = true;
+      if (callSession.phase === 'connecting' || callSession.phase === 'connected') {
+        stopAllRinging(false);
+      }
+    } else if (hadCallSessionRef.current) {
+      hadCallSessionRef.current = false;
+      stopAllRinging(true);
+    }
+  }, [callSession, stopAllRinging]);
 
   const cleanupCallMedia = useCallback(() => {
-    ringtone.stop();
-    stopNativeRinging();
+    stopAllRinging(true);
     setNativeCallAudioMode(false, false);
     if (relayFallbackTimerRef.current !== null) {
       window.clearTimeout(relayFallbackTimerRef.current);
@@ -921,7 +969,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     setCameraOff(false);
     setCallDurationSec(0);
     setMediaError(null);
-  }, []);
+  }, [stopAllRinging]);
 
   const acquireUserMedia = useCallback(
     async (callType: 'audio' | 'video', desiredFacing: 'user' | 'environment' = 'user') => {
@@ -1384,6 +1432,15 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
           refreshAllData();
         } else if (msg.type === 'call:created') {
           const callId = String(msg.callId);
+          if (!callSessionRef.current && cancelledPendingOutgoingRef.current) {
+            cancelledPendingOutgoingRef.current = false;
+            markCallIdHandled(callId);
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'call:end', callId }));
+            }
+            apiFetch(`/api/calls/${encodeURIComponent(callId)}/end`, { method: 'POST' }).catch(() => {});
+            return;
+          }
           const deliveredNow = Boolean(msg.targetOnline);
           if (callSessionRef.current) {
             callSessionRef.current = {
@@ -1432,12 +1489,18 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
           const callId = String(msg.callId);
           const callType = msg.callType === 'video' ? 'video' : 'audio';
           const caller = msg.caller as PublicUser;
+          if (handledCallIdsRef.current.has(callId)) {
+            stopAllRinging(false);
+            return;
+          }
           if (blockedIdsRef.current.has(caller.id)) {
+            markCallIdHandled(callId);
             ws.send(JSON.stringify({ type: 'call:reject', callId }));
             return;
           }
           if (callSessionRef.current) {
             if (callSessionRef.current.callId !== callId) {
+              markCallIdHandled(callId);
               ws.send(JSON.stringify({ type: 'call:reject', callId }));
             }
             return;
@@ -1445,7 +1508,9 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
           const shouldAutoAccept = pendingAcceptCallIdRef.current === callId;
           if (shouldAutoAccept) {
             pendingAcceptCallIdRef.current = null;
+            stopAllRinging(true);
           } else {
+            stopNativeRinging();
             ringtone.startIncoming();
           }
           const nextSession: ActiveCallSession = {
@@ -1473,8 +1538,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
           const callId = String(msg.callId);
           const current = callSessionRef.current;
           if (!current || current.callId !== callId) return;
-          ringtone.stop();
-          stopNativeRinging();
+          stopAllRinging(true);
           if (current.direction !== 'outgoing' || pcRef.current) return;
           setNativeCallAudioMode(true, speakerOnRef.current);
           setCallSession((prev) => (prev ? { ...prev, phase: 'connecting' } : prev));
@@ -1492,6 +1556,9 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
             })
           );
         } else if (msg.type === 'call:rejected' || msg.type === 'call:ended') {
+          if (typeof msg.callId === 'string') {
+            markCallIdHandled(msg.callId);
+          }
           cleanupCallMedia();
           refreshAllData();
         } else if (msg.type === 'webrtc:offer') {
@@ -1593,7 +1660,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [user, refreshAllData, cleanupCallMedia, createPeerConnection, activateMediaRelay, scheduleRelayFallback]);
+  }, [user, refreshAllData, cleanupCallMedia, createPeerConnection, activateMediaRelay, scheduleRelayFallback, markCallIdHandled, stopAllRinging]);
 
   const startOutgoingCall = async (peer: PublicUser, callType: 'audio' | 'video') => {
     if (callSessionRef.current) return;
@@ -1608,6 +1675,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       Notification.requestPermission().catch(() => {});
     }
 
+    cancelledPendingOutgoingRef.current = false;
     const sessionDraft: ActiveCallSession = {
       callId: 'pending',
       direction: 'outgoing',
@@ -1657,8 +1725,8 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     async (explicitSession?: ActiveCallSession) => {
       const current = explicitSession || callSessionRef.current;
       if (!current || pcRef.current) return;
-      ringtone.stop();
-      stopNativeRinging();
+      markCallIdHandled(current.callId);
+      stopAllRinging(true);
       setNativeCallAudioMode(true, speakerOnRef.current);
       try {
         const AC =
@@ -1717,7 +1785,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         wsRef.current.send(JSON.stringify({ type: 'call:sync', callId: current.callId }));
       }
     },
-    [acquireUserMedia, createPeerConnection, scheduleRelayFallback]
+    [acquireUserMedia, createPeerConnection, scheduleRelayFallback, markCallIdHandled, stopAllRinging]
   );
 
   useEffect(() => {
@@ -1726,8 +1794,15 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
 
   const rejectIncomingCall = () => {
     const current = callSessionRef.current;
-    if (current && wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'call:reject', callId: current.callId }));
+    stopAllRinging(true);
+    if (current && current.callId !== 'pending') {
+      markCallIdHandled(current.callId);
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({ type: 'call:reject', callId: current.callId }));
+      }
+      apiFetch(`/api/calls/${encodeURIComponent(current.callId)}/decline`, {
+        method: 'POST',
+      }).catch(() => {});
     }
     cleanupCallMedia();
     refreshAllData();
@@ -1735,8 +1810,19 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
 
   const endActiveCall = () => {
     const current = callSessionRef.current;
-    if (current && current.callId !== 'pending' && wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'call:end', callId: current.callId }));
+    stopAllRinging(true);
+    if (current) {
+      if (current.callId === 'pending') {
+        cancelledPendingOutgoingRef.current = true;
+      } else {
+        markCallIdHandled(current.callId);
+        if (wsRef.current?.readyState === WebSocket.OPEN) {
+          wsRef.current.send(JSON.stringify({ type: 'call:end', callId: current.callId }));
+        }
+        apiFetch(`/api/calls/${encodeURIComponent(current.callId)}/end`, {
+          method: 'POST',
+        }).catch(() => {});
+      }
     }
     cleanupCallMedia();
     refreshAllData();

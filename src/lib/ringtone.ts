@@ -84,7 +84,9 @@ export function getRingtoneFileUrl(id: RomanticRingtoneId): string {
 class RingtonePlayer {
   private ctx: AudioContext | null = null;
   private timer: number | null = null;
+  private safetyStopTimer: number | null = null;
   private incomingAudio: HTMLAudioElement | null = null;
+  private playToken = 0;
 
   private playTone(freq: number, durationMs: number, delayMs = 0, gainVal = 0.22) {
     if (!this.ctx) return;
@@ -118,13 +120,27 @@ class RingtonePlayer {
     harmonic.stop(now + durationMs / 1000 + 0.03);
   }
 
-  private startRomanticSynthLoop() {
+  private scheduleSafetyStop(expectedToken: number) {
+    if (this.safetyStopTimer !== null) {
+      clearTimeout(this.safetyStopTimer);
+    }
+    this.safetyStopTimer = window.setTimeout(() => {
+      if (this.playToken === expectedToken) {
+        this.stop();
+      }
+    }, 55_000);
+  }
+
+  private startRomanticSynthLoop(expectedToken: number) {
+    if (this.playToken !== expectedToken) return;
     try {
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      this.ctx = new AudioCtx();
+      const ctx = new AudioCtx();
+      this.ctx = ctx;
       const phrase = () => {
+        if (this.playToken !== expectedToken || this.ctx !== ctx) return;
         // Backup imo-style romantic marimba motif
         this.playTone(659.25, 420, 0, 0.24);
         this.playTone(783.99, 420, 200, 0.25);
@@ -155,6 +171,8 @@ class RingtonePlayer {
 
   private playWavUrl(url: string) {
     this.stop();
+    const token = this.playToken;
+    this.scheduleSafetyStop(token);
     try {
       const audio = new Audio(url);
       audio.loop = true;
@@ -163,14 +181,16 @@ class RingtonePlayer {
       const playPromise = audio.play();
       if (playPromise && typeof playPromise.catch === 'function') {
         playPromise.catch(() => {
-          if (this.incomingAudio === audio) {
+          if (this.playToken === token && this.incomingAudio === audio) {
             this.incomingAudio = null;
-            this.startRomanticSynthLoop();
+            this.startRomanticSynthLoop(token);
           }
         });
       }
     } catch {
-      this.startRomanticSynthLoop();
+      if (this.playToken === token) {
+        this.startRomanticSynthLoop(token);
+      }
     }
   }
 
@@ -184,12 +204,16 @@ class RingtonePlayer {
 
   startOutgoing() {
     this.stop();
+    const token = this.playToken;
+    this.scheduleSafetyStop(token);
     try {
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      this.ctx = new AudioCtx();
+      const ctx = new AudioCtx();
+      this.ctx = ctx;
       const pulse = () => {
+        if (this.playToken !== token || this.ctx !== ctx) return;
         this.playTone(440, 750, 0, 0.05);
         this.playTone(480, 750, 0, 0.04);
       };
@@ -201,22 +225,33 @@ class RingtonePlayer {
   }
 
   stop() {
+    this.playToken += 1;
+    if (this.safetyStopTimer !== null) {
+      clearTimeout(this.safetyStopTimer);
+      this.safetyStopTimer = null;
+    }
     if (this.incomingAudio) {
+      const audio = this.incomingAudio;
+      this.incomingAudio = null;
       try {
-        this.incomingAudio.pause();
-        this.incomingAudio.currentTime = 0;
+        audio.loop = false;
+        audio.pause();
+        audio.currentTime = 0;
+        audio.removeAttribute('src');
+        audio.src = '';
+        audio.load();
       } catch {
         // Ignore stop errors
       }
-      this.incomingAudio = null;
     }
     if (this.timer !== null) {
       clearInterval(this.timer);
       this.timer = null;
     }
     if (this.ctx) {
-      this.ctx.close().catch(() => {});
+      const ctx = this.ctx;
       this.ctx = null;
+      ctx.close().catch(() => {});
     }
   }
 }

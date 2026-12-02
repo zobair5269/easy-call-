@@ -52,7 +52,13 @@ export function isUserOnline(userId: string): boolean {
   const wsSet = userSockets.get(userId);
   if (wsSet && wsSet.size > 0) return true;
   const bgSet = backgroundStreams.get(userId);
-  return Boolean(bgSet && bgSet.size > 0);
+  if (!bgSet || bgSet.size === 0) return false;
+  for (const res of bgSet) {
+    if (!res.destroyed && !res.writableEnded) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function registerBackgroundStream(userId: string, res: ServerResponse): void {
@@ -61,6 +67,12 @@ export function registerBackgroundStream(userId: string, res: ServerResponse): v
   if (!set) {
     set = new Set<ServerResponse>();
     backgroundStreams.set(userId, set);
+  } else {
+    for (const existing of Array.from(set)) {
+      if (existing.destroyed || existing.writableEnded) {
+        set.delete(existing);
+      }
+    }
   }
   set.add(res);
   db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(Date.now(), userId);
@@ -105,10 +117,16 @@ export function sendToUser(userId: string, payload: unknown): boolean {
     const bgSet = backgroundStreams.get(userId);
     if (bgSet && bgSet.size > 0) {
       const sseFrame = `data: ${serialized}\n\n`;
-      for (const res of bgSet) {
-        if (!res.writableEnded) {
+      for (const res of Array.from(bgSet)) {
+        if (res.destroyed || res.writableEnded) {
+          unregisterBackgroundStream(userId, res);
+          continue;
+        }
+        try {
           res.write(sseFrame);
           sent = true;
+        } catch {
+          unregisterBackgroundStream(userId, res);
         }
       }
     }
@@ -294,6 +312,11 @@ export function acceptIncomingCallById(callId: string, userId: string): {
     return { ok: false };
   }
   if (call.status === 'active') {
+    sendToUser(call.callee_id, {
+      type: 'call:accepted',
+      callId,
+      byUserId: userId,
+    });
     return { ok: true, alreadyActive: true };
   }
   if (call.status !== 'ringing') {
@@ -340,7 +363,13 @@ export function rejectIncomingCallById(callId: string, userId: string): boolean 
     .get(callId, userId) as
     | { id: string; caller_id: string; callee_id: string; status: string }
     | undefined;
-  if (!call || call.status !== 'ringing') return false;
+  if (!call) return false;
+  if (call.status !== 'ringing') {
+    if (call.status !== 'active') {
+      sendToUser(userId, { type: 'call:ended', callId, reason: call.status });
+    }
+    return false;
+  }
 
   clearRingTimeout(callId);
   deliveredCallIds.delete(callId);
@@ -358,6 +387,86 @@ export function rejectIncomingCallById(callId: string, userId: string): boolean 
     type: 'call:ended',
     callId,
     reason: 'rejected',
+  });
+  sendToUser(call.caller_id, { type: 'calls:refresh' });
+  sendToUser(call.callee_id, { type: 'calls:refresh' });
+  return true;
+}
+
+export function endCallById(callId: string, userId: string): boolean {
+  if (!callId) return false;
+  const call = db
+    .prepare('SELECT * FROM call_records WHERE id = ? AND (caller_id = ? OR callee_id = ?)')
+    .get(callId, userId, userId) as
+    | {
+        id: string;
+        caller_id: string;
+        callee_id: string;
+        call_type: string;
+        status: string;
+        answered_at: number | null;
+      }
+    | undefined;
+  if (!call) return false;
+  if (['completed', 'missed', 'rejected', 'cancelled'].includes(call.status)) {
+    sendToUser(userId, {
+      type: 'call:ended',
+      callId,
+      reason: call.status,
+      durationSec: 0,
+    });
+    return false;
+  }
+
+  clearRingTimeout(callId);
+  deliveredCallIds.delete(callId);
+  activeCallSignals.delete(callId);
+  const endedAt = Date.now();
+  let nextStatus = 'completed';
+  let durationSec = 0;
+  let calleeSeenVal = 1;
+
+  if (call.answered_at) {
+    durationSec = Math.max(1, Math.round((endedAt - call.answered_at) / 1000));
+    nextStatus = 'completed';
+    calleeSeenVal = 1;
+  } else {
+    nextStatus = userId === call.caller_id ? 'cancelled' : 'missed';
+    calleeSeenVal = 0;
+    if (nextStatus === 'cancelled') {
+      const caller = db
+        .prepare('SELECT display_name, phone_e164 FROM users WHERE id = ?')
+        .get(call.caller_id) as { display_name: string; phone_e164: string } | undefined;
+      const notifId = crypto.randomUUID();
+      db.prepare(
+        `INSERT INTO notifications (id, user_id, type, title, body, related_user_id, created_at)
+         VALUES (?, ?, 'missed_call', 'Missed call', ?, ?, ?)`
+      ).run(
+        notifId,
+        call.callee_id,
+        `Missed ${call.call_type} call from ${caller?.display_name || caller?.phone_e164 || 'Contact'}`,
+        call.caller_id,
+        endedAt
+      );
+      sendToUser(call.callee_id, { type: 'notifications:refresh' });
+    }
+  }
+
+  db.prepare(
+    `UPDATE call_records SET status = ?, ended_at = ?, duration_sec = ?, callee_seen = ? WHERE id = ?`
+  ).run(nextStatus, endedAt, durationSec, calleeSeenVal, callId);
+
+  sendToUser(call.caller_id, {
+    type: 'call:ended',
+    callId,
+    reason: 'hangup',
+    durationSec,
+  });
+  sendToUser(call.callee_id, {
+    type: 'call:ended',
+    callId,
+    reason: 'hangup',
+    durationSec,
   });
   sendToUser(call.caller_id, { type: 'calls:refresh' });
   sendToUser(call.callee_id, { type: 'calls:refresh' });
@@ -544,11 +653,30 @@ export function initWebSocketServer(httpServer: HttpServer) {
         const callId = crypto.randomUUID();
         const now = Date.now();
         // Expire any stale ringing calls for this caller/callee pair so old calls never block new ones
-        db.prepare(
-          `UPDATE call_records
-           SET status = 'missed', ended_at = ?
-           WHERE status = 'ringing' AND (caller_id = ? OR (callee_id = ? AND started_at < ?))`
-        ).run(now, userId, targetUserId, now - 45_000);
+        const staleRinging = db
+          .prepare(
+            `SELECT id, caller_id, callee_id FROM call_records
+             WHERE status = 'ringing' AND (caller_id = ? OR (callee_id = ? AND started_at < ?))`
+          )
+          .all(userId, targetUserId, now - 45_000) as Array<{
+          id: string;
+          caller_id: string;
+          callee_id: string;
+        }>;
+        if (staleRinging.length > 0) {
+          db.prepare(
+            `UPDATE call_records
+             SET status = 'missed', ended_at = ?
+             WHERE status = 'ringing' AND (caller_id = ? OR (callee_id = ? AND started_at < ?))`
+          ).run(now, userId, targetUserId, now - 45_000);
+          for (const stale of staleRinging) {
+            clearRingTimeout(stale.id);
+            deliveredCallIds.delete(stale.id);
+            activeCallSignals.delete(stale.id);
+            sendToUser(stale.callee_id, { type: 'call:ended', callId: stale.id, reason: 'replaced' });
+            sendToUser(stale.caller_id, { type: 'call:ended', callId: stale.id, reason: 'replaced' });
+          }
+        }
 
         db.prepare(
           `INSERT INTO call_records (id, caller_id, callee_id, call_type, status, started_at)
@@ -653,67 +781,7 @@ export function initWebSocketServer(httpServer: HttpServer) {
 
       if (msg.type === 'call:end') {
         const callId = typeof msg.callId === 'string' ? msg.callId : '';
-        const call = db
-          .prepare('SELECT * FROM call_records WHERE id = ? AND (caller_id = ? OR callee_id = ?)')
-          .get(callId, userId, userId) as
-          | {
-              id: string;
-              caller_id: string;
-              callee_id: string;
-              call_type: string;
-              status: string;
-              answered_at: number | null;
-            }
-          | undefined;
-        if (!call || ['completed', 'missed', 'rejected', 'cancelled'].includes(call.status)) return;
-
-        clearRingTimeout(callId);
-        deliveredCallIds.delete(callId);
-        activeCallSignals.delete(callId);
-        const endedAt = Date.now();
-        let nextStatus = 'completed';
-        let durationSec = 0;
-        let calleeSeenVal = 1;
-
-        if (call.answered_at) {
-          durationSec = Math.max(1, Math.round((endedAt - call.answered_at) / 1000));
-          nextStatus = 'completed';
-          calleeSeenVal = 1;
-        } else {
-          nextStatus = userId === call.caller_id ? 'cancelled' : 'missed';
-          calleeSeenVal = 0;
-          if (nextStatus === 'cancelled') {
-            const caller = db
-              .prepare('SELECT display_name, phone_e164 FROM users WHERE id = ?')
-              .get(call.caller_id) as { display_name: string; phone_e164: string } | undefined;
-            const notifId = crypto.randomUUID();
-            db.prepare(
-              `INSERT INTO notifications (id, user_id, type, title, body, related_user_id, created_at)
-               VALUES (?, ?, 'missed_call', 'Missed call', ?, ?, ?)`
-            ).run(
-              notifId,
-              call.callee_id,
-              `Missed ${call.call_type} call from ${caller?.display_name || caller?.phone_e164 || 'Contact'}`,
-              call.caller_id,
-              endedAt
-            );
-            sendToUser(call.callee_id, { type: 'notifications:refresh' });
-          }
-        }
-
-        db.prepare(
-          `UPDATE call_records SET status = ?, ended_at = ?, duration_sec = ?, callee_seen = ? WHERE id = ?`
-        ).run(nextStatus, endedAt, durationSec, calleeSeenVal, callId);
-
-        const peerId = call.caller_id === userId ? call.callee_id : call.caller_id;
-        sendToUser(peerId, {
-          type: 'call:ended',
-          callId,
-          reason: 'hangup',
-          durationSec,
-        });
-        sendToUser(call.caller_id, { type: 'calls:refresh' });
-        sendToUser(call.callee_id, { type: 'calls:refresh' });
+        endCallById(callId, userId);
         return;
       }
 

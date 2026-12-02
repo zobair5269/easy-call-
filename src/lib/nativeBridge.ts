@@ -13,6 +13,8 @@ interface EasyCallNativeApi {
   setSpeakerphone?: (speakerOn: boolean) => void;
   setRingtone?: (ringtoneId: string) => void;
   consumePendingAcceptCallId?: () => string;
+  getCallDisplayStatusJson?: () => string;
+  openCallDisplayPermissions?: () => void;
   getDeviceContactsJson?: () => string;
   getDeviceContactsWithNamesJson?: () => string;
 }
@@ -136,6 +138,47 @@ export function consumeNativePendingAcceptCallId(): string {
     return window.EasyCallNative?.consumePendingAcceptCallId?.() || '';
   } catch {
     return '';
+  }
+}
+
+export interface NativeCallDisplayStatus {
+  supported: boolean;
+  canDrawOverlays: boolean;
+  canUseFullScreenIntent: boolean;
+  ignoringBatteryOptimizations: boolean;
+  notificationsEnabled: boolean;
+}
+
+export function getNativeCallDisplayStatus(): NativeCallDisplayStatus {
+  try {
+    const raw = window.EasyCallNative?.getCallDisplayStatusJson?.();
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<NativeCallDisplayStatus>;
+      return {
+        supported: true,
+        canDrawOverlays: Boolean(parsed.canDrawOverlays),
+        canUseFullScreenIntent: parsed.canUseFullScreenIntent !== false,
+        ignoringBatteryOptimizations: Boolean(parsed.ignoringBatteryOptimizations),
+        notificationsEnabled: parsed.notificationsEnabled !== false,
+      };
+    }
+  } catch {
+    // Older APK or browser context
+  }
+  return {
+    supported: false,
+    canDrawOverlays: true,
+    canUseFullScreenIntent: true,
+    ignoringBatteryOptimizations: true,
+    notificationsEnabled: true,
+  };
+}
+
+export function openNativeCallDisplayPermissions(): void {
+  try {
+    window.EasyCallNative?.openCallDisplayPermissions?.();
+  } catch {
+    // Ignore when running outside APK
   }
 }
 
