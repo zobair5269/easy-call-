@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { AdminBuilderPage } from './components/AdminBuilderPage';
 import { Avatar } from './components/Avatar';
+import { CallDisplayPermissionModal } from './components/CallDisplayPermissionModal';
 import { CallOverlay, type ActiveCallSession } from './components/CallOverlay';
 import { CallsTab } from './components/CallsTab';
 import { ChatDrawer } from './components/ChatDrawer';
@@ -35,17 +36,21 @@ import {
   applyLiveOtaUpdate,
   checkForLiveOtaUpdate,
   dismissOtaUpdateForSession,
+  getActiveBuildId,
 } from './lib/otaUpdate';
 import {
   clearNativeSessionAuth,
   consumeNativePendingAcceptCallId,
+  getNativeCallDisplayStatus,
   getNativeDeviceContactsWithNames,
+  hasMissingCallDisplayPermissions,
   hasNativeAndroidBridge,
   setNativeCallAudioMode,
   setNativeRingtone,
   setNativeSpeakerphone,
   stopNativeRinging,
   syncNativeSessionAuth,
+  type NativeCallDisplayStatus,
 } from './lib/nativeBridge';
 import {
   buildHistoryRestorePayload,
@@ -169,6 +174,11 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
   const [groupCreatorOpen, setGroupCreatorOpen] = useState(false);
   const [photoPreview, setPhotoPreview] = useState<PhotoViewerTarget | null>(null);
   const [liveMessages, setLiveMessages] = useState<ChatMessage[]>([]);
+  const [nativeDisplayStatus, setNativeDisplayStatus] = useState<NativeCallDisplayStatus>(() =>
+    getNativeCallDisplayStatus()
+  );
+  const [callPermModalOpen, setCallPermModalOpen] = useState(false);
+  const callPermCheckedKeyRef = useRef<string | null>(null);
   const [isOnline, setIsOnline] = useState(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
@@ -334,6 +344,86 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     setOtaUpdateError(null);
   }, [pendingUpdateBuildId]);
 
+  const handleDismissCallPermModal = useCallback(() => {
+    setCallPermModalOpen(false);
+    try {
+      const buildKey = getActiveBuildId() || '1';
+      window.localStorage.setItem('easycall_perm_prompt_dismissed_build', buildKey);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  // Automatically prompt for Appear on Top / call display permissions on launch, login, and after updates
+  useEffect(() => {
+    if (!user || booting || sessionReconnectError || pendingUpdateBuildId) {
+      return;
+    }
+
+    const buildKey = getActiveBuildId() || '1';
+    const checkKey = `${user.id}:${buildKey}`;
+    let timer: number | null = null;
+
+    const statusNow = getNativeCallDisplayStatus();
+    setNativeDisplayStatus(statusNow);
+
+    if (
+      hasMissingCallDisplayPermissions(statusNow) &&
+      callPermCheckedKeyRef.current !== checkKey
+    ) {
+      callPermCheckedKeyRef.current = checkKey;
+      let dismissedForBuild = '';
+      try {
+        dismissedForBuild =
+          window.localStorage.getItem('easycall_perm_prompt_dismissed_build') || '';
+      } catch {
+        dismissedForBuild = '';
+      }
+
+      if (dismissedForBuild !== buildKey) {
+        timer = window.setTimeout(() => {
+          const latest = getNativeCallDisplayStatus();
+          setNativeDisplayStatus(latest);
+          if (hasMissingCallDisplayPermissions(latest) && !callSessionRef.current) {
+            setCallPermModalOpen(true);
+          }
+        }, 650);
+      }
+    }
+
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [user, booting, sessionReconnectError, pendingUpdateBuildId]);
+
+  // Keep call-display permission status live when returning from Android Settings
+  useEffect(() => {
+    if (!user) return;
+    let closeTimer: number | null = null;
+
+    const refreshPermStatus = () => {
+      if (document.visibilityState === 'hidden') return;
+      const latest = getNativeCallDisplayStatus();
+      setNativeDisplayStatus(latest);
+      if (callPermModalOpen && !hasMissingCallDisplayPermissions(latest)) {
+        if (closeTimer !== null) window.clearTimeout(closeTimer);
+        closeTimer = window.setTimeout(() => {
+          setCallPermModalOpen(false);
+        }, 900);
+      }
+    };
+
+    window.addEventListener('easycall:resume', refreshPermStatus);
+    window.addEventListener('focus', refreshPermStatus);
+    document.addEventListener('visibilitychange', refreshPermStatus);
+    return () => {
+      if (closeTimer !== null) window.clearTimeout(closeTimer);
+      window.removeEventListener('easycall:resume', refreshPermStatus);
+      window.removeEventListener('focus', refreshPermStatus);
+      document.removeEventListener('visibilitychange', refreshPermStatus);
+    };
+  }, [user, callPermModalOpen]);
+
   useEffect(() => {
     if (wsConnected) {
       setIsOnline(true);
@@ -375,7 +465,10 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         setAuthToken(res.token);
       }
       if (resolvedTok) {
-        syncNativeSessionAuth(resolveApiUrl(''), resolvedTok, res.user.id);
+        const apiBase = resolveApiUrl('');
+        if (/^https?:\/\//i.test(apiBase)) {
+          syncNativeSessionAuth(apiBase, resolvedTok, res.user.id);
+        }
       }
       saveCachedSelfProfile(res.user);
       setSessionReconnectError(null);
@@ -684,7 +777,10 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
 
         const activeTok = getAuthToken();
         if (activeTok) {
-          syncNativeSessionAuth(resolveApiUrl(''), activeTok, user.id);
+          const apiBase = resolveApiUrl('');
+          if (/^https?:\/\//i.test(apiBase)) {
+            syncNativeSessionAuth(apiBase, activeTok, user.id);
+          }
         }
 
         if (historyRestoredPhoneRef.current !== user.phoneE164) {
@@ -802,12 +898,56 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     }
   }, []);
 
+  const cleanupCallMedia = useCallback(() => {
+    stopAllRinging(true);
+    setNativeCallAudioMode(false, false);
+    if (relayFallbackTimerRef.current !== null) {
+      window.clearTimeout(relayFallbackTimerRef.current);
+      relayFallbackTimerRef.current = null;
+    }
+    if (relayRef.current) {
+      relayRef.current.stop();
+      relayRef.current = null;
+    }
+    relayActiveRef.current = false;
+    setRelayActive(false);
+    pendingOutIceRef.current = [];
+    if (pcRef.current) {
+      pcRef.current.onicecandidate = null;
+      pcRef.current.ontrack = null;
+      pcRef.current.onconnectionstatechange = null;
+      pcRef.current.oniceconnectionstatechange = null;
+      pcRef.current.close();
+      pcRef.current = null;
+    }
+    if (localStreamRef.current) {
+      localStreamRef.current.getTracks().forEach((tr) => tr.stop());
+      localStreamRef.current = null;
+    }
+    remoteStreamRef.current = null;
+    pendingIceRef.current = [];
+    pendingOfferRef.current = null;
+    callSessionRef.current = null;
+    setLocalStream(null);
+    setRemoteStream(null);
+    setRelayVideoFrame(null);
+    setCallSession(null);
+    setMuted(false);
+    setCameraOff(false);
+    setCallDurationSec(0);
+    setMediaError(null);
+  }, [stopAllRinging]);
+
   const checkPendingIncomingCall = useCallback(async () => {
     if (!user) return;
     const nativeAcceptId = consumeNativePendingAcceptCallId();
     if (nativeAcceptId) {
       pendingAcceptCallIdRef.current = nativeAcceptId;
     }
+
+    const isHiddenInNativeApk =
+      hasNativeAndroidBridge() &&
+      (document.visibilityState === 'hidden' || document.hidden);
 
     if (callSessionRef.current) {
       if (
@@ -818,6 +958,30 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       ) {
         pendingAcceptCallIdRef.current = null;
         void acceptIncomingCallRef.current(callSessionRef.current);
+        return;
+      }
+      if (
+        !isHiddenInNativeApk &&
+        callSessionRef.current.direction === 'incoming' &&
+        callSessionRef.current.phase === 'ringing'
+      ) {
+        const currentCallId = callSessionRef.current.callId;
+        try {
+          const res = await apiFetch<{
+            incoming: { callId: string } | null;
+          }>('/api/calls/active-incoming');
+          if (!res.incoming || res.incoming.callId !== currentCallId) {
+            markCallIdHandled(currentCallId);
+            cleanupCallMedia();
+            return;
+          }
+          if (hasNativeAndroidBridge()) {
+            stopNativeRinging();
+            ringtone.startIncoming();
+          }
+        } catch {
+          // Keep current session on transient network error
+        }
       }
       return;
     }
@@ -841,7 +1005,8 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         if (shouldAutoAccept) {
           pendingAcceptCallIdRef.current = null;
           stopAllRinging(true);
-        } else if (!hasNativeAndroidBridge()) {
+        } else if (!isHiddenInNativeApk) {
+          stopNativeRinging();
           ringtone.startIncoming();
         }
         const nextSession: ActiveCallSession = {
@@ -861,7 +1026,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     } catch {
       // Ignore transient check errors
     }
-  }, [user, stopAllRinging]);
+  }, [user, stopAllRinging, markCallIdHandled, cleanupCallMedia]);
 
   useEffect(() => {
     if (!user) return;
@@ -903,6 +1068,13 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
 
     const onVisibleOrResume = () => {
       if (document.visibilityState !== 'hidden') {
+        if (hasNativeAndroidBridge()) {
+          const activeTok = getAuthToken();
+          const apiBase = resolveApiUrl('');
+          if (activeTok && /^https?:\/\//i.test(apiBase)) {
+            syncNativeSessionAuth(apiBase, activeTok, user.id);
+          }
+        }
         verifyWsLiveness();
         refreshAllData();
         checkPendingIncomingCall();
@@ -930,46 +1102,6 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       stopAllRinging(true);
     }
   }, [callSession, stopAllRinging]);
-
-  const cleanupCallMedia = useCallback(() => {
-    stopAllRinging(true);
-    setNativeCallAudioMode(false, false);
-    if (relayFallbackTimerRef.current !== null) {
-      window.clearTimeout(relayFallbackTimerRef.current);
-      relayFallbackTimerRef.current = null;
-    }
-    if (relayRef.current) {
-      relayRef.current.stop();
-      relayRef.current = null;
-    }
-    relayActiveRef.current = false;
-    setRelayActive(false);
-    pendingOutIceRef.current = [];
-    if (pcRef.current) {
-      pcRef.current.onicecandidate = null;
-      pcRef.current.ontrack = null;
-      pcRef.current.onconnectionstatechange = null;
-      pcRef.current.oniceconnectionstatechange = null;
-      pcRef.current.close();
-      pcRef.current = null;
-    }
-    if (localStreamRef.current) {
-      localStreamRef.current.getTracks().forEach((tr) => tr.stop());
-      localStreamRef.current = null;
-    }
-    remoteStreamRef.current = null;
-    pendingIceRef.current = [];
-    pendingOfferRef.current = null;
-    callSessionRef.current = null;
-    setLocalStream(null);
-    setRemoteStream(null);
-    setRelayVideoFrame(null);
-    setCallSession(null);
-    setMuted(false);
-    setCameraOff(false);
-    setCallDurationSec(0);
-    setMediaError(null);
-  }, [stopAllRinging]);
 
   const acquireUserMedia = useCallback(
     async (callType: 'audio' | 'video', desiredFacing: 'user' | 'environment' = 'user') => {
@@ -1506,10 +1638,13 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
             return;
           }
           const shouldAutoAccept = pendingAcceptCallIdRef.current === callId;
+          const isHiddenInNativeApk =
+            hasNativeAndroidBridge() &&
+            (document.visibilityState === 'hidden' || document.hidden);
           if (shouldAutoAccept) {
             pendingAcceptCallIdRef.current = null;
             stopAllRinging(true);
-          } else {
+          } else if (!isHiddenInNativeApk) {
             stopNativeRinging();
             ringtone.startIncoming();
           }
@@ -1525,13 +1660,31 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
           setCallSession(nextSession);
           if (shouldAutoAccept) {
             void acceptIncomingCallRef.current(nextSession);
-          } else if ('Notification' in window && Notification.permission === 'granted') {
-            try {
-              new Notification(`Incoming ${callType} call`, {
-                body: `${caller.displayName} is calling you on EASY CALL`,
-              });
-            } catch {
-              // Android WebView may disallow direct Notification constructor
+          } else if (!hasNativeAndroidBridge() && 'Notification' in window && Notification.permission === 'granted') {
+            const title = `Incoming ${callType} call`;
+            const body = `${caller.displayName} is calling you on EASY CALL`;
+            if ('serviceWorker' in navigator) {
+              navigator.serviceWorker.ready
+                .then((reg) =>
+                  reg.showNotification(title, {
+                    body,
+                    tag: `call-${callId}`,
+                    requireInteraction: true,
+                  })
+                )
+                .catch(() => {
+                  try {
+                    new Notification(title, { body });
+                  } catch {
+                    // Ignore blocked Notification constructor
+                  }
+                });
+            } else {
+              try {
+                new Notification(title, { body });
+              } catch {
+                // Ignore blocked Notification constructor
+              }
             }
           }
         } else if (msg.type === 'call:accepted') {
@@ -2040,7 +2193,10 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
           onToggleDarkMode={() => setDarkMode((d) => !d)}
           onAuthenticated={(u, tok) => {
             setAuthToken(tok);
-            syncNativeSessionAuth(resolveApiUrl(''), tok, u.id);
+            const apiBase = resolveApiUrl('');
+            if (/^https?:\/\//i.test(apiBase)) {
+              syncNativeSessionAuth(apiBase, tok, u.id);
+            }
             saveCachedSelfProfile(u);
             setSessionReconnectError(null);
             setUser(u);
@@ -2431,6 +2587,8 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
           clearNativeSessionAuth();
           setAuthToken(null);
           historyRestoredPhoneRef.current = null;
+          callPermCheckedKeyRef.current = null;
+          setCallPermModalOpen(false);
           blockedIdsRef.current.clear();
           setMeOpen(false);
           setSubPage(null);
@@ -2458,6 +2616,8 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
           clearNativeSessionAuth();
           setAuthToken(null);
           historyRestoredPhoneRef.current = null;
+          callPermCheckedKeyRef.current = null;
+          setCallPermModalOpen(false);
           blockedIdsRef.current.clear();
           setMeOpen(false);
           setSubPage(null);
@@ -2583,6 +2743,12 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       />
 
       <PhotoViewerModal photo={photoPreview} onClose={() => setPhotoPreview(null)} />
+
+      <CallDisplayPermissionModal
+        open={callPermModalOpen && !callSession}
+        status={nativeDisplayStatus}
+        onDismiss={handleDismissCallPermModal}
+      />
 
       <CallOverlay
         language={language}

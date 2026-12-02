@@ -15,6 +15,7 @@ interface EasyCallNativeApi {
   consumePendingAcceptCallId?: () => string;
   getCallDisplayStatusJson?: () => string;
   openCallDisplayPermissions?: () => void;
+  openCallDisplayPermission?: (kind: string) => void;
   getDeviceContactsJson?: () => string;
   getDeviceContactsWithNamesJson?: () => string;
 }
@@ -149,6 +150,8 @@ export interface NativeCallDisplayStatus {
   notificationsEnabled: boolean;
 }
 
+export type CallDisplayPermissionKind = 'overlay' | 'fullscreen' | 'notifications' | 'battery';
+
 export function getNativeCallDisplayStatus(): NativeCallDisplayStatus {
   try {
     const raw = window.EasyCallNative?.getCallDisplayStatusJson?.();
@@ -174,8 +177,30 @@ export function getNativeCallDisplayStatus(): NativeCallDisplayStatus {
   };
 }
 
+export function hasMissingCallDisplayPermissions(status: NativeCallDisplayStatus): boolean {
+  return (
+    status.supported &&
+    (!status.canDrawOverlays ||
+      !status.canUseFullScreenIntent ||
+      !status.notificationsEnabled ||
+      !status.ignoringBatteryOptimizations)
+  );
+}
+
 export function openNativeCallDisplayPermissions(): void {
   try {
+    window.EasyCallNative?.openCallDisplayPermissions?.();
+  } catch {
+    // Ignore when running outside APK
+  }
+}
+
+export function openNativeCallDisplayPermission(kind: CallDisplayPermissionKind): void {
+  try {
+    if (window.EasyCallNative?.openCallDisplayPermission) {
+      window.EasyCallNative.openCallDisplayPermission(kind);
+      return;
+    }
     window.EasyCallNative?.openCallDisplayPermissions?.();
   } catch {
     // Ignore when running outside APK

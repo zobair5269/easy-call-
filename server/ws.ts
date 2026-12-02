@@ -50,7 +50,11 @@ const BG_EVENT_TYPES = new Set([
 
 export function isUserOnline(userId: string): boolean {
   const wsSet = userSockets.get(userId);
-  if (wsSet && wsSet.size > 0) return true;
+  if (wsSet && wsSet.size > 0) {
+    for (const ws of wsSet) {
+      if (ws.readyState === WebSocket.OPEN) return true;
+    }
+  }
   const bgSet = backgroundStreams.get(userId);
   if (!bgSet || bgSet.size === 0) return false;
   for (const res of bgSet) {
@@ -518,6 +522,33 @@ export function terminateCallsBetweenUsers(userA: string, userB: string): void {
 
 export function initWebSocketServer(httpServer: HttpServer) {
   const wss = new WebSocketServer({ noServer: true });
+  const aliveSockets = new WeakSet<WebSocket>();
+
+  const wsHeartbeat = setInterval(() => {
+    for (const ws of wss.clients) {
+      if (!aliveSockets.has(ws)) {
+        try {
+          ws.terminate();
+        } catch {
+          // Ignore terminate failures
+        }
+        continue;
+      }
+      aliveSockets.delete(ws);
+      try {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.ping();
+        }
+      } catch {
+        // Ignore ping errors
+      }
+    }
+  }, 20_000);
+  wsHeartbeat.unref();
+
+  wss.on('close', () => {
+    clearInterval(wsHeartbeat);
+  });
 
   httpServer.on('upgrade', (req, socket, head) => {
     const pathname = new URL(req.url || '/', 'http://localhost').pathname;
@@ -529,6 +560,10 @@ export function initWebSocketServer(httpServer: HttpServer) {
   });
 
   wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
+    aliveSockets.add(ws);
+    ws.on('pong', () => {
+      aliveSockets.add(ws);
+    });
     const reqUrl = new URL(req.url || '/ws', 'http://localhost');
     const queryToken = reqUrl.searchParams.get('token');
     const cookieToken = parseCookieToken(req.headers.cookie);

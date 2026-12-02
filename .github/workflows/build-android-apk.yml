@@ -2,6 +2,19 @@ name: Build EASY CALL Android APK
 
 on:
   workflow_dispatch:
+    inputs:
+      server_url:
+        description: 'Live Server URL embedded in APK'
+        required: false
+        default: 'https://easy-call-haib.onrender.com'
+      version_name:
+        description: 'APK Version Name'
+        required: false
+        default: '1.0.14'
+      version_code:
+        description: 'APK Version Code'
+        required: false
+        default: '14'
 
 jobs:
   build-apk:
@@ -15,32 +28,18 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
-      - name: Build Web Bundle
+      - name: Install Dependencies & Build Web Bundle
         run: |
-          if [ -f package.json ]; then
-            npm ci
-            npm run build
-          else
-            echo "Using pre-built dist/ bundle from builder ZIP"
-          fi
-      - name: Sync Capacitor Android & Build APK
-        run: |
-          cd mobile
-          npm init -y
-          npm install @capacitor/core @capacitor/cli @capacitor/android
-          npx cap sync android
-          cd android
-          if [ ! -f gradlew ]; then
-            gradle wrapper
-          fi
-          chmod +x gradlew
-          if [ -f keystore.properties ]; then
-            ./gradlew assembleRelease
-          else
-            ./gradlew assembleDebug
-          fi
+          npm install --legacy-peer-deps --include=dev
+          npm run build
+      - name: Compile EASY CALL Native Android APK
+        env:
+          APK_SERVER_URL: ${{ github.event.inputs.server_url || 'https://easy-call-haib.onrender.com' }}
+          APK_VERSION_NAME: ${{ github.event.inputs.version_name || '1.0.14' }}
+          APK_VERSION_CODE: ${{ github.event.inputs.version_code || '14' }}
+        run: npm run build:apk
       - name: Upload EASY_CALL_ANDROID.apk
         uses: actions/upload-artifact@v4
         with:
           name: EASY_CALL_ANDROID.apk
-          path: mobile/android/app/build/outputs/apk/**/*.apk
+          path: data/builds/EASY_CALL_ANDROID.apk

@@ -2256,21 +2256,25 @@ public class MainActivity extends Activity {
                             startActivity(i);
                             return;
                         }
-                        if (Build.VERSION.SDK_INT >= 34) {
-                            android.app.NotificationManager nm = (android.app.NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-                            if (nm != null) {
-                                boolean canFs = true;
-                                try {
-                                    Object res = android.app.NotificationManager.class.getMethod("canUseFullScreenIntent").invoke(nm);
-                                    canFs = Boolean.TRUE.equals(res);
-                                } catch (Throwable ignored) {
-                                }
-                                if (!canFs) {
-                                    Intent i = new Intent("android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT", Uri.parse("package:" + getPackageName()));
-                                    startActivity(i);
-                                    return;
-                                }
+                        android.app.NotificationManager nm = (android.app.NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                        if (Build.VERSION.SDK_INT >= 34 && nm != null) {
+                            boolean canFs = true;
+                            try {
+                                Object res = android.app.NotificationManager.class.getMethod("canUseFullScreenIntent").invoke(nm);
+                                canFs = Boolean.TRUE.equals(res);
+                            } catch (Throwable ignored) {
                             }
+                            if (!canFs) {
+                                Intent i = new Intent("android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT", Uri.parse("package:" + getPackageName()));
+                                startActivity(i);
+                                return;
+                            }
+                        }
+                        if (Build.VERSION.SDK_INT >= 26 && nm != null && !nm.areNotificationsEnabled()) {
+                            Intent i = new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                            i.putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName());
+                            startActivity(i);
+                            return;
                         }
                         if (Build.VERSION.SDK_INT >= 23) {
                             android.os.PowerManager pm = (android.os.PowerManager) getSystemService(Context.POWER_SERVICE);
@@ -2283,6 +2287,56 @@ public class MainActivity extends Activity {
                         Intent i = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()));
                         startActivity(i);
                     } catch (Throwable ignored) {
+                        try {
+                            Intent fallback = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()));
+                            startActivity(fallback);
+                        } catch (Throwable ignored2) {
+                        }
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void openCallDisplayPermission(final String kind) {
+            final String target = kind != null ? kind.trim().toLowerCase() : "";
+            if (target.isEmpty()) {
+                openCallDisplayPermissions();
+                return;
+            }
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if ("overlay".equals(target) && Build.VERSION.SDK_INT >= 23) {
+                            Intent i = new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()));
+                            startActivity(i);
+                            return;
+                        }
+                        if ("fullscreen".equals(target) && Build.VERSION.SDK_INT >= 34) {
+                            Intent i = new Intent("android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT", Uri.parse("package:" + getPackageName()));
+                            startActivity(i);
+                            return;
+                        }
+                        if ("notifications".equals(target) && Build.VERSION.SDK_INT >= 26) {
+                            Intent i = new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                            i.putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName());
+                            startActivity(i);
+                            return;
+                        }
+                        if ("battery".equals(target) && Build.VERSION.SDK_INT >= 23) {
+                            Intent i = new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName()));
+                            startActivity(i);
+                            return;
+                        }
+                        Intent i = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()));
+                        startActivity(i);
+                    } catch (Throwable ignored) {
+                        try {
+                            Intent fallback = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()));
+                            startActivity(fallback);
+                        } catch (Throwable ignored2) {
+                        }
                     }
                 }
             });
