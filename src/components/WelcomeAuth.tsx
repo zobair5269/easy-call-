@@ -15,6 +15,7 @@ import { COUNTRIES, buildE164, findCountryByIso, type CountryOption } from '../d
 import { SUPPORTED_LANGUAGES, translate, type TranslationKeys } from '../i18n/translations';
 import {
   apiFetch,
+  getClientDeviceHints,
   getConfiguredServerUrl,
   initApiConfig,
   isNativeApkOrigin,
@@ -146,6 +147,7 @@ export const WelcomeAuth: React.FC<WelcomeAuthProps> = ({
           countryCode: selectedCountry.code,
           language,
           displayName: displayName.trim(),
+          deviceHint: getClientDeviceHints(),
         }),
       });
       setAuthToken(res.token);
@@ -171,6 +173,7 @@ export const WelcomeAuth: React.FC<WelcomeAuthProps> = ({
         body: JSON.stringify({
           phoneE164: formattedE164,
           pin: recoveryPin.trim(),
+          deviceHint: getClientDeviceHints(),
         }),
       });
       setAuthToken(res.token);

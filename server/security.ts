@@ -99,6 +99,7 @@ export interface SignedSessionPayload {
   iat: number;
   exp: number;
   jti: string;
+  sid?: string;
 }
 
 export function generateSessionToken(): string {
@@ -115,7 +116,8 @@ export function createSignedSessionToken(
     language: string;
     qr_token: string;
   },
-  ttlMs = SESSION_TTL_MS
+  ttlMs = SESSION_TTL_MS,
+  sessionId?: string
 ): string {
   const now = Date.now();
   const payload: SignedSessionPayload = {
@@ -129,6 +131,7 @@ export function createSignedSessionToken(
     iat: now,
     exp: now + ttlMs,
     jti: crypto.randomBytes(16).toString('base64url'),
+    ...(sessionId ? { sid: sessionId } : {}),
   };
   const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const signingInput = `ec1.${payloadB64}`;
@@ -198,6 +201,7 @@ export function verifySignedSessionTokenWithMeta(rawToken: string): VerifiedSign
         iat: typeof parsed.iat === 'number' ? parsed.iat : Date.now(),
         exp: parsed.exp,
         jti: parsed.jti,
+        ...(typeof parsed.sid === 'string' && parsed.sid ? { sid: parsed.sid } : {}),
       },
       usedFallbackSecret: matchedIndex > 0,
     };
@@ -302,6 +306,206 @@ export function detectVideoMimeFromMagicBytes(buf: Buffer): { mime: string; ext:
     return { mime: 'video/webm', ext: 'webm' };
   }
   return null;
+}
+
+export function detectAudioMimeFromMagicBytes(
+  buf: Buffer,
+  hintMime = ''
+): { mime: string; ext: string } | null {
+  if (buf.length < 4) return null;
+  // WebM / Matroska EBML: 1A 45 DF A3
+  if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+    return { mime: 'audio/webm', ext: 'webm' };
+  }
+  // OGG / Opus: OggS
+  if (buf.length >= 4 && buf.subarray(0, 4).toString('ascii') === 'OggS') {
+    return { mime: 'audio/ogg', ext: 'ogg' };
+  }
+  // WAV: RIFF....WAVE
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WAVE'
+  ) {
+    return { mime: 'audio/wav', ext: 'wav' };
+  }
+  // MP4 / M4A: ....ftyp
+  if (buf.length >= 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp') {
+    return { mime: 'audio/mp4', ext: 'm4a' };
+  }
+  // MP3: ID3 tag or MPEG audio frame sync
+  if (
+    buf.subarray(0, 3).toString('ascii') === 'ID3' ||
+    (buf[0] === 0xff && (buf[1] & 0xe6) === 0xe2)
+  ) {
+    return { mime: 'audio/mpeg', ext: 'mp3' };
+  }
+  // AAC ADTS
+  if (buf[0] === 0xff && (buf[1] === 0xf1 || buf[1] === 0xf9)) {
+    return { mime: hintMime.includes('aac') ? 'audio/aac' : 'audio/aac', ext: 'aac' };
+  }
+  return null;
+}
+
+const SAFE_DOCUMENT_RULES: Record<
+  string,
+  { mime: string; check: (buf: Buffer) => boolean }
+> = {
+  pdf: {
+    mime: 'application/pdf',
+    check: (buf) => buf.length >= 5 && buf.subarray(0, 5).toString('ascii') === '%PDF-',
+  },
+  zip: {
+    mime: 'application/zip',
+    check: (buf) =>
+      buf.length >= 4 &&
+      buf[0] === 0x50 &&
+      buf[1] === 0x4b &&
+      ((buf[2] === 0x03 && buf[3] === 0x04) || (buf[2] === 0x05 && buf[3] === 0x06)),
+  },
+  docx: {
+    mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    check: (buf) => buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04,
+  },
+  xlsx: {
+    mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    check: (buf) => buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04,
+  },
+  pptx: {
+    mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    check: (buf) => buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04,
+  },
+  doc: {
+    mime: 'application/msword',
+    check: (buf) =>
+      buf.length >= 8 &&
+      buf[0] === 0xd0 &&
+      buf[1] === 0xcf &&
+      buf[2] === 0x11 &&
+      buf[3] === 0xe0,
+  },
+  xls: {
+    mime: 'application/vnd.ms-excel',
+    check: (buf) =>
+      buf.length >= 8 &&
+      buf[0] === 0xd0 &&
+      buf[1] === 0xcf &&
+      buf[2] === 0x11 &&
+      buf[3] === 0xe0,
+  },
+  ppt: {
+    mime: 'application/vnd.ms-powerpoint',
+    check: (buf) =>
+      buf.length >= 8 &&
+      buf[0] === 0xd0 &&
+      buf[1] === 0xcf &&
+      buf[2] === 0x11 &&
+      buf[3] === 0xe0,
+  },
+  rtf: {
+    mime: 'application/rtf',
+    check: (buf) => buf.length >= 5 && buf.subarray(0, 5).toString('ascii') === '{\\rtf',
+  },
+  txt: {
+    mime: 'text/plain',
+    check: (buf) => !buf.subarray(0, Math.min(buf.length, 2048)).includes(0x00),
+  },
+  csv: {
+    mime: 'text/csv',
+    check: (buf) => !buf.subarray(0, Math.min(buf.length, 2048)).includes(0x00),
+  },
+  md: {
+    mime: 'text/markdown',
+    check: (buf) => !buf.subarray(0, Math.min(buf.length, 2048)).includes(0x00),
+  },
+  json: {
+    mime: 'application/json',
+    check: (buf) => !buf.subarray(0, Math.min(buf.length, 2048)).includes(0x00),
+  },
+};
+
+export function sanitizeUploadFileName(rawName: string): string {
+  const base = path.basename(rawName || 'file').replace(/[\x00-\x1f\x7f<>:"/\\|?*]+/g, '_').trim();
+  if (!base) return 'attachment';
+  return base.slice(0, 120);
+}
+
+export function validateSafeChatDocument(
+  buf: Buffer,
+  originalName: string
+): { mime: string; ext: string; safeName: string } | null {
+  if (buf.length === 0) return null;
+  const safeName = sanitizeUploadFileName(originalName);
+  const extMatch = safeName.toLowerCase().match(/\.([a-z0-9]{1,8})$/);
+  const ext = extMatch ? extMatch[1] : '';
+  const rule = ext ? SAFE_DOCUMENT_RULES[ext] : undefined;
+  if (!rule) return null;
+  if (!rule.check(buf)) return null;
+  return { mime: rule.mime, ext, safeName };
+}
+
+export function createSignedMediaToken(
+  uploadId: string,
+  viewerId: string,
+  ttlMs = 7 * 24 * 60 * 60 * 1000
+): string {
+  const payload = {
+    u: uploadId,
+    v: viewerId,
+    exp: Date.now() + ttlMs,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const signingInput = `ecm1.${payloadB64}`;
+  const sigB64 = crypto
+    .createHmac('sha256', SERVER_SECRET)
+    .update(signingInput)
+    .digest('base64url');
+  return `${signingInput}.${sigB64}`;
+}
+
+export function verifySignedMediaToken(
+  rawToken: string,
+  expectedUploadId: string
+): string | null {
+  if (!rawToken || !rawToken.startsWith('ecm1.')) return null;
+  const parts = rawToken.split('.');
+  if (parts.length !== 3) return null;
+  const [, payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return null;
+  try {
+    const signingInput = `ecm1.${payloadB64}`;
+    const actualSig = Buffer.from(sigB64, 'base64url');
+    let matched = false;
+    for (const secret of ACCEPTED_SECRETS) {
+      const expectedSig = crypto
+        .createHmac('sha256', secret)
+        .update(signingInput)
+        .digest();
+      if (actualSig.length === expectedSig.length && crypto.timingSafeEqual(actualSig, expectedSig)) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) return null;
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      u?: unknown;
+      v?: unknown;
+      exp?: unknown;
+    };
+    if (
+      typeof parsed.u !== 'string' ||
+      parsed.u !== expectedUploadId ||
+      typeof parsed.v !== 'string' ||
+      !parsed.v ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp <= Date.now()
+    ) {
+      return null;
+    }
+    return parsed.v;
+  } catch {
+    return null;
+  }
 }
 
 export function resolveSafeUploadPath(fileName: string): string | null {

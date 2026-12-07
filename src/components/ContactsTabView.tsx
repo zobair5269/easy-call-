@@ -3,13 +3,12 @@ import {
   ArrowDownAZ,
   Bell,
   Check,
-  ChevronRight,
   Phone,
   PhoneCall,
   QrCode,
   Search,
   UserPlus,
-  Users,
+  Video,
   X,
 } from 'lucide-react';
 import { translate, type TranslationKeys } from '../i18n/translations';
@@ -48,7 +47,10 @@ interface ContactsTabViewProps {
   onPreviewPhoto: (target: PhotoViewerTarget) => void;
 }
 
-const INDEX_LETTERS = ['#', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z'];
+const INDEX_LETTERS = [
+  '#', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L',
+  'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
+];
 
 function getBucketKey(name: string): string {
   const ch = (name || '').trim().charAt(0).toUpperCase();
@@ -80,6 +82,7 @@ export const ContactsTabView: React.FC<ContactsTabViewProps> = ({
   const t = (key: TranslationKeys) => translate(language, key);
   const [sortMode, setSortMode] = useState<'name' | 'recent'>('name');
   const [query, setQuery] = useState('');
+  const [searchFocused, setSearchFocused] = useState(false);
   const [searchFilter, setSearchFilter] = useState<SearchFilterCategory>('all');
   const [searching, setSearching] = useState(false);
   const [searchResults, setSearchResults] = useState<PublicUser[]>([]);
@@ -92,10 +95,6 @@ export const ContactsTabView: React.FC<ContactsTabViewProps> = ({
   useEffect(() => {
     if (searchOpen) {
       window.setTimeout(() => searchInputRef.current?.focus(), 60);
-    } else {
-      setQuery('');
-      setSearchFilter('all');
-      setSearchResults([]);
     }
   }, [searchOpen]);
 
@@ -125,7 +124,6 @@ export const ContactsTabView: React.FC<ContactsTabViewProps> = ({
     };
   }, [trimmedQuery]);
 
-  // Merge connected friends + peers from recent activity
   const allContacts = useMemo(() => {
     const byId = new Map<string, PublicUser>();
     for (const f of friendsList) {
@@ -149,6 +147,8 @@ export const ContactsTabView: React.FC<ContactsTabViewProps> = ({
       return list.filter(
         (c) =>
           (c.displayName || '').toLowerCase().includes(q) ||
+          (c.profileName || '').toLowerCase().includes(q) ||
+          (c.username || '').toLowerCase().includes(q) ||
           (c.phoneE164 || '').toLowerCase().includes(q)
       );
     }
@@ -189,47 +189,51 @@ export const ContactsTabView: React.FC<ContactsTabViewProps> = ({
   );
 
   const showFilteredPanel =
-    trimmedQuery.length >= 1 || (searchOpen && searchFilter !== 'all');
+    trimmedQuery.length >= 1 || ((searchOpen || searchFocused) && searchFilter !== 'all');
 
   return (
-    <div className="relative bg-white dark:bg-slate-900 min-h-[calc(100vh-116px)]">
-      {/* Slide-down Search Bar */}
-      {(searchOpen || trimmedQuery.length > 0) && (
-        <div className="border-b border-slate-100 dark:border-slate-800 px-4 py-2.5 bg-slate-50/80 dark:bg-slate-950/60">
-          <div className="relative flex items-center gap-2">
-            <div className="relative flex-1">
-              <Search className="pointer-events-none absolute start-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-              <input
-                ref={searchInputRef}
-                type="text"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder={t('searchPlaceholder')}
-                className="w-full h-10 rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 ps-9 pe-8 text-sm text-slate-900 dark:text-white focus:border-[#1D8BF1] focus:outline-none"
-              />
-              {query && (
-                <button
-                  type="button"
-                  onClick={() => setQuery('')}
-                  aria-label="Clear search"
-                  className="absolute end-2 top-1/2 -translate-y-1/2 flex h-6 w-6 items-center justify-center rounded-full text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-700"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                setQuery('');
-                setSearchFilter('all');
-                onCloseSearch();
-              }}
-              className="text-sm font-medium text-[#1D8BF1] px-2 py-1 whitespace-nowrap"
-            >
-              {t('close')}
-            </button>
+    <div className="relative bg-white dark:bg-slate-900 min-h-[calc(100vh-120px)] animate-view-enter">
+      {/* Persistent Search Contacts Bar */}
+      <div className="border-b border-slate-100 dark:border-slate-800/80 px-4 py-2.5 bg-white dark:bg-slate-900">
+        <div className="relative flex items-center gap-2">
+          <div className="relative flex-1">
+            <Search className="pointer-events-none absolute start-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={query}
+              onFocus={() => setSearchFocused(true)}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Search contacts by name or number..."
+              className="w-full h-10 rounded-full border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 ps-10 pe-9 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:border-[#0088FF] focus:bg-white dark:focus:bg-slate-900 focus:outline-none transition-colors"
+            />
+            {(query || searchFocused) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setQuery('');
+                  setSearchFilter('all');
+                  setSearchFocused(false);
+                  onCloseSearch();
+                }}
+                aria-label="Clear search"
+                className="absolute end-2 top-1/2 -translate-y-1/2 flex h-7 w-7 items-center justify-center rounded-full text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-700"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
+          <button
+            type="button"
+            onClick={onOpenNewContacts}
+            aria-label="Add or sync contacts"
+            className="flex h-10 shrink-0 items-center gap-1.5 rounded-full bg-[#0088FF] px-3.5 text-xs font-semibold text-white hover:bg-[#0075DB] active:scale-[0.98] transition-all whitespace-nowrap"
+          >
+            <UserPlus className="h-4 w-4" />
+            <span className="hidden sm:inline">Add Contact</span>
+          </button>
+        </div>
+        {(searchOpen || searchFocused || trimmedQuery.length > 0) && (
           <SearchFilterBar
             activeFilter={searchFilter}
             onChangeFilter={setSearchFilter}
@@ -239,12 +243,12 @@ export const ContactsTabView: React.FC<ContactsTabViewProps> = ({
               friends: filteredSearch.friendItems.length,
             }}
           />
-        </div>
-      )}
+        )}
+      </div>
 
       {/* Pending Incoming Requests Quick Card */}
       {incomingRequests.length > 0 && (
-        <div className="border-b-[8px] border-[#F3F4F6] dark:border-slate-950 px-4 py-3 bg-[#F0F8FF] dark:bg-sky-950/25 space-y-2">
+        <div className="border-b border-slate-100 dark:border-slate-800 px-4 py-3 bg-sky-50/70 dark:bg-sky-950/25 space-y-2">
           <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
             {t('friendRequests')} ({incomingRequests.length})
           </p>
@@ -276,7 +280,7 @@ export const ContactsTabView: React.FC<ContactsTabViewProps> = ({
                       setRespondingId(null);
                     }
                   }}
-                  className="inline-flex h-8 items-center gap-1 rounded-lg bg-[#1D8BF1] px-2.5 text-xs font-semibold text-white hover:bg-sky-600 disabled:opacity-50"
+                  className="inline-flex h-8 items-center gap-1 rounded-lg bg-[#0088FF] px-2.5 text-xs font-semibold text-white hover:bg-[#0075DB] disabled:opacity-50"
                 >
                   <Check className="h-3.5 w-3.5" />
                   {t('acceptRequest')}
@@ -323,121 +327,79 @@ export const ContactsTabView: React.FC<ContactsTabViewProps> = ({
         />
       )}
 
-      {/* Screenshot 1 Top Action Rows */}
-      <div className="divide-y divide-slate-100 dark:divide-slate-800/80 border-b-[8px] border-[#F3F4F6] dark:border-slate-950">
+      {/* Compact Action Strip (Sync Contacts, QR, Call History, Notifications) */}
+      <div className="grid grid-cols-4 gap-2 px-4 py-3 border-b border-slate-100 dark:border-slate-800/80 bg-slate-50/50 dark:bg-slate-950/40">
         <button
           type="button"
           onClick={onOpenNewContacts}
-          className="flex w-full min-h-[54px] items-center justify-between px-4 py-3 text-start hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
+          className="relative flex min-h-[60px] flex-col items-center justify-center gap-1 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800 px-2 py-2 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
         >
-          <div className="flex items-center gap-4 min-w-0">
-            <UserPlus className="h-6 w-6 text-[#1D8BF1] shrink-0" />
-            <span className="text-[15.5px] font-medium text-slate-900 dark:text-white truncate">
-              New Contacts
+          <UserPlus className="h-5 w-5 text-[#0088FF]" />
+          <span className="text-[11px] font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap truncate max-w-full">
+            Add &amp; Sync
+          </span>
+          {incomingRequests.length > 0 && (
+            <span className="absolute top-1.5 end-1.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#22C55E] px-1 text-[10px] font-bold text-white tabular-nums">
+              {incomingRequests.length}
             </span>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            {incomingRequests.length > 0 && (
-              <span className="inline-flex h-5 min-w-[20px] items-center justify-center rounded-full bg-[#22C55E] px-1.5 text-[11px] font-bold text-white">
-                {incomingRequests.length}
-              </span>
-            )}
-            <ChevronRight className="h-4 w-4 text-slate-400" />
-          </div>
+          )}
         </button>
 
         <button
           type="button"
           onClick={onOpenQrScanner}
-          className="flex w-full min-h-[54px] items-center justify-between px-4 py-3 text-start hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
+          className="flex min-h-[60px] flex-col items-center justify-center gap-1 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800 px-2 py-2 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
         >
-          <div className="flex items-center gap-4 min-w-0">
-            <QrCode className="h-6 w-6 text-[#1D8BF1] shrink-0" />
-            <span className="text-[15.5px] font-medium text-slate-900 dark:text-white truncate">
-              {t('scanQrCode')}
-            </span>
-          </div>
-          <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" />
+          <QrCode className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
+          <span className="text-[11px] font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap truncate max-w-full">
+            Scan QR
+          </span>
         </button>
-      </div>
 
-      {/* Screenshot 1 Colored-Circle Functional Menu Rows */}
-      <div className="divide-y divide-slate-100 dark:divide-slate-800/80 border-b-[8px] border-[#F3F4F6] dark:border-slate-950">
         <button
           type="button"
           onClick={onOpenCallHistory}
-          className="flex w-full min-h-[56px] items-center justify-between px-4 py-3 text-start hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
+          className="relative flex min-h-[60px] flex-col items-center justify-center gap-1 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800 px-2 py-2 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
         >
-          <div className="flex items-center gap-3.5 min-w-0">
-            <span className="flex h-10 w-10 items-center justify-center rounded-full bg-[#E8F3FF] dark:bg-sky-950/60 text-[#1D8BF1] shrink-0">
-              <PhoneCall className="h-5 w-5" />
+          <PhoneCall className="h-5 w-5 text-amber-600 dark:text-amber-400" />
+          <span className="text-[11px] font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap truncate max-w-full">
+            Call Log
+          </span>
+          {missedCallsCount > 0 && (
+            <span className="absolute top-1.5 end-1.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-rose-500 px-1 text-[10px] font-bold text-white tabular-nums">
+              {missedCallsCount}
             </span>
-            <span className="text-[15.5px] font-medium text-slate-900 dark:text-white truncate">
-              Call History
-            </span>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            {missedCallsCount > 0 && (
-              <span className="inline-flex h-5 min-w-[20px] items-center justify-center rounded-full bg-rose-500 px-1.5 text-[11px] font-bold text-white">
-                {missedCallsCount}
-              </span>
-            )}
-            <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" />
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={onOpenNewContacts}
-          className="flex w-full min-h-[56px] items-center justify-between px-4 py-3 text-start hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
-        >
-          <div className="flex items-center gap-3.5 min-w-0">
-            <span className="flex h-10 w-10 items-center justify-center rounded-full bg-[#E6FBF3] dark:bg-emerald-950/60 text-[#10B981] shrink-0">
-              <Users className="h-5 w-5" />
-            </span>
-            <span className="text-[15.5px] font-medium text-slate-900 dark:text-white truncate">
-              {t('friendRequests')}
-            </span>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            {incomingRequests.length > 0 && (
-              <span className="inline-flex h-5 min-w-[20px] items-center justify-center rounded-full bg-[#22C55E] px-1.5 text-[11px] font-bold text-white">
-                {incomingRequests.length}
-              </span>
-            )}
-            <ChevronRight className="h-4 w-4 text-slate-400" />
-          </div>
+          )}
         </button>
 
         <button
           type="button"
           onClick={onOpenNotifications}
-          className="flex w-full min-h-[56px] items-center justify-between px-4 py-3 text-start hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
+          className="relative flex min-h-[60px] flex-col items-center justify-center gap-1 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800 px-2 py-2 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
         >
-          <div className="flex items-center gap-3.5 min-w-0">
-            <span className="flex h-10 w-10 items-center justify-center rounded-full bg-[#EEF2FF] dark:bg-indigo-950/60 text-[#6366F1] shrink-0">
-              <Bell className="h-5 w-5" />
+          <Bell className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />
+          <span className="text-[11px] font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap truncate max-w-full">
+            Alerts
+          </span>
+          {unreadNotificationsCount > 0 && (
+            <span className="absolute top-1.5 end-1.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-rose-500 px-1 text-[10px] font-bold text-white tabular-nums">
+              {unreadNotificationsCount}
             </span>
-            <span className="text-[15.5px] font-medium text-slate-900 dark:text-white truncate">
-              {t('notifications')}
-            </span>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            {unreadNotificationsCount > 0 && (
-              <span className="inline-flex h-5 min-w-[20px] items-center justify-center rounded-full bg-rose-500 px-1.5 text-[11px] font-bold text-white">
-                {unreadNotificationsCount}
-              </span>
-            )}
-            <ChevronRight className="h-4 w-4 text-slate-400" />
-          </div>
+          )}
         </button>
       </div>
 
-      {/* Sort Header Row */}
-      <div className="flex items-center justify-between px-4 pt-3 pb-1.5">
-        <span className="text-[13.5px] text-slate-500 dark:text-slate-400">
-          {sortMode === 'name' ? 'Sort by name' : 'Sort by recent'}
-        </span>
+      {/* Contacts Section Header + Sort Toggle */}
+      <div className="flex items-center justify-between px-4 pt-3 pb-1.5 border-b border-slate-100/80 dark:border-slate-800/60">
+        <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+          <span className="font-semibold text-slate-700 dark:text-slate-200">
+            Registered Contacts
+          </span>
+          <span aria-hidden="true">·</span>
+          <span className="tabular-nums">{allContacts.length}</span>
+          <span aria-hidden="true">·</span>
+          <span>{sortMode === 'name' ? 'A–Z' : 'Recent'}</span>
+        </div>
         <button
           type="button"
           onClick={() => setSortMode((m) => (m === 'name' ? 'recent' : 'name'))}
@@ -445,32 +407,32 @@ export const ContactsTabView: React.FC<ContactsTabViewProps> = ({
           title="Toggle sort order"
           className="flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
         >
-          <ArrowDownAZ className="h-5 w-5" />
+          <ArrowDownAZ className="h-4.5 w-4.5" />
         </button>
       </div>
 
-      {/* Contacts List + A-Z Right Index Rail */}
+      {/* Contacts List + Optional Right A-Z Rail */}
       <div className="relative">
-        <div className="divide-y divide-slate-100/90 dark:divide-slate-800/70 pe-6">
-          {/* Self (You) Row matching Screenshot 1 */}
-          <div className="flex items-center justify-between gap-2 px-4 py-3">
+        <div className={`divide-y divide-slate-100/90 dark:divide-slate-800/70 ${allContacts.length >= 6 ? 'pe-6' : ''}`}>
+          {/* Self Card */}
+          <div className="flex items-center justify-between gap-2 px-4 py-2.5">
             <button
               type="button"
               onClick={onOpenMyQr}
-              className="flex flex-1 items-center gap-3.5 min-w-0 text-start"
+              className="flex flex-1 items-center gap-3 min-w-0 text-start"
             >
               <Avatar
                 src={selfUser.avatarUrl}
                 name={selfUser.displayName || selfUser.phoneE164}
                 size="md"
-                verifiedCheck
+                online
               />
               <div className="min-w-0 flex-1">
-                <p className="text-[15.5px] font-semibold text-slate-900 dark:text-white truncate">
+                <p className="text-[15px] font-semibold text-slate-900 dark:text-white truncate">
                   {selfUser.displayName || selfUser.phoneE164} (You)
                 </p>
-                <p className="text-[13px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                  {t('myQrCode')} · {selfUser.phoneE164}
+                <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5 tabular-nums">
+                  {selfUser.phoneE164} · My QR
                 </p>
               </div>
             </button>
@@ -478,34 +440,43 @@ export const ContactsTabView: React.FC<ContactsTabViewProps> = ({
               type="button"
               onClick={onOpenMyQr}
               aria-label={t('myQrCode')}
-              className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full text-[#1D8BF1] hover:bg-sky-50 dark:hover:bg-sky-950/40 shrink-0"
+              className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full text-[#0088FF] hover:bg-sky-50 dark:hover:bg-sky-950/40 shrink-0"
             >
               <QrCode className="h-5 w-5" />
             </button>
           </div>
 
-          {/* Connected Friends / Peers */}
+          {/* Registered Easy Call Contacts */}
           {allContacts.length === 0 ? (
-            <div className="py-10 px-4 text-center space-y-1.5">
-              <p className="text-sm font-semibold text-slate-700 dark:text-slate-300">
-                No connected contacts yet
+            <div className="py-12 px-6 text-center space-y-2.5">
+              <p className="text-sm font-semibold text-slate-800 dark:text-slate-200">
+                No Easy Call contacts yet
               </p>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Tap "New Contacts" or "Scan QR Code" above to add people.
+              <p className="mx-auto max-w-xs text-xs text-slate-500 dark:text-slate-400">
+                Sync your phone contacts or add friends by phone number or QR code to message and call them here.
               </p>
+              <button
+                type="button"
+                onClick={onOpenNewContacts}
+                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-full bg-[#0088FF] px-4 text-xs font-semibold text-white hover:bg-[#0075DB]"
+              >
+                <UserPlus className="h-4 w-4" />
+                <span>Find or Sync Contacts</span>
+              </button>
             </div>
           ) : (
             allContacts.map((person) => {
               const lastSeenLabel = formatLastSeen(person, language);
+              const isOnline = Boolean(person.online && person.showOnlineStatus !== false);
               return (
                 <div
                   key={person.id}
                   ref={(el) => {
                     rowRefs.current[person.id] = el;
                   }}
-                  className="flex items-center justify-between gap-2 px-4 py-3 hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+                  className="flex items-center justify-between gap-2 px-4 py-2.5 hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors"
                 >
-                  <div className="flex flex-1 items-center gap-3.5 min-w-0">
+                  <div className="flex flex-1 items-center gap-3 min-w-0">
                     <button
                       type="button"
                       onClick={() =>
@@ -516,86 +487,76 @@ export const ContactsTabView: React.FC<ContactsTabViewProps> = ({
                         })
                       }
                       aria-label={`View ${person.displayName || 'User'} photo`}
-                      className="rounded-full shrink-0 focus-visible:outline-2 focus-visible:outline-[#1D8BF1]"
+                      className="rounded-full shrink-0 focus-visible:outline-2 focus-visible:outline-[#0088FF]"
                     >
                       <Avatar
                         src={person.avatarUrl}
                         name={person.displayName || person.phoneE164 || 'User'}
                         size="md"
-                        verifiedCheck={person.showOnlineStatus !== false && person.online === true}
+                        online={person.showOnlineStatus !== false ? person.online : undefined}
                       />
                     </button>
 
                     <button
                       type="button"
                       onClick={() => onOpenChat(person)}
-                      className="min-w-0 flex-1 text-start"
+                      className="min-w-0 flex-1 text-start py-0.5"
                     >
-                      <p className="text-[15.5px] font-medium text-slate-900 dark:text-white truncate">
+                      <p className="text-[15px] font-semibold text-slate-900 dark:text-white truncate">
                         {person.displayName || person.phoneE164}
                       </p>
-                      <p
-                        className={`text-xs truncate mt-0.5 ${
-                          person.online && person.showOnlineStatus !== false
-                            ? 'text-emerald-600 dark:text-emerald-400 font-medium'
-                            : 'text-slate-400 dark:text-slate-500'
-                        }`}
-                      >
-                        {lastSeenLabel || person.phoneE164 || person.countryIso}
-                        {person.savedName &&
-                        person.profileName &&
-                        person.profileName !== person.savedName
-                          ? ` · ${person.profileName}`
-                          : ''}
+                      <p className="text-xs truncate mt-0.5 text-slate-500 dark:text-slate-400">
+                        {person.phoneE164 && (
+                          <span className="font-mono tabular-nums">{person.phoneE164}</span>
+                        )}
+                        {person.phoneE164 && (lastSeenLabel || isOnline) && (
+                          <span aria-hidden="true"> · </span>
+                        )}
+                        <span
+                          className={
+                            isOnline
+                              ? 'text-emerald-600 dark:text-emerald-400 font-medium'
+                              : ''
+                          }
+                        >
+                          {lastSeenLabel || (!person.phoneE164 ? person.countryIso : '')}
+                        </span>
                       </p>
                     </button>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => onStartCall(person, 'audio')}
-                    aria-label={`${t('audioCall')} ${person.displayName}`}
-                    title={`${t('audioCall')} ${person.displayName}`}
-                    className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full text-[#1D8BF1] hover:bg-sky-50 dark:hover:bg-sky-950/40 shrink-0 active:scale-95 transition-transform"
-                  >
-                    <Phone className="h-5 w-5 fill-[#1D8BF1]" />
-                  </button>
+                  {/* Direct Voice & Video Call Shortcuts */}
+                  <div className="flex items-center gap-0.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => onStartCall(person, 'audio')}
+                      aria-label={`${t('audioCall')} ${person.displayName}`}
+                      title={t('audioCall')}
+                      className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full text-[#0088FF] hover:bg-sky-50 dark:hover:bg-sky-950/40 active:scale-95 transition-transform"
+                    >
+                      <Phone className="h-[18px] w-[18px]" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onStartCall(person, 'video')}
+                      aria-label={`${t('videoCall')} ${person.displayName}`}
+                      title={t('videoCall')}
+                      className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 active:scale-95 transition-transform"
+                    >
+                      <Video className="h-[19px] w-[19px]" />
+                    </button>
+                  </div>
                 </div>
               );
             })
           )}
         </div>
 
-        {/* Right A–Z Index Rail (Screenshot 1) */}
-        {allContacts.length > 0 && (
-          <div
-            aria-label="Alphabetical index"
-            className="fixed end-1 top-1/2 -translate-y-1/2 z-10 hidden sm:flex md:hidden lg:flex flex-col items-center gap-0.5 py-2 select-none"
-          >
-            {INDEX_LETTERS.map((letter) => {
-              const hasMatch = Boolean(firstIndexByLetter[letter]);
-              return (
-                <button
-                  key={letter}
-                  type="button"
-                  disabled={!hasMatch}
-                  onClick={() => jumpToLetter(letter)}
-                  className={`w-4 text-[10px] leading-[13px] font-semibold text-center ${
-                    hasMatch
-                      ? 'text-slate-600 dark:text-slate-300 hover:text-[#1D8BF1]'
-                      : 'text-slate-300 dark:text-slate-700 cursor-default'
-                  }`}
-                >
-                  {letter}
-                </button>
-              );
-            })}
-          </div>
-        )}
-        {allContacts.length > 0 && (
+        {/* Right A–Z Index Rail (shown cleanly when list has 6+ contacts) */}
+        {allContacts.length >= 6 && (
           <div
             aria-label="Alphabetical quick jump"
-            className="absolute end-1 top-2 z-10 flex sm:hidden flex-col items-center gap-[1px] select-none"
+            className="absolute end-1 top-2 z-10 flex flex-col items-center gap-[1px] select-none"
           >
             {INDEX_LETTERS.map((letter) => {
               const hasMatch = Boolean(firstIndexByLetter[letter]);
@@ -605,10 +566,10 @@ export const ContactsTabView: React.FC<ContactsTabViewProps> = ({
                   type="button"
                   disabled={!hasMatch}
                   onClick={() => jumpToLetter(letter)}
-                  className={`w-4 text-[9.5px] leading-[12px] font-semibold text-center ${
+                  className={`w-4 text-[9.5px] leading-[13px] font-semibold text-center ${
                     hasMatch
-                      ? 'text-slate-600 dark:text-slate-300 active:text-[#1D8BF1]'
-                      : 'text-slate-300 dark:text-slate-700'
+                      ? 'text-slate-600 dark:text-slate-300 hover:text-[#0088FF]'
+                      : 'text-slate-300 dark:text-slate-700 cursor-default'
                   }`}
                 >
                   {letter}

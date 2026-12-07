@@ -19,6 +19,11 @@ export type SearchFilterCategory = 'all' | 'recent' | 'groups' | 'friends';
 export function matchesPersonSearchQuery(person: PublicUser, rawQuery: string): boolean {
   const q = rawQuery.trim().toLowerCase();
   if (!q) return true;
+  const qNoAt = q.startsWith('@') ? q.slice(1) : q;
+  const uname = (person.username || '').toLowerCase();
+  if (uname && (uname.includes(qNoAt) || `@${uname}`.includes(q))) {
+    return true;
+  }
   const fields = [
     person.displayName,
     person.savedName,
@@ -369,9 +374,20 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
                               </span>
                             </>
                           ) : lastMessage ? (
-                            lastMessage.hasImage && !lastMessage.body
-                              ? 'Photo'
-                              : lastMessage.body
+                            lastMessage.deletedForEveryone
+                              ? 'Message deleted'
+                              : lastMessage.msgType === 'audio'
+                                ? 'Voice message'
+                                : lastMessage.msgType === 'video'
+                                  ? lastMessage.body
+                                    ? `Video: ${lastMessage.body}`
+                                    : 'Video'
+                                  : lastMessage.msgType === 'file'
+                                    ? lastMessage.mediaName || lastMessage.body || 'Document'
+                                    : (lastMessage.msgType === 'image' || lastMessage.hasImage) &&
+                                        !lastMessage.body
+                                      ? 'Photo'
+                                      : lastMessage.body
                           ) : (
                             formatLastSeen(peer, language) || peer.phoneE164 || peer.countryIso
                           )}
@@ -399,12 +415,14 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
           </div>
           <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
             {visibleFriends.map((person) => {
-              const subtitle =
+              const handle = person.username ? `@${person.username}` : '';
+              const baseSub =
                 person.savedName &&
                 person.profileName &&
                 person.savedName !== person.profileName
                   ? `${person.profileName} · ${person.phoneE164 || person.countryIso}`
                   : formatLastSeen(person, language) || person.phoneE164 || person.countryIso;
+              const subtitle = handle ? `${handle} · ${baseSub}` : baseSub;
 
               return (
                 <div
@@ -466,6 +484,7 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
                       {person.displayName || person.phoneE164}
                     </p>
                     <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 truncate">
+                      {person.username ? `@${person.username} · ` : ''}
                       {person.phoneE164 || person.countryIso}
                     </p>
                   </div>

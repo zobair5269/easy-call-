@@ -1,34 +1,47 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   Bell,
-  Contact,
-  MessageCircle,
+  FolderOpen,
+  MessageSquarePlus,
   PhoneCall,
-  Plus,
   QrCode,
   ScanLine,
   Search,
+  ShieldAlert,
   UserPlus,
   Users,
   X,
 } from 'lucide-react';
 import { AdminBuilderPage } from './components/AdminBuilderPage';
+import { AppLockScreen } from './components/AppLockScreen';
 import { Avatar } from './components/Avatar';
 import { CallDisplayPermissionModal } from './components/CallDisplayPermissionModal';
 import { CallOverlay, type ActiveCallSession } from './components/CallOverlay';
 import { CallsTab } from './components/CallsTab';
 import { ChatDrawer } from './components/ChatDrawer';
+import { ContactSyncPromptModal } from './components/ContactSyncPromptModal';
 import { ContactsPanel } from './components/ContactsPanel';
 import { ContactsTabView } from './components/ContactsTabView';
 import { GroupCreatorModal } from './components/GroupCreatorModal';
+import { GroupInfoDrawer } from './components/GroupInfoDrawer';
+import { GroupsTabView } from './components/GroupsTabView';
 import { HomeTab } from './components/HomeTab';
+import { MediaGalleryModal } from './components/MediaGalleryModal';
 import { NotificationsDrawer } from './components/NotificationsDrawer';
 import { PhotoViewerModal, type PhotoViewerTarget } from './components/PhotoViewerModal';
-import { ProfileSettingsTab } from './components/ProfileSettingsTab';
+import { ProfileMenuDrawer } from './components/ProfileMenuDrawer';
+import { ProfileTabView } from './components/ProfileTabView';
 import { QrModal } from './components/QrModal';
+import {
+  SettingsDashboardView,
+  type SettingsSectionTarget,
+} from './components/SettingsDashboardView';
+import type { PrivacySubView } from './components/PrivacySettingsPanel';
 import { StoryCreatorModal } from './components/StoryCreatorModal';
 import { StoryViewerModal } from './components/StoryViewerModal';
 import { UpdateNotificationBanner } from './components/UpdateNotificationBanner';
+import { UserProfileModal } from './components/UserProfileModal';
 import { WelcomeAuth } from './components/WelcomeAuth';
 import { getLanguageMeta, translate, type TranslationKeys } from './i18n/translations';
 import { ApiRequestError, apiFetch, buildWsUrl, getAuthToken, initApiConfig, resolveApiUrl, setAuthToken } from './lib/api';
@@ -41,6 +54,7 @@ import {
 import {
   clearNativeSessionAuth,
   consumeNativePendingAcceptCallId,
+  consumeNativePendingNotificationTarget,
   getNativeCallDisplayStatus,
   getNativeDeviceContactsWithNames,
   hasMissingCallDisplayPermissions,
@@ -49,9 +63,12 @@ import {
   setNativeRingtone,
   setNativeSpeakerphone,
   stopNativeRinging,
+  syncNativeNotificationPrefs,
   syncNativeSessionAuth,
   type NativeCallDisplayStatus,
+  type PendingNativeNotificationTarget,
 } from './lib/nativeBridge';
+import { playNotificationCue } from './lib/notificationSound';
 import {
   buildHistoryRestorePayload,
   clearCachedSelfProfile,
@@ -64,11 +81,21 @@ import {
   mergeThreadMessages,
   migrateSelfUserId,
   readHistoryFromIdb,
+  removeHiddenChatFromLocalHistory,
   removePeerFromLocalHistory,
   saveCachedSelfProfile,
   saveLocalHistory,
   type StoredThread,
 } from './lib/localHistory';
+import {
+  applyPersonalizationToDom,
+  loadStoredLanguage,
+  loadStoredPersonalization,
+  normalizePersonalization,
+  resolveSystemDarkPreference,
+  saveStoredLanguage,
+  saveStoredPersonalization,
+} from './lib/personalization';
 import { getSelectedRingtoneId, ringtone } from './lib/ringtone';
 import { pruneExpiredMyStories, pruneExpiredStoryGroups } from './lib/storyUtils';
 import { WssMediaRelay } from './lib/wssMediaRelay';
@@ -78,10 +105,20 @@ import type {
   CallRecordItem,
   ChatGroup,
   ChatMessage,
+  FamilyGuardOverview,
   FriendRequestItem,
+  GroupInvitationItem,
   HomeFeedItem,
+  MessagePreviewMode,
+  NotificationCategory,
+  NotificationListResponse,
+  NotificationSettings,
+  PersonalizationSettings,
+  PrivacyOverview,
   PublicUser,
+  SecurityOverview,
   SelfUser,
+  StorageDataSettings,
   StoryAuthorGroup,
   StoryItem,
   StoryReactionEvent,
@@ -126,22 +163,128 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
   const [booting, setBooting] = useState(() => !loadCachedSelfProfile());
   const [sessionReconnectError, setSessionReconnectError] = useState<string | null>(null);
   const [user, setUser] = useState<SelfUser | null>(() => loadCachedSelfProfile());
+  const [securityOverview, setSecurityOverview] = useState<SecurityOverview | null>(null);
+  const [appLocked, setAppLocked] = useState<boolean>(() => {
+    try {
+      const cached = loadCachedSelfProfile();
+      if (cached && typeof window !== 'undefined') {
+        return window.localStorage.getItem(`easycall_lock_enabled_${cached.id}`) === '1';
+      }
+    } catch {
+      // Ignore storage error
+    }
+    return false;
+  });
+  const [securityDeepLink, setSecurityDeepLink] = useState<'overview' | 'devices' | null>(null);
+  const [familyOverview, setFamilyOverview] = useState<FamilyGuardOverview | null>(null);
+  const [settingsSectionTarget, setSettingsSectionTarget] = useState<SettingsSectionTarget | null>(
+    null
+  );
+  const [privacyOverview, setPrivacyOverview] = useState<PrivacyOverview | null>(null);
+  const privacyOverviewRef = useRef<PrivacyOverview | null>(null);
+  const [notificationSettings, setNotificationSettings] = useState<NotificationSettings | null>(
+    null
+  );
+  const notificationSettingsRef = useRef<NotificationSettings | null>(null);
+  const [unreadByCategory, setUnreadByCategory] = useState<
+    Record<'all' | NotificationCategory, number> | undefined
+  >(undefined);
+  const registeredTokenForUserRef = useRef<string | null>(null);
+  const [hiddenChatsCount, setHiddenChatsCount] = useState<number>(0);
+  const [hiddenUnlockToken, setHiddenUnlockToken] = useState<string | null>(null);
+  const hiddenUnlockTokenRef = useRef<string | null>(null);
+  const [privacyDeepLink, setPrivacyDeepLink] = useState<PrivacySubView | null>(null);
+  const [storageSettings, setStorageSettings] = useState<StorageDataSettings | null>(null);
+  const [mediaGalleryOpen, setMediaGalleryOpen] = useState(false);
+  const [jumpToMessageId, setJumpToMessageId] = useState<string | null>(null);
+  const [securityAlertBanner, setSecurityAlertBanner] = useState<{
+    notificationId?: string;
+    title: string;
+    body: string;
+    suspicious?: boolean;
+  } | null>(null);
+  const securityOverviewRef = useRef<SecurityOverview | null>(null);
+  const sessionUnlockedRef = useRef<boolean>(false);
+  const lastActivityAtRef = useRef<number>(Date.now());
+  const hiddenAtRef = useRef<number | null>(null);
+  const handleSessionResetRef = useRef<(clearHistoryToo: boolean) => void>(() => {});
   const [isAdminEligible, setIsAdminEligible] = useState(false);
   const [pendingUpdateBuildId, setPendingUpdateBuildId] = useState<string | null>(null);
   const [applyingOtaUpdate, setApplyingOtaUpdate] = useState(false);
   const [otaUpdateError, setOtaUpdateError] = useState<string | null>(null);
   const lastOtaCheckAtRef = useRef<number>(0);
-  const [language, setLanguage] = useState<string>('en');
-  const [darkMode, setDarkMode] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return false;
-    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
-  });
+  const [language, setLanguageState] = useState<string>(() => loadStoredLanguage() || 'en');
+  const setLanguage = useCallback((nextLang: string) => {
+    const normalized = nextLang === 'bn' || nextLang === 'ar' ? nextLang : 'en';
+    setLanguageState(normalized);
+    saveStoredLanguage(normalized);
+  }, []);
+  const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(() =>
+    resolveSystemDarkPreference()
+  );
+  const [personalization, setPersonalization] = useState<PersonalizationSettings>(() =>
+    loadStoredPersonalization()
+  );
+  const darkMode =
+    personalization.themeMode === 'dark' ||
+    (personalization.themeMode === 'system' && systemPrefersDark);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('home');
+  const activeTabRef = useRef<ActiveTab>(activeTab);
+  activeTabRef.current = activeTab;
+  const lastPrimaryTabRef = useRef<'home' | 'contacts' | 'calls' | 'groups'>('home');
   const [subPage, setSubPage] = useState<'calls' | 'newContacts' | null>(null);
-  const [meOpen, setMeOpen] = useState(false);
+  const subPageRef = useRef<'calls' | 'newContacts' | null>(subPage);
+  subPageRef.current = subPage;
   const [searchOpen, setSearchOpen] = useState(false);
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const [profileInitialEditOpen, setProfileInitialEditOpen] = useState(false);
+  const [newChatTrigger, setNewChatTrigger] = useState(0);
   const [quickMenuOpen, setQuickMenuOpen] = useState(false);
+  const [unreadByGroupId, setUnreadByGroupId] = useState<Record<string, number>>({});
+
+  useEffect(() => {
+    if (
+      activeTab === 'home' ||
+      activeTab === 'contacts' ||
+      activeTab === 'calls' ||
+      activeTab === 'groups'
+    ) {
+      lastPrimaryTabRef.current = activeTab;
+    }
+  }, [activeTab]);
+
+  useEffect(() => {
+    privacyOverviewRef.current = privacyOverview;
+  }, [privacyOverview]);
+
+  useEffect(() => {
+    notificationSettingsRef.current = notificationSettings;
+    if (notificationSettings) {
+      syncNativeNotificationPrefs(notificationSettings as unknown as Record<string, unknown>);
+    }
+  }, [notificationSettings]);
+
+  useEffect(() => {
+    hiddenUnlockTokenRef.current = hiddenUnlockToken;
+  }, [hiddenUnlockToken]);
+
+  useEffect(() => {
+    securityOverviewRef.current = securityOverview;
+    if (securityOverview && !securityOverview.passcodeEnabled) {
+      setHiddenUnlockToken(null);
+    }
+    if (user && securityOverview) {
+      try {
+        window.localStorage.setItem(
+          `easycall_lock_enabled_${user.id}`,
+          securityOverview.passcodeEnabled ? '1' : '0'
+        );
+      } catch {
+        // Ignore storage errors
+      }
+    }
+  }, [securityOverview, user]);
 
   const [homeFeed, setHomeFeed] = useState<HomeFeedItem[]>(() => {
     const cached = loadCachedSelfProfile();
@@ -169,16 +312,78 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
   const [storyViewerScope, setStoryViewerScope] = useState<'self' | 'friends' | 'fof'>('friends');
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [activeChatFriend, setActiveChatFriend] = useState<PublicUser | null>(null);
+  const activeChatFriendRef = useRef<PublicUser | null>(null);
+  useEffect(() => {
+    activeChatFriendRef.current = activeChatFriend;
+  }, [activeChatFriend]);
   const [chatGroups, setChatGroups] = useState<ChatGroup[]>([]);
+  const chatGroupsRef = useRef<ChatGroup[]>(chatGroups);
+  useEffect(() => {
+    chatGroupsRef.current = chatGroups;
+  }, [chatGroups]);
+  const [groupInvitations, setGroupInvitations] = useState<GroupInvitationItem[]>([]);
+  const [initialGroupInviteToken, setInitialGroupInviteToken] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const tok = new URLSearchParams(window.location.search).get('groupInvite');
+    return tok && tok.trim() ? tok.trim() : null;
+  });
+  const [initialProfileTarget, setInitialProfileTarget] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const target = new URLSearchParams(window.location.search).get('profile');
+    return target && target.trim() ? target.trim() : null;
+  });
   const [activeChatGroup, setActiveChatGroup] = useState<ChatGroup | null>(null);
+  const activeChatGroupIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    activeChatGroupIdRef.current = activeChatGroup?.id || null;
+  }, [activeChatGroup]);
+  const [groupInfoTarget, setGroupInfoTarget] = useState<ChatGroup | null>(null);
   const [groupCreatorOpen, setGroupCreatorOpen] = useState(false);
   const [photoPreview, setPhotoPreview] = useState<PhotoViewerTarget | null>(null);
   const [liveMessages, setLiveMessages] = useState<ChatMessage[]>([]);
+  const [typingByUserId, setTypingByUserId] = useState<Record<string, boolean>>({});
+  const typingTimersRef = useRef<Record<string, number>>({});
+  const [groupTypingByGroupId, setGroupTypingByGroupId] = useState<
+    Record<string, Record<string, string>>
+  >({});
+  const groupTypingTimersRef = useRef<Record<string, number>>({});
+  const [lastChatStatusEvent, setLastChatStatusEvent] = useState<{
+    peerId: string;
+    status: 'delivered' | 'read';
+    messageIds: string[];
+    seq: number;
+  } | null>(null);
+  const [incomingMsgToast, setIncomingMsgToast] = useState<{
+    id: string;
+    sender: PublicUser;
+    actionPeer?: PublicUser;
+    isHidden?: boolean;
+    group?: ChatGroup | null;
+    preview: string;
+  } | null>(null);
+  const msgToastTimerRef = useRef<number | null>(null);
+  const notifiedMessageIdsRef = useRef<Set<string>>(new Set());
+  const homeFeedRef = useRef<HomeFeedItem[]>(homeFeed);
+  useEffect(() => {
+    homeFeedRef.current = homeFeed;
+  }, [homeFeed]);
+  const friendsListRef = useRef<PublicUser[]>(friendsList);
+  useEffect(() => {
+    friendsListRef.current = friendsList;
+  }, [friendsList]);
+  const openChatWithPeerRef = useRef<(peer: PublicUser) => void>(() => {});
+  const openGroupChatRef = useRef<(group: ChatGroup) => void>(() => {});
   const [nativeDisplayStatus, setNativeDisplayStatus] = useState<NativeCallDisplayStatus>(() =>
     getNativeCallDisplayStatus()
   );
   const [callPermModalOpen, setCallPermModalOpen] = useState(false);
+  const [contactSyncPromptOpen, setContactSyncPromptOpen] = useState(false);
+  const [profileModalTarget, setProfileModalTarget] = useState<{
+    userId: string;
+    initialUser: PublicUser | null;
+  } | null>(null);
   const callPermCheckedKeyRef = useRef<string | null>(null);
+  const justAuthenticatedRef = useRef<boolean>(false);
   const [isOnline, setIsOnline] = useState(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
@@ -233,13 +438,43 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
 
   const t = useCallback((key: TranslationKeys) => translate(language, key), [language]);
 
-  // Apply Dark Mode class on <html>
+  // Track system dark preference when themeMode is 'system'
   useEffect(() => {
-    const root = document.documentElement;
-    if (darkMode) {
-      root.classList.add('dark');
-    } else {
-      root.classList.remove('dark');
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (e: MediaQueryListEvent) => setSystemPrefersDark(e.matches);
+    setSystemPrefersDark(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  // Apply Dark Mode, Accent Color, and Font Scale on <html> + persist locally
+  useEffect(() => {
+    applyPersonalizationToDom(personalization, systemPrefersDark);
+    saveStoredPersonalization(personalization);
+  }, [personalization, systemPrefersDark]);
+
+  const handleToggleDarkMode = useCallback(() => {
+    const nextMode = darkMode ? 'light' : 'dark';
+    setPersonalization((prev) => ({
+      ...prev,
+      themeMode: nextMode,
+      updatedAt: Date.now(),
+    }));
+    if (getAuthToken()) {
+      void apiFetch<{ ok: boolean; personalization: PersonalizationSettings }>(
+        '/api/personalization',
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ themeMode: nextMode }),
+        }
+      )
+        .then((res) => {
+          if (res?.personalization) {
+            setPersonalization(normalizePersonalization(res.personalization));
+          }
+        })
+        .catch(() => {});
     }
   }, [darkMode]);
 
@@ -396,6 +631,55 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     };
   }, [user, booting, sessionReconnectError, pendingUpdateBuildId]);
 
+  // Prompt once after login/registration to sync phone contacts when automatic native sync is unavailable or ungranted
+  useEffect(() => {
+    if (
+      !user ||
+      booting ||
+      sessionReconnectError ||
+      pendingUpdateBuildId ||
+      callPermModalOpen ||
+      user.autoContactSync === false
+    ) {
+      return;
+    }
+
+    const storageKey = `easycall_contact_prompt_${user.id}`;
+    let storedState = '';
+    try {
+      storedState = window.localStorage.getItem(storageKey) || '';
+    } catch {
+      storedState = '';
+    }
+    if (storedState) return;
+
+    const timer = window.setTimeout(() => {
+      if (callSessionRef.current) return;
+      if (hasNativeAndroidBridge()) {
+        const nativeContacts = getNativeDeviceContactsWithNames();
+        if (nativeContacts.length > 0) {
+          try {
+            window.localStorage.setItem(storageKey, 'native_synced');
+          } catch {
+            // Ignore storage errors
+          }
+          return;
+        }
+        setContactSyncPromptOpen(true);
+        return;
+      }
+
+      if (justAuthenticatedRef.current || !storedState) {
+        justAuthenticatedRef.current = false;
+        setContactSyncPromptOpen(true);
+      }
+    }, 950);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [user, booting, sessionReconnectError, pendingUpdateBuildId, callPermModalOpen]);
+
   // Keep call-display permission status live when returning from Android Settings
   useEffect(() => {
     if (!user) return;
@@ -443,6 +727,102 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     return () => clearInterval(timer);
   }, [callSession]);
 
+  const refreshSecurityOverview = useCallback(
+    async (applyLockGateOnBoot = false) => {
+      try {
+        const res = await apiFetch<{ overview: SecurityOverview }>('/api/security/overview', {
+          maxRetries: 1,
+          timeoutMs: 8000,
+        });
+        setSecurityOverview(res.overview);
+        if (!res.overview.passcodeEnabled) {
+          setAppLocked(false);
+        } else if (applyLockGateOnBoot && !sessionUnlockedRef.current && !justAuthenticatedRef.current) {
+          setAppLocked(true);
+        }
+      } catch (err) {
+        if (err instanceof ApiRequestError && (err.accountDeleted || err.sessionInvalid)) {
+          handleSessionResetRef.current(Boolean(err.accountDeleted));
+        }
+      }
+    },
+    []
+  );
+
+  const refreshFamilyOverview = useCallback(async () => {
+    try {
+      const ov = await apiFetch<FamilyGuardOverview>('/api/family/overview', {
+        maxRetries: 1,
+        timeoutMs: 8000,
+      });
+      setFamilyOverview(ov);
+    } catch {
+      // Ignore transient network errors
+    }
+  }, []);
+
+  const refreshPrivacyOverview = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ overview: PrivacyOverview }>('/api/privacy/overview', {
+        maxRetries: 1,
+        timeoutMs: 8000,
+      });
+      if (res?.overview) {
+        setPrivacyOverview(res.overview);
+        if (typeof res.overview.hiddenChatsCount === 'number') {
+          setHiddenChatsCount(res.overview.hiddenChatsCount);
+        }
+      }
+    } catch {
+      // Ignore transient network errors
+    }
+  }, []);
+
+  const refreshNotificationSettings = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ settings: NotificationSettings }>('/api/notifications/settings', {
+        maxRetries: 1,
+        timeoutMs: 8000,
+      });
+      if (res?.settings) {
+        setNotificationSettings(res.settings);
+      }
+    } catch {
+      // Ignore transient network errors
+    }
+  }, []);
+
+  const refreshPersonalization = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ personalization: PersonalizationSettings }>(
+        '/api/personalization',
+        {
+          maxRetries: 1,
+          timeoutMs: 8000,
+        }
+      );
+      if (res?.personalization) {
+        setPersonalization(normalizePersonalization(res.personalization));
+      }
+    } catch {
+      // Ignore transient network errors
+    }
+  }, []);
+
+  const refreshStorageSettings = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ settings: StorageDataSettings }>('/api/storage/settings', {
+        maxRetries: 1,
+        timeoutMs: 8000,
+      });
+      if (res?.settings) {
+        setStorageSettings(res.settings);
+      }
+    } catch {
+      // Ignore transient network errors
+    }
+  }, []);
+
   const restoreSession = useCallback(async () => {
     setSessionReconnectError(null);
     await initApiConfig();
@@ -473,13 +853,28 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       saveCachedSelfProfile(res.user);
       setSessionReconnectError(null);
       setUser(res.user);
-      setLanguage('en');
+      setLanguage(res.user.language || loadStoredLanguage() || 'en');
+      await Promise.all([
+        refreshSecurityOverview(true),
+        refreshFamilyOverview(),
+        refreshPrivacyOverview(),
+        refreshNotificationSettings(),
+        refreshPersonalization(),
+      ]);
     } catch (err) {
       if (err instanceof ApiRequestError && (err.accountDeleted || err.sessionInvalid)) {
         clearCachedSelfProfile();
         clearNativeSessionAuth();
         setAuthToken(null);
         setUser(null);
+        setAppLocked(false);
+        setSecurityOverview(null);
+        setFamilyOverview(null);
+        setPrivacyOverview(null);
+        setNotificationSettings(null);
+        setUnreadByCategory(undefined);
+        setHiddenChatsCount(0);
+        setHiddenUnlockToken(null);
         setSessionReconnectError(null);
       } else if (!loadCachedSelfProfile() && getAuthToken()) {
         setSessionReconnectError(
@@ -489,7 +884,14 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     } finally {
       setBooting(false);
     }
-  }, []);
+  }, [
+    refreshSecurityOverview,
+    refreshFamilyOverview,
+    refreshPrivacyOverview,
+    refreshNotificationSettings,
+    refreshPersonalization,
+    setLanguage,
+  ]);
 
   // Load ICE servers & attempt persistent session restore on launch
   useEffect(() => {
@@ -514,6 +916,24 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     };
   }, [user, sessionReconnectError, restoreSession]);
 
+  useEffect(() => {
+    if (user && initialGroupInviteToken) {
+      setSubPage(null);
+      setActiveTab('groups');
+    }
+  }, [user, initialGroupInviteToken]);
+
+  useEffect(() => {
+    if (!user || !initialProfileTarget) return;
+    setProfileModalTarget({ userId: initialProfileTarget, initialUser: null });
+    setInitialProfileTarget(null);
+    if (typeof window !== 'undefined' && window.location.search.includes('profile=')) {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('profile');
+      window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+    }
+  }, [user, initialProfileTarget]);
+
   const refreshAllData = useCallback(async () => {
     if (!user) return;
     try {
@@ -527,11 +947,13 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         storiesRes,
         blocksRes,
         groupsRes,
+        groupInvitesRes,
+        storageSettingsRes,
       ] = await Promise.all([
-        apiFetch<{ items: HomeFeedItem[] }>('/api/home-feed'),
+        apiFetch<{ items: HomeFeedItem[]; hiddenChatsCount?: number }>('/api/home-feed'),
         apiFetch<{ friends: PublicUser[] }>('/api/friends'),
         apiFetch<{ calls: CallRecordItem[] }>('/api/calls'),
-        apiFetch<{ notifications: AppNotification[] }>('/api/notifications'),
+        apiFetch<NotificationListResponse>('/api/notifications?limit=150'),
         apiFetch<{ incoming: FriendRequestItem[]; outgoing?: FriendRequestItem[] }>(
           '/api/friend-requests'
         ),
@@ -552,7 +974,16 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         apiFetch<{ groups: ChatGroup[] }>('/api/groups').catch(() => ({
           groups: [] as ChatGroup[],
         })),
+        apiFetch<{ invitations: GroupInvitationItem[] }>('/api/group-invitations').catch(() => ({
+          invitations: [] as GroupInvitationItem[],
+        })),
+        apiFetch<{ settings: StorageDataSettings }>('/api/storage/settings').catch(() => ({
+          settings: null as StorageDataSettings | null,
+        })),
       ]);
+      if (storageSettingsRes?.settings) {
+        setStorageSettings(storageSettingsRes.settings);
+      }
 
       const nextBlocked = new Set((blocksRes.blocked || []).map((b) => b.id));
       for (const c of callRes.calls || []) {
@@ -562,10 +993,17 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       }
       blockedIdsRef.current = nextBlocked;
 
+      const srvHiddenCount =
+        typeof feedRes.hiddenChatsCount === 'number' ? feedRes.hiddenChatsCount : 0;
+      setHiddenChatsCount(srvHiddenCount);
+      const srvFeedPeerIds = new Set((feedRes.items || []).map((item) => item.peer.id));
+
       const localSnap = loadLocalHistory(user.phoneE164);
-      const filteredLocalFeed = localSnap.homeFeed.filter(
-        (item) => !nextBlocked.has(item.peer.id)
-      );
+      const filteredLocalFeed = localSnap.homeFeed.filter((item) => {
+        if (nextBlocked.has(item.peer.id)) return false;
+        if (srvHiddenCount > 0 && !srvFeedPeerIds.has(item.peer.id)) return false;
+        return true;
+      });
       const filteredLocalFriends = localSnap.friendsList.filter((f) => !nextBlocked.has(f.id));
       const mergedFeed = mergeHomeFeed(feedRes.items || [], filteredLocalFeed);
       const mergedFriends = mergeFriends(friendsRes.friends || [], filteredLocalFriends);
@@ -585,17 +1023,43 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
           };
         }
       }
+      if (srvHiddenCount > 0) {
+        const srvThreadKeys = new Set(Object.keys(snapRes?.threads || {}));
+        for (const [key, thread] of Object.entries(mergedThreads)) {
+          if (key.startsWith('group:')) continue;
+          if (!srvThreadKeys.has(key) && (!thread?.peerId || !srvFeedPeerIds.has(thread.peerId))) {
+            delete mergedThreads[key];
+          }
+        }
+      }
 
       const nowTs = Date.now();
+      const loadedGroups = groupsRes.groups || [];
       setHomeFeed(mergedFeed);
       setFriendsList(mergedFriends);
       setCalls(mergedCalls);
       setMyStories(pruneExpiredMyStories(storiesRes.myStories || [], nowTs));
       setStoryGroups(pruneExpiredStoryGroups(storiesRes.groups || [], nowTs));
       setNotifications(notifRes.notifications || []);
+      setUnreadByCategory(notifRes.unreadByCategory);
       setIncomingRequests(reqRes.incoming || []);
       setOutgoingRequests(reqRes.outgoing || []);
-      setChatGroups(groupsRes.groups || []);
+      setChatGroups(loadedGroups);
+      setGroupInvitations(groupInvitesRes.invitations || []);
+      setActiveChatGroup((prev) =>
+        prev ? loadedGroups.find((g) => g.id === prev.id) || null : null
+      );
+      setGroupInfoTarget((prev) =>
+        prev ? loadedGroups.find((g) => g.id === prev.id) || null : null
+      );
+      const nextUnreadByGroup: Record<string, number> = {};
+      for (const g of loadedGroups) {
+        if (activeChatGroupIdRef.current === g.id) continue;
+        if (typeof g.unreadCount === 'number' && g.unreadCount > 0) {
+          nextUnreadByGroup[g.id] = g.unreadCount;
+        }
+      }
+      setUnreadByGroupId(nextUnreadByGroup);
 
       saveLocalHistory({
         selfUserId: user.id,
@@ -606,7 +1070,10 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         threads: mergedThreads,
         updatedAt: Date.now(),
       });
-    } catch {
+    } catch (err) {
+      if (err instanceof ApiRequestError && (err.accountDeleted || err.sessionInvalid)) {
+        handleSessionResetRef.current(Boolean(err.accountDeleted));
+      }
       // Ignore transient refresh failure; keep any loaded local history intact
     }
   }, [user]);
@@ -672,8 +1139,15 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       if (now - lastForegroundRefreshRef.current >= 3000) {
         lastForegroundRefreshRef.current = now;
         void refreshAllData();
+        void refreshSecurityOverview(false);
+        void refreshFamilyOverview();
+        void refreshPrivacyOverview();
       }
-      if (hasNativeAndroidBridge() && now - lastContactsSyncAtRef.current >= 60_000) {
+      if (
+        user.autoContactSync !== false &&
+        hasNativeAndroidBridge() &&
+        now - lastContactsSyncAtRef.current >= 60_000
+      ) {
         const contacts = getNativeDeviceContactsWithNames();
         if (contacts.length > 0) {
           lastContactsSyncAtRef.current = now;
@@ -694,17 +1168,92 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         syncOnForeground();
       }
     };
+    const onPermissionsUpdated = () => {
+      lastContactsSyncAtRef.current = 0;
+      syncOnForeground();
+    };
     window.addEventListener('focus', syncOnForeground);
     window.addEventListener('easycall:resume', syncOnForeground);
+    window.addEventListener('easycall:permissions-updated', onPermissionsUpdated);
     document.addEventListener('visibilitychange', onVisibilityOrResume);
 
     return () => {
       window.clearInterval(intervalId);
       window.removeEventListener('focus', syncOnForeground);
       window.removeEventListener('easycall:resume', syncOnForeground);
+      window.removeEventListener('easycall:permissions-updated', onPermissionsUpdated);
       document.removeEventListener('visibilitychange', onVisibilityOrResume);
     };
-  }, [user, refreshAllData]);
+  }, [user, refreshAllData, refreshSecurityOverview, refreshFamilyOverview, refreshPrivacyOverview]);
+
+  // Phase 4: Auto-Lock inactivity & minimize / screen-off enforcement (never blocks active/incoming calls)
+  useEffect(() => {
+    if (!user) return;
+    const markActivity = () => {
+      lastActivityAtRef.current = Date.now();
+    };
+    const activityEvents = ['pointerdown', 'keydown', 'touchstart', 'scroll'] as const;
+    for (const ev of activityEvents) {
+      window.addEventListener(ev, markActivity, { passive: true });
+    }
+
+    const handleHidden = () => {
+      const ov = securityOverviewRef.current;
+      if (!ov?.passcodeEnabled) return;
+      hiddenAtRef.current = Date.now();
+      if ((ov.lockOnMinimize || ov.lockOnScreenOff || ov.autoLockSeconds === 0) && !callSessionRef.current) {
+        sessionUnlockedRef.current = false;
+        setHiddenUnlockToken(null);
+        setAppLocked(true);
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        handleHidden();
+      } else {
+        const ov = securityOverviewRef.current;
+        if (
+          ov?.passcodeEnabled &&
+          hiddenAtRef.current !== null &&
+          ov.autoLockSeconds > 0 &&
+          Date.now() - hiddenAtRef.current >= ov.autoLockSeconds * 1000 &&
+          !callSessionRef.current
+        ) {
+          sessionUnlockedRef.current = false;
+          setHiddenUnlockToken(null);
+          setAppLocked(true);
+        }
+        hiddenAtRef.current = null;
+        lastActivityAtRef.current = Date.now();
+      }
+    };
+
+    const idleInterval = window.setInterval(() => {
+      const ov = securityOverviewRef.current;
+      if (!ov?.passcodeEnabled || appLocked || callSessionRef.current) return;
+      if (
+        ov.autoLockSeconds > 0 &&
+        Date.now() - lastActivityAtRef.current >= ov.autoLockSeconds * 1000
+      ) {
+        sessionUnlockedRef.current = false;
+        setHiddenUnlockToken(null);
+        setAppLocked(true);
+      }
+    }, 2000);
+
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', handleHidden);
+
+    return () => {
+      window.clearInterval(idleInterval);
+      for (const ev of activityEvents) {
+        window.removeEventListener(ev, markActivity);
+      }
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', handleHidden);
+    };
+  }, [user, appLocked]);
 
   // Close StoryViewerModal automatically if its active target no longer has non-expired stories
   useEffect(() => {
@@ -826,7 +1375,11 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
           void refreshAllData();
         }
 
-        if (hasNativeAndroidBridge() && contactsSyncedUserIdRef.current !== user.id) {
+        if (
+          user.autoContactSync !== false &&
+          hasNativeAndroidBridge() &&
+          contactsSyncedUserIdRef.current !== user.id
+        ) {
           contactsTimer = window.setTimeout(() => {
             if (cancelled) return;
             const contacts = getNativeDeviceContactsWithNames();
@@ -1132,17 +1685,19 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         setMediaError(null);
         return stream;
       } catch {
-        // Fallback to audio-only if camera failed on a video call, or notify user
-        if (callType === 'video') {
-          try {
-            const audioOnly = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-            localStreamRef.current = audioOnly;
-            setLocalStream(audioOnly);
+        // Fallback to basic audio constraints if custom sampleRate/camera constraints fail
+        try {
+          const audioOnly = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+          localStreamRef.current = audioOnly;
+          setLocalStream(audioOnly);
+          if (callType === 'video') {
             setMediaError('Camera unavailable. Continuing with audio.');
-            return audioOnly;
-          } catch {
-            // Fall through
+          } else {
+            setMediaError(null);
           }
+          return audioOnly;
+        } catch {
+          // Fall through
         }
         setMediaError('Microphone/camera permission unavailable on this device.');
         return null;
@@ -1342,6 +1897,9 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       };
 
       const handleStateUpdate = () => {
+        if (pcRef.current !== pc || callSessionRef.current?.callId !== callId) {
+          return;
+        }
         const connState = pc.connectionState;
         const iceState = pc.iceConnectionState;
 
@@ -1428,9 +1986,156 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
           return;
         }
 
+        if (msg.type === 'session:revoked') {
+          handleSessionResetRef.current(false);
+          return;
+        }
+
+        if (msg.type === 'security:new_login') {
+          setSecurityAlertBanner({
+            notificationId: typeof msg.notificationId === 'string' ? msg.notificationId : undefined,
+            title: typeof msg.title === 'string' ? msg.title : 'New device login alert',
+            body:
+              typeof msg.body === 'string'
+                ? msg.body
+                : 'A new login was detected on your Easy Call account.',
+            suspicious: Boolean(msg.suspicious),
+          });
+          refreshAllData();
+          void refreshSecurityOverview(false);
+          return;
+        }
+
+        if (msg.type === 'security:sessions_updated') {
+          void refreshSecurityOverview(false);
+          return;
+        }
+
+        if (msg.type === 'family:updated' || msg.type === 'family:alert') {
+          void refreshFamilyOverview();
+          if (msg.type === 'family:alert') {
+            refreshAllData();
+          }
+          return;
+        }
+
+        if (msg.type === 'privacy:updated') {
+          void refreshPrivacyOverview();
+          refreshAllData();
+          return;
+        }
+
+        if (msg.type === 'notifications:settings_updated' && msg.settings) {
+          setNotificationSettings(msg.settings as NotificationSettings);
+          return;
+        }
+
+        if (msg.type === 'personalization:updated' && msg.personalization) {
+          setPersonalization(normalizePersonalization(msg.personalization as PersonalizationSettings));
+          return;
+        }
+
+        if (msg.type === 'storage:settings_updated' && msg.settings) {
+          setStorageSettings(msg.settings as StorageDataSettings);
+          return;
+        }
+
+        if (msg.type === 'notification:new' && msg.notification) {
+          const incomingNotif = msg.notification as AppNotification;
+          setNotifications((prev) => {
+            const filtered = prev.filter((n) => n.id !== incomingNotif.id);
+            return [incomingNotif, ...filtered].slice(0, 150);
+          });
+          const cat = incomingNotif.category || 'account';
+          const isChatNotif =
+            cat === 'messages' ||
+            cat === 'voice_messages' ||
+            cat === 'groups' ||
+            incomingNotif.type === 'chat_message' ||
+            incomingNotif.type === 'chat_voice' ||
+            incomingNotif.type === 'group_message' ||
+            incomingNotif.type === 'group_mention' ||
+            incomingNotif.type === 'group_reply';
+          if (!isChatNotif && !callSessionRef.current) {
+            const cfg = notificationSettingsRef.current;
+            const vib = cfg ? cfg.messageVibration : true;
+            playNotificationCue('default', vib);
+          }
+          if (
+            !isChatNotif &&
+            !hasNativeAndroidBridge() &&
+            typeof Notification !== 'undefined' &&
+            Notification.permission === 'granted' &&
+            !callSessionRef.current
+          ) {
+            const isHidden =
+              typeof document !== 'undefined' && document.visibilityState === 'hidden';
+            const isMissedCall =
+              cat === 'missed_calls' || incomingNotif.type === 'missed_call';
+            const shouldPostBar =
+              isHidden ||
+              (isMissedCall &&
+                activeTabRef.current !== 'calls' &&
+                subPageRef.current !== 'calls');
+            if (shouldPostBar) {
+              const suppress = Boolean(incomingNotif.meta?.suppressPreview);
+              const notifTitle = incomingNotif.title || 'EASY CALL';
+              const notifBody = suppress
+                ? isMissedCall
+                  ? 'You have a missed call'
+                  : 'Open Easy Call to view details'
+                : incomingNotif.body || '';
+              const showBarNotif = async () => {
+                try {
+                  if ('serviceWorker' in navigator) {
+                    const reg = await navigator.serviceWorker.getRegistration();
+                    if (reg?.active) {
+                      await reg.showNotification(notifTitle, {
+                        body: notifBody,
+                        icon: suppress
+                          ? '/easycall-logo.png'
+                          : incomingNotif.avatarUrl || '/easycall-logo.png',
+                        tag: `ec-notif-${incomingNotif.id}`,
+                      });
+                      return;
+                    }
+                  }
+                  const n = new Notification(notifTitle, {
+                    body: notifBody,
+                    icon: suppress
+                      ? '/easycall-logo.png'
+                      : incomingNotif.avatarUrl || '/easycall-logo.png',
+                    tag: `ec-notif-${incomingNotif.id}`,
+                  });
+                  n.onclick = () => {
+                    window.focus();
+                    n.close();
+                    if (isMissedCall) {
+                      setSubPage(null);
+                      setActiveTab('calls');
+                    } else if (incomingNotif.relatedUserId) {
+                      refreshAllData();
+                    }
+                  };
+                } catch {
+                  // Ignore Notification API restrictions
+                }
+              };
+              void showBarNotif();
+            }
+          }
+          return;
+        }
+
         if (msg.type === 'ws:ready') {
           setWsConnected(true);
           refreshAllData();
+          void refreshSecurityOverview(false);
+          void refreshFamilyOverview();
+          void refreshPrivacyOverview();
+          void refreshNotificationSettings();
+          void refreshPersonalization();
+          void refreshStorageSettings();
           if (pendingOutIceRef.current.length > 0 && ws.readyState === WebSocket.OPEN) {
             const batch = pendingOutIceRef.current.splice(0);
             for (const item of batch) {
@@ -1458,20 +2163,26 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
           }
         } else if (msg.type === 'presence:update') {
           const uid = String(msg.userId);
-          const online = Boolean(msg.online);
-          const lastSeenAt = Number(msg.lastSeenAt) || Date.now();
+          const showOnlineStatus = msg.showOnlineStatus !== false;
+          const online = showOnlineStatus ? Boolean(msg.online) : false;
+          const lastSeenAt =
+            typeof msg.lastSeenAt === 'number' && Number.isFinite(msg.lastSeenAt)
+              ? msg.lastSeenAt
+              : 0;
           setHomeFeed((prev) =>
             prev.map((item) =>
               item.peer.id === uid
-                ? { ...item, peer: { ...item.peer, online, lastSeenAt } }
+                ? { ...item, peer: { ...item.peer, online, lastSeenAt, showOnlineStatus } }
                 : item
             )
           );
           setFriendsList((prev) =>
-            prev.map((f) => (f.id === uid ? { ...f, online, lastSeenAt } : f))
+            prev.map((f) => (f.id === uid ? { ...f, online, lastSeenAt, showOnlineStatus } : f))
           );
           setActiveChatFriend((prev) =>
-            prev && prev.id === uid ? { ...prev, online, lastSeenAt } : prev
+            prev && prev.id === uid
+              ? { ...prev, online, lastSeenAt, showOnlineStatus }
+              : prev
           );
         } else if (
           msg.type === 'friend_request:new' ||
@@ -1480,8 +2191,44 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
           msg.type === 'notifications:refresh' ||
           msg.type === 'calls:refresh' ||
           msg.type === 'stories:refresh' ||
-          msg.type === 'groups:refresh'
+          msg.type === 'groups:refresh' ||
+          msg.type === 'group:invitation'
         ) {
+          refreshAllData();
+        } else if (msg.type === 'group:updated' && msg.group) {
+          const updatedGroup = msg.group as ChatGroup;
+          setChatGroups((prev) => {
+            const exists = prev.some((g) => g.id === updatedGroup.id);
+            return exists
+              ? prev.map((g) => (g.id === updatedGroup.id ? updatedGroup : g))
+              : [updatedGroup, ...prev];
+          });
+          setActiveChatGroup((prev) => (prev?.id === updatedGroup.id ? updatedGroup : prev));
+          setGroupInfoTarget((prev) => (prev?.id === updatedGroup.id ? updatedGroup : prev));
+          setUnreadByGroupId((prev) => {
+            if (activeChatGroupIdRef.current === updatedGroup.id) {
+              if (!prev[updatedGroup.id]) return prev;
+              const next = { ...prev };
+              delete next[updatedGroup.id];
+              return next;
+            }
+            if (typeof updatedGroup.unreadCount === 'number') {
+              return { ...prev, [updatedGroup.id]: updatedGroup.unreadCount };
+            }
+            return prev;
+          });
+        } else if (msg.type === 'group:member_removed' && typeof msg.groupId === 'string') {
+          const removedGid = String(msg.groupId);
+          setChatGroups((prev) => prev.filter((g) => g.id !== removedGid));
+          setActiveChatGroup((prev) => (prev?.id === removedGid ? null : prev));
+          setGroupInfoTarget((prev) => (prev?.id === removedGid ? null : prev));
+          setUnreadByGroupId((prev) => {
+            if (!prev[removedGid]) return prev;
+            const next = { ...prev };
+            delete next[removedGid];
+            return next;
+          });
+          setLiveMessages((prev) => prev.filter((m) => m.groupId !== removedGid));
           refreshAllData();
         } else if (msg.type === 'story:reaction' && typeof msg.storyId === 'string') {
           const ev: StoryReactionEvent = {
@@ -1555,12 +2302,500 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
               })
             );
           }
+        } else if (
+          msg.type === 'chat:typing' &&
+          !msg.groupId &&
+          typeof msg.fromUserId === 'string'
+        ) {
+          const fromId = msg.fromUserId;
+          if (blockedIdsRef.current.has(fromId)) {
+            return;
+          }
+          const isTypingNow = Boolean(msg.isTyping);
+          const prevTimer = typingTimersRef.current[fromId];
+          if (prevTimer) {
+            window.clearTimeout(prevTimer);
+            delete typingTimersRef.current[fromId];
+          }
+          setTypingByUserId((prev) => {
+            if (Boolean(prev[fromId]) === isTypingNow) return prev;
+            return { ...prev, [fromId]: isTypingNow };
+          });
+          if (isTypingNow) {
+            typingTimersRef.current[fromId] = window.setTimeout(() => {
+              delete typingTimersRef.current[fromId];
+              setTypingByUserId((prev) => (prev[fromId] ? { ...prev, [fromId]: false } : prev));
+            }, 4500);
+          }
+        } else if (
+          msg.type === 'chat:typing' &&
+          typeof msg.groupId === 'string' &&
+          typeof msg.fromUserId === 'string'
+        ) {
+          const gid = String(msg.groupId);
+          const fromId = String(msg.fromUserId);
+          if (fromId === user.id || blockedIdsRef.current.has(fromId)) {
+            return;
+          }
+          const isTypingNow = Boolean(msg.isTyping);
+          const timerKey = `${gid}:${fromId}`;
+          const prevTimer = groupTypingTimersRef.current[timerKey];
+          if (prevTimer) {
+            window.clearTimeout(prevTimer);
+            delete groupTypingTimersRef.current[timerKey];
+          }
+          const grp = chatGroupsRef.current.find((g) => g.id === gid);
+          const member = grp?.members.find((m) => m.id === fromId);
+          const senderName =
+            (typeof msg.fromName === 'string' && msg.fromName) ||
+            member?.displayName ||
+            'Member';
+          setGroupTypingByGroupId((prev) => {
+            const existing = prev[gid] || {};
+            if (!isTypingNow) {
+              if (!existing[fromId]) return prev;
+              const nextGroup = { ...existing };
+              delete nextGroup[fromId];
+              return { ...prev, [gid]: nextGroup };
+            }
+            return {
+              ...prev,
+              [gid]: { ...existing, [fromId]: senderName },
+            };
+          });
+          if (isTypingNow) {
+            groupTypingTimersRef.current[timerKey] = window.setTimeout(() => {
+              delete groupTypingTimersRef.current[timerKey];
+              setGroupTypingByGroupId((prev) => {
+                const existing = prev[gid];
+                if (!existing || !existing[fromId]) return prev;
+                const nextGroup = { ...existing };
+                delete nextGroup[fromId];
+                return { ...prev, [gid]: nextGroup };
+              });
+            }, 4500);
+          }
+        } else if (
+          msg.type === 'chat:status' &&
+          typeof msg.peerId === 'string' &&
+          (msg.status === 'delivered' || msg.status === 'read')
+        ) {
+          const peerId = msg.peerId;
+          const nextStatus = msg.status;
+          const messageIds = Array.isArray(msg.messageIds) ? msg.messageIds.map(String) : [];
+          const idSet = new Set(messageIds);
+          setLastChatStatusEvent({
+            peerId,
+            status: nextStatus,
+            messageIds,
+            seq: Date.now() + Math.random(),
+          });
+          const rank = { sending: 0, sent: 1, delivered: 2, read: 3 } as const;
+          setLiveMessages((prev) =>
+            prev.map((m) => {
+              if (m.senderId !== user.id || m.receiverId !== peerId) return m;
+              if (idSet.size > 0 && !idSet.has(m.id)) return m;
+              if ((rank[m.status] ?? 1) >= rank[nextStatus]) return m;
+              return { ...m, status: nextStatus };
+            })
+          );
+          setHomeFeed((prev) =>
+            prev.map((item) => {
+              if (
+                item.peer.id !== peerId ||
+                !item.lastMessage ||
+                item.lastMessage.senderId !== user.id
+              ) {
+                return item;
+              }
+              if (idSet.size > 0 && !idSet.has(item.lastMessage.id)) return item;
+              const cur = item.lastMessage.status;
+              if (cur === 'read' || (cur === 'delivered' && nextStatus === 'delivered')) {
+                return item;
+              }
+              return { ...item, lastMessage: { ...item.lastMessage, status: nextStatus } };
+            })
+          );
+        } else if (msg.type === 'chat:message_updated' && msg.message) {
+          const updated = msg.message as ChatMessage;
+          if (blockedIdsRef.current.has(updated.senderId)) {
+            return;
+          }
+          setLiveMessages((prev) => {
+            const idx = prev.findIndex(
+              (x) =>
+                x.id === updated.id ||
+                (updated.clientMsgId && x.clientMsgId === updated.clientMsgId)
+            );
+            if (idx >= 0) {
+              const copy = prev.slice();
+              copy[idx] = { ...copy[idx], ...updated };
+              return copy;
+            }
+            return [...prev, updated];
+          });
+          refreshAllData();
+        } else if (msg.type === 'chat:preferences' && typeof msg.peerId === 'string') {
+          const peerId = msg.peerId;
+          if (msg.isHidden === true) {
+            setHomeFeed((prev) => prev.filter((item) => item.peer.id !== peerId));
+            removeHiddenChatFromLocalHistory(user.phoneE164, peerId);
+            void refreshAllData();
+            void refreshPrivacyOverview();
+          } else if (msg.isHidden === false) {
+            void refreshAllData();
+            void refreshPrivacyOverview();
+          } else {
+            setHomeFeed((prev) =>
+              prev.map((item) =>
+                item.peer.id === peerId
+                  ? {
+                      ...item,
+                      pinned: msg.isPinned !== undefined ? Boolean(msg.isPinned) : item.pinned,
+                      archived:
+                        msg.isArchived !== undefined ? Boolean(msg.isArchived) : item.archived,
+                      muted: msg.isMuted !== undefined ? Boolean(msg.isMuted) : item.muted,
+                      hidePreviews:
+                        msg.hidePreviews !== undefined
+                          ? Boolean(msg.hidePreviews)
+                          : item.hidePreviews,
+                      screenshotProtection:
+                        msg.screenshotProtection !== undefined
+                          ? Boolean(msg.screenshotProtection)
+                          : item.screenshotProtection,
+                    }
+                  : item
+              )
+            );
+          }
         } else if (msg.type === 'chat:message' && msg.message) {
           const m = msg.message as ChatMessage;
           if (blockedIdsRef.current.has(m.senderId)) {
             return;
           }
-          setLiveMessages((prev) => [...prev, m]);
+          if (!m.groupId && typingTimersRef.current[m.senderId]) {
+            window.clearTimeout(typingTimersRef.current[m.senderId]);
+            delete typingTimersRef.current[m.senderId];
+          }
+          if (!m.groupId) {
+            setTypingByUserId((prev) =>
+              prev[m.senderId] ? { ...prev, [m.senderId]: false } : prev
+            );
+          } else {
+            const timerKey = `${m.groupId}:${m.senderId}`;
+            if (groupTypingTimersRef.current[timerKey]) {
+              window.clearTimeout(groupTypingTimersRef.current[timerKey]);
+              delete groupTypingTimersRef.current[timerKey];
+            }
+            setGroupTypingByGroupId((prev) => {
+              const existing = prev[m.groupId!];
+              if (!existing || !existing[m.senderId]) return prev;
+              const nextGroup = { ...existing };
+              delete nextGroup[m.senderId];
+              return { ...prev, [m.groupId!]: nextGroup };
+            });
+          }
+          setLiveMessages((prev) => {
+            const idx = prev.findIndex(
+              (x) => x.id === m.id || (m.clientMsgId && x.clientMsgId === m.clientMsgId)
+            );
+            if (idx >= 0) {
+              const copy = prev.slice();
+              copy[idx] = { ...copy[idx], ...m };
+              return copy;
+            }
+            return [...prev, m];
+          });
+          if (m.groupId && m.senderId !== user.id) {
+            const viewingThisGroup =
+              activeChatGroupIdRef.current === m.groupId &&
+              typeof document !== 'undefined' &&
+              document.visibilityState !== 'hidden';
+            if (viewingThisGroup) {
+              apiFetch(`/api/groups/${encodeURIComponent(m.groupId)}/read`, {
+                method: 'POST',
+              }).catch(() => {});
+            } else {
+              const gid = m.groupId;
+              setUnreadByGroupId((prev) => ({
+                ...prev,
+                [gid]: (prev[gid] || 0) + 1,
+              }));
+              const matchedGroup = chatGroupsRef.current.find((g) => g.id === gid) || null;
+              const notifCfg = notificationSettingsRef.current;
+              const isMuted =
+                Boolean(msg.isMutedByRecipient) ||
+                (notifCfg ? !notifCfg.groupsEnabled : false) ||
+                (Boolean(notifCfg?.groupMentionsOnly) &&
+                  !msg.isMentioned &&
+                  !msg.isReplyToRecipient);
+              const isSystem = m.msgType === 'system' || Boolean(m.systemEvent);
+              if (!isMuted && !isSystem && !notifiedMessageIdsRef.current.has(m.id)) {
+                notifiedMessageIdsRef.current.add(m.id);
+                if (notifiedMessageIdsRef.current.size > 200) {
+                  const first = notifiedMessageIdsRef.current.values().next().value;
+                  if (first) notifiedMessageIdsRef.current.delete(first);
+                }
+                const effectiveMode: MessagePreviewMode =
+                  (msg.previewMode as MessagePreviewMode | undefined) ||
+                  notifCfg?.messagePreviewMode ||
+                  'full';
+                const rawPreview = m.deletedForEveryone
+                  ? 'Message deleted'
+                  : m.msgType === 'audio'
+                    ? 'Voice message'
+                    : m.msgType === 'video'
+                      ? m.body || 'Sent a video'
+                      : m.msgType === 'file'
+                        ? m.mediaName || m.body || 'Sent a document'
+                        : m.msgType === 'image' || (m.imageUrl && !m.body)
+                          ? m.body || 'Sent a photo'
+                          : m.body || 'New message';
+                const senderLabel = m.senderName || 'Member';
+                const fallbackPreview =
+                  effectiveMode === 'hide_completely'
+                    ? 'You have a new notification'
+                    : effectiveMode === 'hide_content'
+                      ? 'New message received'
+                      : effectiveMode === 'sender_only'
+                        ? `${senderLabel} sent a message`
+                        : msg.isMentioned
+                          ? `${senderLabel} mentioned you: ${rawPreview}`
+                          : `${senderLabel}: ${rawPreview}`;
+                const previewText =
+                  typeof msg.notificationBody === 'string' && msg.notificationBody.trim()
+                    ? msg.notificationBody
+                    : fallbackPreview;
+                const hideSenderDetails =
+                  effectiveMode === 'hide_content' || effectiveMode === 'hide_completely';
+                const notifTitleText =
+                  typeof msg.notificationTitle === 'string' && msg.notificationTitle.trim()
+                    ? msg.notificationTitle
+                    : hideSenderDetails
+                      ? 'Easy Call'
+                      : msg.isMentioned && matchedGroup
+                        ? `@Mention in ${matchedGroup.name}`
+                        : matchedGroup?.name || senderLabel;
+
+                if (!callSessionRef.current) {
+                  playNotificationCue(
+                    notifCfg?.groupSound || 'soft_chime',
+                    notifCfg?.groupVibration !== false
+                  );
+                }
+
+                const senderObj: PublicUser = {
+                  id: m.senderId,
+                  displayName: hideSenderDetails
+                    ? 'Easy Call'
+                    : matchedGroup?.name || senderLabel,
+                  avatarUrl: hideSenderDetails
+                    ? null
+                    : matchedGroup?.avatarUrl || m.senderAvatarUrl || null,
+                  countryIso: '',
+                  countryCode: '',
+                  bio: '',
+                  qrToken: '',
+                  lastSeenAt: m.createdAt || Date.now(),
+                };
+                if (matchedGroup) {
+                  setIncomingMsgToast({
+                    id: m.id,
+                    sender: senderObj,
+                    group: matchedGroup,
+                    preview: previewText,
+                  });
+                  if (msgToastTimerRef.current !== null) {
+                    window.clearTimeout(msgToastTimerRef.current);
+                  }
+                  msgToastTimerRef.current = window.setTimeout(() => {
+                    setIncomingMsgToast((curr) => (curr?.id === m.id ? null : curr));
+                  }, 5000);
+
+                  if (
+                    typeof document !== 'undefined' &&
+                    document.visibilityState === 'hidden' &&
+                    typeof Notification !== 'undefined' &&
+                    Notification.permission === 'granted' &&
+                    !callSessionRef.current
+                  ) {
+                    try {
+                      const notif = new Notification(notifTitleText, {
+                        body: previewText,
+                        icon: hideSenderDetails
+                          ? '/easycall-logo.png'
+                          : matchedGroup.avatarUrl || '/easycall-logo.png',
+                        tag: `ec-grp-msg-${m.id}`,
+                      });
+                      notif.onclick = () => {
+                        window.focus();
+                        notif.close();
+                        openGroupChatRef.current(matchedGroup);
+                      };
+                    } catch {
+                      // Ignore web Notification restrictions
+                    }
+                  }
+                }
+              }
+            }
+          } else if (!m.groupId && m.senderId !== user.id) {
+            const viewingThisPeer =
+              activeChatFriendRef.current?.id === m.senderId &&
+              typeof document !== 'undefined' &&
+              document.visibilityState !== 'hidden';
+            if (viewingThisPeer) {
+              apiFetch(`/api/messages/${encodeURIComponent(m.senderId)}/read`, {
+                method: 'POST',
+                headers: hiddenUnlockTokenRef.current
+                  ? { 'x-hidden-chat-unlock': hiddenUnlockTokenRef.current }
+                  : undefined,
+              }).catch(() => {});
+            } else {
+              const matchedFeedItem = homeFeedRef.current.find((i) => i.peer.id === m.senderId);
+              const notifCfg = notificationSettingsRef.current;
+              const isMuted =
+                Boolean(msg.isMutedByRecipient) ||
+                Boolean(matchedFeedItem?.muted) ||
+                (notifCfg ? !notifCfg.messagesEnabled : false);
+              const isHiddenRecipient = Boolean(msg.isHiddenByRecipient);
+              const hideHiddenPreviews =
+                privacyOverviewRef.current?.settings.hideHiddenChatPreviews !== false;
+              const effectiveMode: MessagePreviewMode =
+                (msg.previewMode as MessagePreviewMode | undefined) ||
+                notifCfg?.messagePreviewMode ||
+                (privacyOverviewRef.current?.settings.showMessagePreviews === false
+                  ? 'hide_content'
+                  : 'full');
+              const hideGlobalPreviews =
+                privacyOverviewRef.current?.settings.showMessagePreviews === false ||
+                effectiveMode !== 'full';
+              const suppressPreview =
+                Boolean(msg.suppressPreview) ||
+                hideGlobalPreviews ||
+                Boolean(matchedFeedItem?.hidePreviews) ||
+                (isHiddenRecipient && hideHiddenPreviews);
+
+              if (!isMuted && !notifiedMessageIdsRef.current.has(m.id)) {
+                notifiedMessageIdsRef.current.add(m.id);
+                if (notifiedMessageIdsRef.current.size > 200) {
+                  const first = notifiedMessageIdsRef.current.values().next().value;
+                  if (first) notifiedMessageIdsRef.current.delete(first);
+                }
+                const matchedFriend =
+                  matchedFeedItem?.peer ||
+                  friendsListRef.current.find((f) => f.id === m.senderId) || {
+                    id: m.senderId,
+                    displayName: m.senderName || 'New message',
+                    avatarUrl: m.senderAvatarUrl || null,
+                    countryIso: '',
+                    countryCode: '',
+                    bio: '',
+                    qrToken: '',
+                    lastSeenAt: m.createdAt || Date.now(),
+                  };
+                const rawPreviewText = m.deletedForEveryone
+                  ? 'Message deleted'
+                  : m.msgType === 'audio'
+                    ? 'Voice message'
+                    : m.msgType === 'video'
+                      ? m.body || 'Sent a video'
+                      : m.msgType === 'file'
+                        ? m.mediaName || m.body || 'Sent a document'
+                        : m.msgType === 'image' || (m.imageUrl && !m.body)
+                          ? m.body || 'Sent a photo'
+                          : m.body || 'New message';
+                const fallbackPreview = suppressPreview
+                  ? isHiddenRecipient
+                    ? 'New hidden message'
+                    : effectiveMode === 'hide_completely'
+                      ? 'You have a new notification'
+                      : effectiveMode === 'sender_only'
+                        ? `${matchedFriend.displayName} sent a message`
+                        : 'New message received'
+                  : rawPreviewText;
+                const previewText =
+                  typeof msg.notificationBody === 'string' && msg.notificationBody.trim()
+                    ? msg.notificationBody
+                    : fallbackPreview;
+
+                const maskSender =
+                  (isHiddenRecipient && hideHiddenPreviews) ||
+                  effectiveMode === 'hide_content' ||
+                  effectiveMode === 'hide_completely';
+
+                const maskedTitle =
+                  typeof msg.notificationTitle === 'string' && msg.notificationTitle.trim()
+                    ? msg.notificationTitle
+                    : maskSender
+                      ? 'Easy Call'
+                      : matchedFriend.displayName || matchedFriend.phoneE164 || 'Easy Call';
+
+                if (!callSessionRef.current) {
+                  playNotificationCue(
+                    notifCfg?.messageSound || 'default',
+                    notifCfg?.messageVibration !== false
+                  );
+                }
+
+                const toastSender: PublicUser = maskSender
+                  ? {
+                      ...matchedFriend,
+                      displayName: maskedTitle,
+                      phoneE164: undefined,
+                      avatarUrl: null,
+                    }
+                  : matchedFriend;
+
+                setIncomingMsgToast({
+                  id: m.id,
+                  sender: toastSender,
+                  actionPeer: matchedFriend,
+                  isHidden: isHiddenRecipient,
+                  group: null,
+                  preview: previewText,
+                });
+                if (msgToastTimerRef.current !== null) {
+                  window.clearTimeout(msgToastTimerRef.current);
+                }
+                msgToastTimerRef.current = window.setTimeout(() => {
+                  setIncomingMsgToast((curr) => (curr?.id === m.id ? null : curr));
+                }, 5000);
+
+                if (
+                  typeof document !== 'undefined' &&
+                  document.visibilityState === 'hidden' &&
+                  typeof Notification !== 'undefined' &&
+                  Notification.permission === 'granted' &&
+                  !callSessionRef.current
+                ) {
+                  try {
+                    const notif = new Notification(maskedTitle, {
+                      body: previewText,
+                      icon: maskSender
+                        ? '/easycall-logo.png'
+                        : matchedFriend.avatarUrl || '/easycall-logo.png',
+                      tag: `ec-msg-${m.id}`,
+                    });
+                    notif.onclick = () => {
+                      window.focus();
+                      notif.close();
+                      if (isHiddenRecipient) {
+                        setSubPage(null);
+                        setActiveTab('settings');
+                        setSettingsSectionTarget('privacy');
+                        setPrivacyDeepLink('hiddenChats');
+                      } else {
+                        openChatWithPeerRef.current(matchedFriend);
+                      }
+                    };
+                  } catch {
+                    // Ignore web Notification restrictions
+                  }
+                }
+              }
+            }
+          }
           refreshAllData();
         } else if (msg.type === 'call:created') {
           const callId = String(msg.callId);
@@ -1661,31 +2896,40 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
           if (shouldAutoAccept) {
             void acceptIncomingCallRef.current(nextSession);
           } else if (!hasNativeAndroidBridge() && 'Notification' in window && Notification.permission === 'granted') {
-            const title = `Incoming ${callType} call`;
-            const body = `${caller.displayName} is calling you on EASY CALL`;
-            if ('serviceWorker' in navigator) {
-              navigator.serviceWorker.ready
-                .then((reg) =>
-                  reg.showNotification(title, {
-                    body,
-                    tag: `call-${callId}`,
-                    requireInteraction: true,
-                  })
-                )
-                .catch(() => {
-                  try {
-                    new Notification(title, { body });
-                  } catch {
-                    // Ignore blocked Notification constructor
-                  }
-                });
-            } else {
+            const notifPrivacy =
+              msg.callNotificationPrivacy === 'hide_caller' ||
+              msg.callNotificationPrivacy === 'minimal'
+                ? msg.callNotificationPrivacy
+                : 'full';
+            const title =
+              notifPrivacy === 'hide_caller' || notifPrivacy === 'minimal'
+                ? 'Incoming call'
+                : `Incoming ${callType} call`;
+            const body =
+              notifPrivacy === 'hide_caller'
+                ? 'Open Easy Call to view caller'
+                : notifPrivacy === 'minimal'
+                  ? caller.displayName || 'Easy Call caller'
+                  : `${caller.displayName} is calling you on EASY CALL`;
+            const showIncomingNotif = async () => {
               try {
-                new Notification(title, { body });
+                if ('serviceWorker' in navigator) {
+                  const reg = await navigator.serviceWorker.getRegistration();
+                  if (reg?.active) {
+                    await reg.showNotification(title, {
+                      body,
+                      tag: `call-${callId}`,
+                      requireInteraction: true,
+                    });
+                    return;
+                  }
+                }
+                new Notification(title, { body, tag: `call-${callId}` });
               } catch {
                 // Ignore blocked Notification constructor
               }
-            }
+            };
+            void showIncomingNotif();
           }
         } else if (msg.type === 'call:accepted') {
           const callId = String(msg.callId);
@@ -1709,15 +2953,22 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
             })
           );
         } else if (msg.type === 'call:rejected' || msg.type === 'call:ended') {
-          if (typeof msg.callId === 'string') {
-            markCallIdHandled(msg.callId);
+          const endedCallId = typeof msg.callId === 'string' ? msg.callId : '';
+          if (endedCallId) {
+            markCallIdHandled(endedCallId);
+          }
+          if (callSessionRef.current && endedCallId && callSessionRef.current.callId !== endedCallId) {
+            refreshAllData();
+            return;
           }
           cleanupCallMedia();
           refreshAllData();
         } else if (msg.type === 'webrtc:offer') {
-          const callId = String(msg.callId);
-          const fromUserId = String(msg.fromUserId);
+          const callId = String(msg.callId || '');
+          const fromUserId = String(msg.fromUserId || '');
           const sdp = msg.sdp as RTCSessionDescriptionInit;
+          const current = callSessionRef.current;
+          if (current && callId && current.callId !== callId) return;
 
           if (!pcRef.current) {
             pendingOfferRef.current = { callId, fromUserId, sdp };
@@ -1739,6 +2990,9 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
             })
           );
         } else if (msg.type === 'webrtc:answer') {
+          const callId = String(msg.callId || '');
+          const current = callSessionRef.current;
+          if (!current || (callId && current.callId !== callId)) return;
           const sdp = msg.sdp as RTCSessionDescriptionInit;
           if (pcRef.current) {
             await pcRef.current.setRemoteDescription(new RTCSessionDescription(sdp));
@@ -1748,6 +3002,9 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
             pendingIceRef.current = [];
           }
         } else if (msg.type === 'webrtc:ice-candidate' && msg.candidate) {
+          const callId = String(msg.callId || '');
+          const current = callSessionRef.current;
+          if (current && callId && current.callId !== callId) return;
           const cand = msg.candidate as RTCIceCandidateInit;
           if (pcRef.current && pcRef.current.remoteDescription) {
             await pcRef.current.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
@@ -1813,7 +3070,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [user, refreshAllData, cleanupCallMedia, createPeerConnection, activateMediaRelay, scheduleRelayFallback, markCallIdHandled, stopAllRinging]);
+  }, [user, refreshAllData, refreshSecurityOverview, refreshFamilyOverview, cleanupCallMedia, createPeerConnection, activateMediaRelay, scheduleRelayFallback, markCallIdHandled, stopAllRinging]);
 
   const startOutgoingCall = async (peer: PublicUser, callType: 'audio' | 'video') => {
     if (callSessionRef.current) return;
@@ -2065,6 +3322,11 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     [homeFeed]
   );
 
+  const totalUnreadGroups = useMemo(
+    () => Object.values(unreadByGroupId).reduce((sum, count) => sum + count, 0),
+    [unreadByGroupId]
+  );
+
   const groupCreatorContacts = useMemo(() => {
     const byId = new Map<string, PublicUser>();
     for (const f of friendsList) {
@@ -2088,10 +3350,129 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     return storyGroups.filter((g) => g.relation !== 'friend_of_friend');
   }, [storyGroups, storyViewerScope]);
 
+  const sendChatTyping = useCallback((targetUserId: string, isTyping: boolean) => {
+    if (privacyOverviewRef.current?.settings.typingIndicatorEnabled === false) return;
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !targetUserId) return;
+    try {
+      ws.send(JSON.stringify({ type: 'chat:typing', targetUserId, isTyping }));
+    } catch {
+      // Ignore WS send failure
+    }
+  }, []);
+
+  const sendGroupTyping = useCallback((groupId: string, isTyping: boolean) => {
+    if (privacyOverviewRef.current?.settings.typingIndicatorEnabled === false) return;
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !groupId) return;
+    try {
+      ws.send(JSON.stringify({ type: 'chat:typing', groupId, isTyping }));
+    } catch {
+      // Ignore WS send failure
+    }
+  }, []);
+
+  const upsertGroupInState = useCallback((updatedGroup: ChatGroup) => {
+    setChatGroups((prev) => {
+      const exists = prev.some((g) => g.id === updatedGroup.id);
+      return exists
+        ? prev.map((g) => (g.id === updatedGroup.id ? updatedGroup : g))
+        : [updatedGroup, ...prev];
+    });
+    setActiveChatGroup((prev) => (prev?.id === updatedGroup.id ? updatedGroup : prev));
+    setGroupInfoTarget((prev) => (prev?.id === updatedGroup.id ? updatedGroup : prev));
+  }, []);
+
+  const updateChatPreferences = useCallback(
+    async (
+      peerId: string,
+      patch: {
+        isPinned?: boolean;
+        isArchived?: boolean;
+        isMuted?: boolean;
+        isHidden?: boolean;
+        hidePreviews?: boolean;
+        screenshotProtection?: boolean;
+      }
+    ) => {
+      setHomeFeed((prev) =>
+        patch.isHidden === true
+          ? prev.filter((item) => item.peer.id !== peerId)
+          : prev.map((item) =>
+              item.peer.id === peerId
+                ? {
+                    ...item,
+                    pinned: patch.isPinned !== undefined ? patch.isPinned : item.pinned,
+                    archived: patch.isArchived !== undefined ? patch.isArchived : item.archived,
+                    muted: patch.isMuted !== undefined ? patch.isMuted : item.muted,
+                    hidePreviews:
+                      patch.hidePreviews !== undefined ? patch.hidePreviews : item.hidePreviews,
+                    screenshotProtection:
+                      patch.screenshotProtection !== undefined
+                        ? patch.screenshotProtection
+                        : item.screenshotProtection,
+                  }
+                : item
+            )
+      );
+      try {
+        const res = await apiFetch<{
+          ok: boolean;
+          isPinned: boolean;
+          isArchived: boolean;
+          isMuted: boolean;
+          isHidden?: boolean;
+          hidePreviews?: boolean;
+          screenshotProtection?: boolean;
+        }>(`/api/chats/${encodeURIComponent(peerId)}/preferences`, {
+          method: 'PATCH',
+          headers: hiddenUnlockTokenRef.current
+            ? { 'x-hidden-chat-unlock': hiddenUnlockTokenRef.current }
+            : undefined,
+          body: JSON.stringify(patch),
+        });
+        if (res.isHidden) {
+          if (user?.phoneE164) {
+            removeHiddenChatFromLocalHistory(user.phoneE164, peerId);
+          }
+          setHiddenChatsCount((c) => c + 1);
+          void refreshAllData();
+          void refreshPrivacyOverview();
+        } else if (patch.isHidden === false) {
+          void refreshAllData();
+          void refreshPrivacyOverview();
+        } else {
+          setHomeFeed((prev) =>
+            prev.map((item) =>
+              item.peer.id === peerId
+                ? {
+                    ...item,
+                    pinned: res.isPinned,
+                    archived: res.isArchived,
+                    muted: res.isMuted,
+                    hidePreviews: Boolean(res.hidePreviews),
+                    screenshotProtection: Boolean(res.screenshotProtection),
+                  }
+                : item
+            )
+          );
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message) {
+          setCallNotice(err.message);
+          window.setTimeout(() => setCallNotice(null), 5000);
+        }
+        refreshAllData();
+      }
+    },
+    [refreshAllData, refreshPrivacyOverview, user?.phoneE164]
+  );
+
   const openChatWithPeer = useCallback(
     (peer: PublicUser) => {
       setActiveChatGroup(null);
       setActiveChatFriend(peer);
+      setIncomingMsgToast((curr) => (curr && !curr.group && curr.sender.id === peer.id ? null : curr));
       apiFetch('/api/calls/mark-seen', {
         method: 'POST',
         body: JSON.stringify({ peerId: peer.id }),
@@ -2102,13 +3483,51 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     [refreshAllData]
   );
 
+  useEffect(() => {
+    openChatWithPeerRef.current = openChatWithPeer;
+  }, [openChatWithPeer]);
+
   const openGroupChat = useCallback((group: ChatGroup) => {
     setActiveChatFriend(null);
     setActiveChatGroup(group);
+    setIncomingMsgToast((curr) => (curr?.group?.id === group.id ? null : curr));
+    setUnreadByGroupId((prev) => {
+      if (!prev[group.id]) return prev;
+      const next = { ...prev };
+      delete next[group.id];
+      return next;
+    });
+    apiFetch(`/api/groups/${encodeURIComponent(group.id)}/read`, {
+      method: 'POST',
+    }).catch(() => {});
   }, []);
 
+  useEffect(() => {
+    openGroupChatRef.current = openGroupChat;
+  }, [openGroupChat]);
+
+  const respondGroupInvitation = useCallback(
+    async (inviteId: string, action: 'accept' | 'reject') => {
+      const res = await apiFetch<{ ok: boolean; group?: ChatGroup }>(
+        `/api/group-invitations/${encodeURIComponent(inviteId)}/respond`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ action }),
+        }
+      );
+      setGroupInvitations((prev) => prev.filter((i) => i.id !== inviteId));
+      if (action === 'accept' && res.group) {
+        upsertGroupInState(res.group);
+        openGroupChat(res.group);
+      }
+      await refreshAllData();
+    },
+    [upsertGroupInState, openGroupChat, refreshAllData]
+  );
+
   const openCallHistoryView = useCallback(() => {
-    setSubPage('calls');
+    setSubPage(null);
+    setActiveTab('calls');
     apiFetch('/api/calls/mark-seen', {
       method: 'POST',
       body: JSON.stringify({}),
@@ -2116,6 +3535,261 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       .then(() => refreshAllData())
       .catch(() => {});
   }, [refreshAllData]);
+
+  const markNotificationReadLocal = useCallback(async (notificationId?: string | null) => {
+    if (!notificationId) return;
+    setNotifications((prev) =>
+      prev.map((n) => (n.id === notificationId ? { ...n, isRead: true } : n))
+    );
+    await apiFetch(`/api/notifications/${encodeURIComponent(notificationId)}/read`, {
+      method: 'POST',
+    }).catch(() => {});
+  }, []);
+
+  const handleMarkAllNotificationsRead = useCallback(
+    async (category?: 'all' | NotificationCategory) => {
+      const catQuery = category && category !== 'all' ? `?category=${encodeURIComponent(category)}` : '';
+      await apiFetch(`/api/notifications/read-all${catQuery}`, {
+        method: 'POST',
+        body: JSON.stringify(category && category !== 'all' ? { category } : {}),
+      }).catch(() => {});
+      setNotifications((prev) =>
+        prev.map((n) =>
+          !category || category === 'all' || n.category === category ? { ...n, isRead: true } : n
+        )
+      );
+      void refreshAllData();
+    },
+    [refreshAllData]
+  );
+
+  const handleDeleteNotification = useCallback(
+    async (notificationId: string) => {
+      setNotifications((prev) => prev.filter((n) => n.id !== notificationId));
+      await apiFetch(`/api/notifications/${encodeURIComponent(notificationId)}`, {
+        method: 'DELETE',
+      }).catch(() => {});
+      void refreshAllData();
+    },
+    [refreshAllData]
+  );
+
+  const handleClearAllNotifications = useCallback(
+    async (category?: 'all' | NotificationCategory) => {
+      const catQuery = category && category !== 'all' ? `?category=${encodeURIComponent(category)}` : '';
+      setNotifications((prev) =>
+        !category || category === 'all' ? [] : prev.filter((n) => n.category !== category)
+      );
+      await apiFetch(`/api/notifications${catQuery}`, {
+        method: 'DELETE',
+      }).catch(() => {});
+      void refreshAllData();
+    },
+    [refreshAllData]
+  );
+
+  const handleNotificationDeepLink = useCallback(
+    async (target: {
+      targetType?: string | null;
+      targetId?: string | null;
+      notificationId?: string | null;
+      subView?: string | null;
+      notificationType?: string | null;
+    }) => {
+      setNotificationsOpen(false);
+      if (target.notificationId) {
+        void markNotificationReadLocal(target.notificationId);
+      }
+
+      const kind = String(target.targetType || '').trim();
+      const targetId = target.targetId ? String(target.targetId).trim() : '';
+
+      if (kind === 'hidden_chats') {
+        setSubPage(null);
+        setActiveTab('settings');
+        setSettingsSectionTarget('privacy');
+        setPrivacyDeepLink('hiddenChats');
+        return;
+      }
+
+      if (kind === 'chat' && targetId) {
+        let peer: PublicUser | null =
+          friendsListRef.current.find((f) => f.id === targetId) ||
+          homeFeedRef.current.find((i) => i.peer.id === targetId)?.peer ||
+          null;
+        if (!peer) {
+          try {
+            const res = await apiFetch<{ user: PublicUser }>(
+              `/api/users/${encodeURIComponent(targetId)}/profile`
+            );
+            peer = res.user || null;
+          } catch {
+            peer = null;
+          }
+        }
+        if (peer) {
+          openChatWithPeerRef.current(peer);
+          return;
+        }
+      }
+
+      if (kind === 'calls') {
+        openCallHistoryView();
+        return;
+      }
+
+      if (kind === 'group_invites' || target.notificationType === 'group_invite') {
+        setSubPage(null);
+        setActiveTab('groups');
+        void refreshAllData();
+        return;
+      }
+
+      if (kind === 'group' && targetId) {
+        const matched = chatGroupsRef.current.find((g) => g.id === targetId);
+        if (matched) {
+          openGroupChatRef.current(matched);
+          return;
+        }
+        try {
+          const res = await apiFetch<{ group: ChatGroup }>(
+            `/api/groups/${encodeURIComponent(targetId)}`
+          );
+          if (res.group) {
+            upsertGroupInState(res.group);
+            openGroupChatRef.current(res.group);
+            return;
+          }
+        } catch {
+          // Group may be unavailable
+        }
+        setSubPage(null);
+        setActiveTab('groups');
+        return;
+      }
+
+      if (kind === 'family') {
+        setSubPage(null);
+        setActiveTab('settings');
+        setSettingsSectionTarget('familyGuard');
+        void refreshFamilyOverview();
+        return;
+      }
+
+      if (kind === 'security') {
+        setSubPage(null);
+        setActiveTab('settings');
+        setSecurityDeepLink(target.subView === 'passcode' ? 'overview' : 'devices');
+        return;
+      }
+
+      if (kind === 'privacy') {
+        setSubPage(null);
+        setActiveTab('settings');
+        setSettingsSectionTarget('privacy');
+        setPrivacyDeepLink('dashboard');
+        void refreshPrivacyOverview();
+        return;
+      }
+
+      if (kind === 'notifications') {
+        setSubPage(null);
+        setActiveTab('settings');
+        setSettingsSectionTarget('notifications');
+        return;
+      }
+
+      if (kind === 'stories' && targetId) {
+        setSubPage(null);
+        setActiveTab('home');
+        setStoryViewerScope('friends');
+        setStoryViewerTarget(targetId === user?.id ? 'self' : targetId);
+        return;
+      }
+
+      if (targetId) {
+        const matchedPeer =
+          friendsListRef.current.find((f) => f.id === targetId) ||
+          homeFeedRef.current.find((item) => item.peer.id === targetId)?.peer ||
+          null;
+        setProfileModalTarget({ userId: targetId, initialUser: matchedPeer });
+      }
+    },
+    [
+      markNotificationReadLocal,
+      openCallHistoryView,
+      refreshAllData,
+      refreshFamilyOverview,
+      refreshPrivacyOverview,
+      upsertGroupInState,
+      user?.id,
+    ]
+  );
+
+  // Register device notification token for current account session
+  useEffect(() => {
+    if (!user?.id || typeof window === 'undefined') return;
+    if (registeredTokenForUserRef.current === user.id) return;
+    registeredTokenForUserRef.current = user.id;
+
+    let devToken = '';
+    try {
+      devToken = window.localStorage.getItem('easycall_device_notif_token') || '';
+      if (!devToken) {
+        const prefix = hasNativeAndroidBridge() ? 'android' : 'web';
+        const rand =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+        devToken = `${prefix}_${rand}`;
+        window.localStorage.setItem('easycall_device_notif_token', devToken);
+      }
+    } catch {
+      return;
+    }
+
+    apiFetch('/api/devices/token', {
+      method: 'POST',
+      body: JSON.stringify({
+        platform: hasNativeAndroidBridge() ? 'android' : 'web',
+        token: devToken,
+      }),
+    }).catch(() => {});
+  }, [user?.id]);
+
+  // Native Android notification tap deep-linking (cold launch & foreground resume)
+  useEffect(() => {
+    if (!user || booting) return;
+    const processPendingNativeTarget = () => {
+      const pending = consumeNativePendingNotificationTarget();
+      if (pending) {
+        void handleNotificationDeepLink({
+          targetType: pending.targetType,
+          targetId: pending.targetId,
+          notificationId: pending.notificationId,
+        });
+      }
+    };
+    const onNativeNotificationOpen = (ev: Event) => {
+      const detail = (ev as CustomEvent<PendingNativeNotificationTarget>).detail;
+      if (detail && detail.targetType) {
+        void handleNotificationDeepLink({
+          targetType: detail.targetType,
+          targetId: detail.targetId,
+          notificationId: detail.notificationId,
+        });
+      } else {
+        processPendingNativeTarget();
+      }
+    };
+    processPendingNativeTarget();
+    window.addEventListener('easycall:notification-open', onNativeNotificationOpen);
+    window.addEventListener('easycall:resume', processPendingNativeTarget);
+    return () => {
+      window.removeEventListener('easycall:notification-open', onNativeNotificationOpen);
+      window.removeEventListener('easycall:resume', processPendingNativeTarget);
+    };
+  }, [user, booting, handleNotificationDeepLink]);
 
   if (booting) {
     return (
@@ -2190,8 +3864,11 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
           language={language}
           onChangeLanguage={setLanguage}
           darkMode={darkMode}
-          onToggleDarkMode={() => setDarkMode((d) => !d)}
+          onToggleDarkMode={handleToggleDarkMode}
           onAuthenticated={(u, tok) => {
+            justAuthenticatedRef.current = true;
+            sessionUnlockedRef.current = true;
+            setAppLocked(false);
             setAuthToken(tok);
             const apiBase = resolveApiUrl('');
             if (/^https?:\/\//i.test(apiBase)) {
@@ -2200,7 +3877,13 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
             saveCachedSelfProfile(u);
             setSessionReconnectError(null);
             setUser(u);
-            setLanguage('en');
+            setLanguage(u.language || loadStoredLanguage() || 'en');
+            void refreshSecurityOverview(false);
+            void refreshFamilyOverview();
+            void refreshPrivacyOverview();
+            void refreshNotificationSettings();
+            void refreshPersonalization();
+            setHiddenUnlockToken(null);
           }}
           onOpenAdmin={onOpenAdmin}
         />
@@ -2208,11 +3891,188 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     );
   }
 
-  const chatBadgeCount =
-    totalUnreadChats + totalMissedCalls > 0 ? totalUnreadChats + totalMissedCalls : unreadNotifsCount;
+  const chatBadgeCount = totalUnreadChats;
+  const headerTitle =
+    subPage === 'newContacts'
+      ? t('contactsTitle')
+      : subPage === 'calls'
+        ? t('navCalls')
+        : activeTab === 'contacts'
+          ? t('navContacts')
+          : activeTab === 'groups'
+            ? t('navGroups')
+            : activeTab === 'calls'
+              ? t('navCalls')
+              : activeTab === 'profile'
+                ? t('navProfile')
+                : activeTab === 'settings'
+                  ? t('navSettings')
+                  : t('navChats');
+
+  const handleSessionReset = (clearHistoryToo: boolean) => {
+    const prevUserId = user?.id || null;
+    if (prevUserId && getAuthToken()) {
+      try {
+        const devToken = window.localStorage.getItem('easycall_device_notif_token') || '';
+        if (devToken) {
+          void apiFetch('/api/devices/token', {
+            method: 'DELETE',
+            body: JSON.stringify({ token: devToken }),
+          }).catch(() => {});
+        }
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    registeredTokenForUserRef.current = null;
+    clearCachedSelfProfile();
+    if (clearHistoryToo && user) {
+      clearLocalHistory(user.phoneE164);
+    }
+    cleanupCallMedia();
+    clearNativeSessionAuth();
+    setAuthToken(null);
+    historyRestoredPhoneRef.current = null;
+    callPermCheckedKeyRef.current = null;
+    setCallPermModalOpen(false);
+    blockedIdsRef.current.clear();
+    setSubPage(null);
+    setActiveTab('home');
+    setProfileMenuOpen(false);
+    setProfileInitialEditOpen(false);
+    setQuickMenuOpen(false);
+    setSearchOpen(false);
+    setActiveChatFriend(null);
+    setActiveChatGroup(null);
+    setGroupInfoTarget(null);
+    setUnreadByGroupId({});
+    setGroupInvitations([]);
+    setGroupCreatorOpen(false);
+    setChatGroups([]);
+    setStoryCreatorOpen(false);
+    setStoryViewerTarget(null);
+    setMyStories([]);
+    setStoryGroups([]);
+    sessionUnlockedRef.current = false;
+    setAppLocked(false);
+    setSecurityOverview(null);
+    setSecurityDeepLink(null);
+    setFamilyOverview(null);
+    setSettingsSectionTarget(null);
+    setPrivacyOverview(null);
+    setNotificationSettings(null);
+    setUnreadByCategory(undefined);
+    setHiddenChatsCount(0);
+    setHiddenUnlockToken(null);
+    setPrivacyDeepLink(null);
+    setSecurityAlertBanner(null);
+    setUser(null);
+    setHomeFeed([]);
+    setFriendsList([]);
+    setCalls([]);
+    setLiveMessages([]);
+    Object.values(typingTimersRef.current).forEach((id) => window.clearTimeout(id));
+    typingTimersRef.current = {};
+    setTypingByUserId({});
+    Object.values(groupTypingTimersRef.current).forEach((id) => window.clearTimeout(id));
+    groupTypingTimersRef.current = {};
+    setGroupTypingByGroupId({});
+    setLastChatStatusEvent(null);
+    if (msgToastTimerRef.current !== null) {
+      window.clearTimeout(msgToastTimerRef.current);
+      msgToastTimerRef.current = null;
+    }
+    setIncomingMsgToast(null);
+    notifiedMessageIdsRef.current.clear();
+    setNotifications([]);
+    setIncomingRequests([]);
+    setOutgoingRequests([]);
+  };
+  handleSessionResetRef.current = handleSessionReset;
+
+  // Root-level un-bypassable App Passcode Lock gate (never blocks active/incoming calls)
+  if (appLocked && !callSession) {
+    const gateOverview: SecurityOverview = securityOverview || {
+      passcodeEnabled: true,
+      passcodeLength: 4,
+      autoLockSeconds: 60,
+      lockOnMinimize: true,
+      lockOnScreenOff: true,
+      biometricEnabled: false,
+      biometricCredentialCount: 0,
+      biometricCredentialIds: [],
+      newDeviceAlerts: true,
+      activeDeviceCount: 1,
+      currentSessionId: null,
+      passcodeLockedUntil: 0,
+    };
+    return (
+      <>
+        <AppLockScreen
+          user={user}
+          overview={gateOverview}
+          onUnlocked={(updatedOv) => {
+            sessionUnlockedRef.current = true;
+            lastActivityAtRef.current = Date.now();
+            setAppLocked(false);
+            if (updatedOv) {
+              setSecurityOverview(updatedOv);
+            } else {
+              void refreshSecurityOverview(false);
+            }
+          }}
+          onSignOut={async () => {
+            try {
+              const devToken = window.localStorage.getItem('easycall_device_notif_token') || '';
+              if (devToken) {
+                await apiFetch('/api/devices/token', {
+                  method: 'DELETE',
+                  body: JSON.stringify({ token: devToken }),
+                }).catch(() => {});
+              }
+            } catch {
+              // Ignore storage error
+            }
+            await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+            handleSessionReset(false);
+          }}
+        />
+        <CallOverlay
+          language={language}
+          session={callSession}
+          localStream={localStream}
+          remoteStream={remoteStream}
+          muted={muted}
+          cameraOff={cameraOff}
+          speakerOn={speakerOn}
+          dataSaver={user.dataSaver}
+          durationSec={callDurationSec}
+          mediaError={mediaError}
+          relayVideoFrame={relayVideoFrame}
+          relayActive={relayActive}
+          onAccept={() => acceptIncomingCall()}
+          onReject={rejectIncomingCall}
+          onEnd={endActiveCall}
+          onToggleMute={toggleMute}
+          onToggleCamera={toggleCamera}
+          onFlipCamera={flipCamera}
+          onToggleSpeaker={() => {
+            setSpeakerOn((prev) => {
+              const next = !prev;
+              setNativeSpeakerphone(next);
+              if (!hasNativeAndroidBridge()) {
+                relayRef.current?.setOutputGain(next ? 1 : 0.45);
+              }
+              return next;
+            });
+          }}
+        />
+      </>
+    );
+  }
 
   return (
-    <div className="min-h-screen bg-[#F3F4F6] dark:bg-slate-950 text-slate-900 dark:text-slate-100 pb-16">
+    <div className="min-h-screen bg-[#F4F6FA] dark:bg-slate-950 text-slate-900 dark:text-slate-100 pb-safe">
       <UpdateNotificationBanner
         visible={Boolean(pendingUpdateBuildId)}
         updating={applyingOtaUpdate}
@@ -2220,81 +4080,107 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         onUpdate={() => void handleApplyOtaUpdate()}
         onDismiss={handleDismissOtaUpdate}
       />
-      {/* Screenshot 1 & 3 Top Header: Left Avatar + Chats Tab + Contacts Tab */}
-      <header className="sticky top-0 z-30 border-b border-slate-100 dark:border-slate-800 bg-white dark:bg-slate-900 pt-safe">
-        <div className="mx-auto flex h-14 max-w-3xl items-stretch px-3">
-          {/* Left Profile Avatar -> Opens "Me" Screen (Screenshot 2) */}
-          <div className="flex items-center pe-3 shrink-0">
-            <button
-              type="button"
-              onClick={() => setMeOpen(true)}
-              aria-label="Open Me & Settings"
-              className="relative flex items-center justify-center rounded-full focus-visible:outline-2 focus-visible:outline-[#1D8BF1]"
-            >
-              <Avatar
-                src={user.avatarUrl}
-                name={user.displayName || user.phoneE164}
-                size="xs"
-              />
-              <span
-                title={wsConnected ? 'Connected' : 'Connecting'}
-                className={`absolute -bottom-0.5 -end-0.5 h-2.5 w-2.5 rounded-full border-2 border-white dark:border-slate-900 ${
-                  wsConnected ? 'bg-[#22C55E]' : 'bg-amber-400'
-                }`}
-              />
-            </button>
-          </div>
 
-          {/* 2 Equal Tabs: Chats & Contacts */}
-          <div className="grid flex-1 grid-cols-2">
-            <button
-              type="button"
-              onClick={() => {
-                setSubPage(null);
-                setActiveTab('home');
-              }}
-              aria-label={t('navHome')}
-              className={`relative flex items-center justify-center min-h-[44px] border-b-[2.5px] transition-colors ${
-                activeTab === 'home' && !subPage
-                  ? 'border-[#1D8BF1] text-[#1D8BF1]'
-                  : 'border-transparent text-slate-400 dark:text-slate-500 hover:text-slate-600 dark:hover:text-slate-300'
-              }`}
-            >
-              <div className="relative flex items-center justify-center">
-                <MessageCircle
-                  className={`h-6 w-6 ${
-                    activeTab === 'home' && !subPage ? 'fill-[#1D8BF1]/20' : ''
+      {/* Modern imo-inspired Sticky Top Header */}
+      <header className="sticky top-0 z-30 border-b border-slate-100 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md pt-safe">
+        <div className="mx-auto flex h-14 max-w-3xl items-center justify-between px-3.5">
+          <div className="flex items-center gap-3 min-w-0">
+            {activeTab !== 'home' || subPage !== null ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setProfileInitialEditOpen(false);
+                  if (subPage !== null) {
+                    setSubPage(null);
+                  } else {
+                    setSubPage(null);
+                    setActiveTab('home');
+                  }
+                }}
+                aria-label={t('back')}
+                className="flex min-h-[42px] min-w-[42px] items-center justify-center rounded-full text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+              >
+                <ArrowLeft className="h-5 w-5" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setProfileMenuOpen(true)}
+                aria-label="Open Profile Menu"
+                className="relative flex min-h-[42px] min-w-[42px] items-center justify-center rounded-full focus-visible:outline-2 focus-visible:outline-[#0088FF] shrink-0"
+              >
+                <Avatar
+                  src={user.avatarUrl}
+                  name={user.displayName || user.phoneE164}
+                  size="xs"
+                />
+                <span
+                  title={wsConnected ? 'Connected' : 'Connecting'}
+                  className={`absolute bottom-0.5 end-0.5 h-2.5 w-2.5 rounded-full border-2 border-white dark:border-slate-900 ${
+                    wsConnected ? 'bg-[#22C55E]' : 'bg-amber-400'
                   }`}
                 />
-                {chatBadgeCount > 0 && (
-                  <span className="absolute -top-2 -end-3 flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[#22C55E] px-1 text-[10px] font-bold text-white border-2 border-white dark:border-slate-900">
-                    {chatBadgeCount}
-                  </span>
-                )}
-              </div>
+              </button>
+            )}
+            <div className="min-w-0">
+              <h1 className="font-display text-[19px] font-bold tracking-tight text-slate-900 dark:text-white truncate">
+                {headerTitle}
+              </h1>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-0.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                if (activeTab === 'contacts' && !subPage) {
+                  setSearchOpen(true);
+                } else {
+                  setSubPage(null);
+                  setActiveTab('home');
+                  setSearchOpen(true);
+                }
+              }}
+              aria-label="Search chats and contacts"
+              title="Search"
+              className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <Search className="h-[19px] w-[19px]" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setNotificationsOpen(true)}
+              aria-label={t('notifications')}
+              title={t('notifications')}
+              className="relative flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <Bell className="h-[19px] w-[19px]" />
+              {unreadNotifsCount > 0 && (
+                <span className="absolute top-1.5 end-1.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-rose-500 px-1 text-[9.5px] font-bold text-white tabular-nums">
+                  {unreadNotifsCount > 99 ? '99+' : unreadNotifsCount}
+                </span>
+              )}
             </button>
 
             <button
               type="button"
               onClick={() => {
-                setSubPage(null);
-                setActiveTab('contacts');
+                if (activeTab === 'groups' && !subPage) {
+                  setGroupCreatorOpen(true);
+                } else if (activeTab === 'contacts' && !subPage) {
+                  setSubPage('newContacts');
+                } else {
+                  setSubPage(null);
+                  setActiveTab('home');
+                  setNewChatTrigger((n) => n + 1);
+                }
               }}
-              aria-label="Contacts"
-              className={`relative flex items-center justify-center min-h-[44px] border-b-[2.5px] transition-colors ${
-                activeTab === 'contacts' || subPage !== null
-                  ? 'border-[#1D8BF1] text-[#1D8BF1]'
-                  : 'border-transparent text-slate-400 dark:text-slate-500 hover:text-slate-600 dark:hover:text-slate-300'
-              }`}
+              aria-label={t('newChat')}
+              title={t('newChat')}
+              className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full text-[#0088FF] hover:bg-sky-50 dark:hover:bg-sky-950/40"
             >
-              <div className="relative flex items-center justify-center">
-                <Contact className="h-6 w-6" />
-                {incomingRequests.length > 0 && (
-                  <span className="absolute -top-2 -end-3 flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[#22C55E] px-1 text-[10px] font-bold text-white border-2 border-white dark:border-slate-900">
-                    {incomingRequests.length}
-                  </span>
-                )}
-              </div>
+              <MessageSquarePlus className="h-[20px] w-[20px]" />
             </button>
           </div>
         </div>
@@ -2302,7 +4188,56 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
 
       {!isOnline && !wsConnected && (
         <div className="bg-amber-500 px-4 py-1.5 text-center text-xs font-semibold text-white">
-          No internet connection detected. Calls require an active internet or mobile data network.
+          {t('offlineBanner')}
+        </div>
+      )}
+
+      {securityAlertBanner && !callSession && (
+        <div className="mx-auto max-w-3xl px-3 pt-2">
+          <div
+            className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs shadow-xs ${
+              securityAlertBanner.suspicious
+                ? 'border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/60 text-rose-900 dark:text-rose-200'
+                : 'border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/50 text-amber-900 dark:text-amber-200'
+            }`}
+          >
+            <div className="flex items-start gap-2 min-w-0 flex-1">
+              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+              <div className="min-w-0">
+                <p className="font-bold">{securityAlertBanner.title}</p>
+                <p className="text-[11px] opacity-90 truncate">{securityAlertBanner.body}</p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  if (securityAlertBanner.notificationId) {
+                    void apiFetch(
+                      `/api/notifications/${encodeURIComponent(
+                        securityAlertBanner.notificationId
+                      )}/read`,
+                      { method: 'POST' }
+                    ).catch(() => {});
+                  }
+                  setSecurityAlertBanner(null);
+                  setSubPage(null);
+                  setActiveTab('settings');
+                  setSecurityDeepLink('devices');
+                }}
+                className="rounded-lg bg-slate-900 dark:bg-white px-2.5 py-1 text-[11px] font-semibold text-white dark:text-slate-900"
+              >
+                Review Devices
+              </button>
+              <button
+                type="button"
+                onClick={() => setSecurityAlertBanner(null)}
+                className="text-[11px] font-bold underline"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -2321,13 +4256,76 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         </div>
       )}
 
+      {incomingMsgToast && !callSession && (
+        <div className="fixed top-3 inset-x-0 z-40 mx-auto max-w-md px-3 pointer-events-none">
+          <div className="pointer-events-auto flex items-center justify-between gap-2.5 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md px-3 py-2.5 shadow-xl">
+            <button
+              type="button"
+              onClick={() => {
+                const targetGroup = incomingMsgToast.group;
+                const actionPeer = incomingMsgToast.actionPeer || incomingMsgToast.sender;
+                const isHidden = Boolean(incomingMsgToast.isHidden);
+                setIncomingMsgToast(null);
+                if (targetGroup) {
+                  openGroupChat(targetGroup);
+                } else if (isHidden) {
+                  setSubPage(null);
+                  setActiveTab('settings');
+                  setSettingsSectionTarget('privacy');
+                  setPrivacyDeepLink('hiddenChats');
+                } else {
+                  openChatWithPeer(actionPeer);
+                }
+              }}
+              className="flex flex-1 items-center gap-2.5 min-w-0 text-start"
+            >
+              <Avatar
+                src={incomingMsgToast.sender.avatarUrl}
+                name={
+                  incomingMsgToast.sender.displayName ||
+                  incomingMsgToast.sender.phoneE164 ||
+                  'User'
+                }
+                size="sm"
+              />
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                  {incomingMsgToast.sender.displayName || incomingMsgToast.sender.phoneE164}
+                </p>
+                <p className="text-xs text-slate-600 dark:text-slate-300 truncate">
+                  {incomingMsgToast.preview}
+                </p>
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={() => setIncomingMsgToast(null)}
+              aria-label="Dismiss message notification"
+              className="flex h-7 w-7 items-center justify-center rounded-full text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main Content Container */}
       <main className="mx-auto max-w-3xl shadow-xs">
-        {subPage === 'calls' ? (
+        {subPage === 'newContacts' ? (
+          <ContactsPanel
+            language={language}
+            incomingRequests={incomingRequests}
+            outgoingRequests={outgoingRequests}
+            onRefreshAll={refreshAllData}
+            onOpenQrScanner={() => {
+              setQrInitialTab('scan');
+              setQrOpen(true);
+            }}
+          />
+        ) : subPage === 'calls' || activeTab === 'calls' ? (
           <CallsTab
             language={language}
             calls={calls}
-            onBack={() => setSubPage(null)}
             onPreviewPhoto={setPhotoPreview}
             onClearHistory={async () => {
               await apiFetch('/api/calls', { method: 'DELETE' }).catch(() => {});
@@ -2341,18 +4339,6 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
               refreshAllData();
             }}
             onCallback={startOutgoingCall}
-          />
-        ) : subPage === 'newContacts' ? (
-          <ContactsPanel
-            language={language}
-            incomingRequests={incomingRequests}
-            outgoingRequests={outgoingRequests}
-            onBack={() => setSubPage(null)}
-            onRefreshAll={refreshAllData}
-            onOpenQrScanner={() => {
-              setQrInitialTab('scan');
-              setQrOpen(true);
-            }}
           />
         ) : activeTab === 'contacts' ? (
           <ContactsTabView
@@ -2383,6 +4369,151 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
             onRespondFriendRequest={respondFriendRequest}
             onPreviewPhoto={setPhotoPreview}
           />
+        ) : activeTab === 'groups' ? (
+          <GroupsTabView
+            selfUser={user}
+            chatGroups={chatGroups}
+            unreadByGroupId={unreadByGroupId}
+            invitations={groupInvitations}
+            initialInviteToken={initialGroupInviteToken}
+            onClearInitialInviteToken={() => {
+              setInitialGroupInviteToken(null);
+              if (typeof window !== 'undefined' && window.location.search.includes('groupInvite=')) {
+                const url = new URL(window.location.href);
+                url.searchParams.delete('groupInvite');
+                window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+              }
+            }}
+            onOpenGroupChat={openGroupChat}
+            onCreateGroup={() => setGroupCreatorOpen(true)}
+            onRespondInvitation={respondGroupInvitation}
+            onJoinedViaLink={(grp) => {
+              upsertGroupInState(grp);
+              openGroupChat(grp);
+              void refreshAllData();
+            }}
+          />
+        ) : activeTab === 'profile' ? (
+          <ProfileTabView
+            selfUser={user}
+            language={language}
+            darkMode={darkMode}
+            privacyOverview={privacyOverview}
+            initialEditOpen={profileInitialEditOpen}
+            onClearInitialEditOpen={() => setProfileInitialEditOpen(false)}
+            onToggleDarkMode={handleToggleDarkMode}
+            onUserUpdated={(updated) => {
+              saveCachedSelfProfile(updated);
+              setUser(updated);
+              setLanguage(updated.language || loadStoredLanguage() || 'en');
+            }}
+            onOpenMyQr={() => {
+              setQrInitialTab('my');
+              setQrOpen(true);
+            }}
+            onOpenScanQr={() => {
+              setQrInitialTab('scan');
+              setQrOpen(true);
+            }}
+            onOpenSettings={(targetSection) => {
+              setSubPage(null);
+              if (targetSection) {
+                setSettingsSectionTarget(targetSection);
+              }
+              setActiveTab('settings');
+            }}
+            onLoggedOut={() => handleSessionReset(false)}
+            onPreviewPhoto={setPhotoPreview}
+          />
+        ) : activeTab === 'settings' ? (
+          <SettingsDashboardView
+            selfUser={user}
+            language={language}
+            darkMode={darkMode}
+            isAdminEligible={isAdminEligible}
+            unreadNotificationsCount={unreadNotifsCount}
+            chatGroupsCount={chatGroups.length}
+            chatGroups={chatGroups}
+            blockedIdsRef={blockedIdsRef}
+            friendsList={friendsList}
+            securityOverview={securityOverview}
+            familyOverview={familyOverview}
+            privacyOverview={privacyOverview}
+            notificationSettings={notificationSettings}
+            personalization={personalization}
+            storageSettings={storageSettings}
+            hiddenUnlockToken={hiddenUnlockToken}
+            initialSecuritySubView={securityDeepLink}
+            initialSectionTarget={settingsSectionTarget}
+            initialPrivacySubView={privacyDeepLink}
+            onClearSecurityDeepLink={() => setSecurityDeepLink(null)}
+            onClearSectionTarget={() => setSettingsSectionTarget(null)}
+            onClearPrivacyDeepLink={() => setPrivacyDeepLink(null)}
+            onSecurityOverviewUpdated={(ov) => {
+              setSecurityOverview(ov);
+              if (ov.passcodeEnabled) {
+                sessionUnlockedRef.current = true;
+              }
+            }}
+            onFamilyOverviewUpdated={(ov) => setFamilyOverview(ov)}
+            onPrivacyOverviewUpdated={(ov) => {
+              setPrivacyOverview(ov);
+              setHiddenChatsCount(ov.hiddenChatsCount);
+            }}
+            onNotificationSettingsUpdated={(nextSettings) => setNotificationSettings(nextSettings)}
+            onPersonalizationUpdated={(nextPersonalization) =>
+              setPersonalization(normalizePersonalization(nextPersonalization))
+            }
+            onStorageSettingsUpdated={(nextStorage) => setStorageSettings(nextStorage)}
+            onHiddenUnlockTokenChange={(tok) => setHiddenUnlockToken(tok)}
+            onLockNow={() => {
+              sessionUnlockedRef.current = false;
+              setHiddenUnlockToken(null);
+              setAppLocked(true);
+            }}
+            onToggleDarkMode={handleToggleDarkMode}
+            onUserUpdated={(updated) => {
+              saveCachedSelfProfile(updated);
+              setUser(updated);
+              setLanguage(updated.language || loadStoredLanguage() || 'en');
+            }}
+            onUserBlocked={handleUserBlocked}
+            onUserUnblocked={handleUserUnblocked}
+            onOpenChat={openChatWithPeer}
+            onOpenProfile={() => {
+              setSubPage(null);
+              setActiveTab('profile');
+            }}
+            onOpenMediaGallery={() => setMediaGalleryOpen(true)}
+            onOpenConversationFromMedia={(convType, convId, msgId) => {
+              if (convType === 'group') {
+                const grp = chatGroups.find((g) => g.id === convId);
+                if (grp) {
+                  setJumpToMessageId(msgId || null);
+                  openGroupChat(grp);
+                }
+              } else {
+                const peer =
+                  friendsList.find((f) => f.id === convId) ||
+                  homeFeed.find((h) => h.peer.id === convId)?.peer;
+                if (peer) {
+                  setJumpToMessageId(msgId || null);
+                  openChatWithPeer(peer);
+                }
+              }
+            }}
+            onMessagesRestored={() => {
+              void refreshAllData();
+            }}
+            onOpenNotificationsDrawer={() => setNotificationsOpen(true)}
+            onOpenCreateGroup={() => setGroupCreatorOpen(true)}
+            onOpenGroupChat={openGroupChat}
+            onOpenGroupInfo={(grp) => setGroupInfoTarget(grp)}
+            onGroupUpdated={upsertGroupInState}
+            onOpenAdmin={onOpenAdmin}
+            onLoggedOut={() => handleSessionReset(false)}
+            onAccountDeleted={() => handleSessionReset(true)}
+          />
         ) : (
           <HomeTab
             selfUser={user}
@@ -2395,47 +4526,92 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
             myStories={myStories}
             storyGroups={storyGroups}
             searchOpen={searchOpen}
+            openNewMessageSeq={newChatTrigger}
+            typingByUserId={typingByUserId}
+            hiddenChatsCount={hiddenChatsCount}
+            privacyOverview={privacyOverview}
             onCloseSearch={() => setSearchOpen(false)}
             onRespondFriendRequest={respondFriendRequest}
             onStartCall={startOutgoingCall}
             onOpenChat={openChatWithPeer}
             onOpenGroupChat={openGroupChat}
+            onUpdateChatPreferences={updateChatPreferences}
+            onOpenHiddenChats={() => {
+              setSubPage(null);
+              setActiveTab('settings');
+              setSettingsSectionTarget('privacy');
+              setPrivacyDeepLink('hiddenChats');
+            }}
             onOpenStoryCreator={() => setStoryCreatorOpen(true)}
             onOpenStoryViewer={(target, scope) => {
               setStoryViewerScope(scope || (target === 'self' ? 'self' : 'friends'));
               setStoryViewerTarget(target);
             }}
             onPreviewPhoto={setPhotoPreview}
+            onOpenNewContacts={() => setSubPage('newContacts')}
+            onOpenGroupCreator={() => setGroupCreatorOpen(true)}
+            onOpenQrScanner={() => {
+              setQrInitialTab('scan');
+              setQrOpen(true);
+            }}
           />
         )}
       </main>
 
-      {/* Screenshot 1 & 3 Fixed Bottom Action Bar: + (left) and Search (right) */}
-      {!subPage && (
-        <footer className="fixed bottom-0 inset-x-0 z-30 border-t border-slate-100 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md pb-safe">
-          <div className="mx-auto flex h-14 max-w-3xl items-center justify-between px-3">
-            <button
-              type="button"
-              onClick={() => setQuickMenuOpen(true)}
-              aria-label="Quick actions"
-              className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full text-[#1D8BF1] hover:bg-sky-50 dark:hover:bg-sky-950/40"
-            >
-              <Plus className="h-7 w-7 stroke-[2]" />
-            </button>
+      {/* Profile Menu Drawer (Profile-centered primary navigation opened by tapping top-left avatar) */}
+      <ProfileMenuDrawer
+        open={profileMenuOpen}
+        selfUser={user}
+        language={language}
+        darkMode={darkMode}
+        wsConnected={wsConnected}
+        activeTab={activeTab}
+        unreadChatsCount={chatBadgeCount}
+        incomingRequestsCount={incomingRequests.length}
+        groupsBadgeCount={totalUnreadGroups + groupInvitations.length}
+        missedCallsCount={totalMissedCalls}
+        unreadNotificationsCount={unreadNotifsCount}
+        securityOverview={securityOverview}
+        familyOverview={familyOverview}
+        privacyOverview={privacyOverview}
+        onClose={() => setProfileMenuOpen(false)}
+        onToggleDarkMode={handleToggleDarkMode}
+        onNavigateTab={(tab) => {
+          if (tab === 'calls') {
+            openCallHistoryView();
+          } else {
+            setSubPage(null);
+            setActiveTab(tab);
+          }
+        }}
+        onOpenNewContacts={() => setSubPage('newContacts')}
+        onOpenNewGroup={() => setGroupCreatorOpen(true)}
+        onOpenMyFiles={() => setMediaGalleryOpen(true)}
+        onOpenProfile={(editMode) => {
+          setSubPage(null);
+          setProfileInitialEditOpen(Boolean(editMode));
+          setActiveTab('profile');
+        }}
+        onOpenSettingsSection={(targetSection, options) => {
+          setSubPage(null);
+          if (options?.securitySubView) {
+            setSecurityDeepLink(options.securitySubView);
+          }
+          if (options?.privacySubView) {
+            setPrivacyDeepLink(options.privacySubView);
+          }
+          setSettingsSectionTarget(targetSection);
+          setActiveTab('settings');
+        }}
+        onOpenMyQr={() => {
+          setQrInitialTab('my');
+          setQrOpen(true);
+        }}
+        onPreviewPhoto={setPhotoPreview}
+        onLoggedOut={() => handleSessionReset(false)}
+      />
 
-            <button
-              type="button"
-              onClick={() => setSearchOpen((prev) => !prev)}
-              aria-label="Search"
-              className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full text-[#1D8BF1] hover:bg-sky-50 dark:hover:bg-sky-950/40"
-            >
-              <Search className="h-6 w-6 stroke-[2]" />
-            </button>
-          </div>
-        </footer>
-      )}
-
-      {/* Quick Actions Bottom Sheet (opened by Bottom-Left + Button) */}
+      {/* Quick Actions Bottom Sheet */}
       {quickMenuOpen && (
         <div
           className="fixed inset-0 z-40 flex items-end justify-center bg-black/45 backdrop-blur-xs"
@@ -2465,7 +4641,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
               }}
               className="flex w-full min-h-[48px] items-center gap-3.5 rounded-xl px-3 hover:bg-slate-50 dark:hover:bg-slate-800 text-start"
             >
-              <Users className="h-5 w-5 text-[#1D8BF1]" />
+              <Users className="h-5 w-5 text-[#0088FF]" />
               <span className="text-sm font-medium text-slate-900 dark:text-white">
                 New Group Chat
               </span>
@@ -2479,7 +4655,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
               }}
               className="flex w-full min-h-[48px] items-center gap-3.5 rounded-xl px-3 hover:bg-slate-50 dark:hover:bg-slate-800 text-start"
             >
-              <UserPlus className="h-5 w-5 text-[#1D8BF1]" />
+              <UserPlus className="h-5 w-5 text-[#0088FF]" />
               <span className="text-sm font-medium text-slate-900 dark:text-white">
                 New Contacts & Friend Requests
               </span>
@@ -2523,9 +4699,23 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
               }}
               className="flex w-full min-h-[48px] items-center gap-3.5 rounded-xl px-3 hover:bg-slate-50 dark:hover:bg-slate-800 text-start"
             >
-              <PhoneCall className="h-5 w-5 text-[#1D8BF1]" />
+              <PhoneCall className="h-5 w-5 text-[#0088FF]" />
               <span className="text-sm font-medium text-slate-900 dark:text-white">
                 Call History
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setQuickMenuOpen(false);
+                setMediaGalleryOpen(true);
+              }}
+              className="flex w-full min-h-[48px] items-center gap-3.5 rounded-xl px-3 hover:bg-slate-50 dark:hover:bg-slate-800 text-start"
+            >
+              <FolderOpen className="h-5 w-5 text-sky-500" />
+              <span className="text-sm font-medium text-slate-900 dark:text-white">
+                Media Gallery
               </span>
             </button>
 
@@ -2552,93 +4742,6 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
           </div>
         </div>
       )}
-
-      {/* Screenshot 2 "Me" Full-Screen Profile, Settings & QR Screen */}
-      <ProfileSettingsTab
-        open={meOpen}
-        selfUser={user}
-        language={language}
-        darkMode={darkMode}
-        isAdminEligible={isAdminEligible}
-        unreadNotificationsCount={unreadNotifsCount}
-        blockedIdsRef={blockedIdsRef}
-        onClose={() => setMeOpen(false)}
-        onToggleDarkMode={() => setDarkMode((d) => !d)}
-        onUserUpdated={(updated) => {
-          saveCachedSelfProfile(updated);
-          setUser(updated);
-          setLanguage('en');
-        }}
-        onUserUnblocked={handleUserUnblocked}
-        onOpenMyQr={() => {
-          setQrInitialTab('my');
-          setQrOpen(true);
-        }}
-        onOpenScanQr={() => {
-          setQrInitialTab('scan');
-          setQrOpen(true);
-        }}
-        onOpenNotifications={() => setNotificationsOpen(true)}
-        onOpenAdmin={onOpenAdmin}
-        onPreviewPhoto={setPhotoPreview}
-        onLoggedOut={() => {
-          clearCachedSelfProfile();
-          cleanupCallMedia();
-          clearNativeSessionAuth();
-          setAuthToken(null);
-          historyRestoredPhoneRef.current = null;
-          callPermCheckedKeyRef.current = null;
-          setCallPermModalOpen(false);
-          blockedIdsRef.current.clear();
-          setMeOpen(false);
-          setSubPage(null);
-          setActiveChatFriend(null);
-          setActiveChatGroup(null);
-          setGroupCreatorOpen(false);
-          setChatGroups([]);
-          setStoryCreatorOpen(false);
-          setStoryViewerTarget(null);
-          setMyStories([]);
-          setStoryGroups([]);
-          setUser(null);
-          setHomeFeed([]);
-          setFriendsList([]);
-          setCalls([]);
-          setLiveMessages([]);
-          setNotifications([]);
-          setIncomingRequests([]);
-          setOutgoingRequests([]);
-        }}
-        onAccountDeleted={() => {
-          clearCachedSelfProfile();
-          clearLocalHistory(user.phoneE164);
-          cleanupCallMedia();
-          clearNativeSessionAuth();
-          setAuthToken(null);
-          historyRestoredPhoneRef.current = null;
-          callPermCheckedKeyRef.current = null;
-          setCallPermModalOpen(false);
-          blockedIdsRef.current.clear();
-          setMeOpen(false);
-          setSubPage(null);
-          setActiveChatFriend(null);
-          setActiveChatGroup(null);
-          setGroupCreatorOpen(false);
-          setChatGroups([]);
-          setStoryCreatorOpen(false);
-          setStoryViewerTarget(null);
-          setMyStories([]);
-          setStoryGroups([]);
-          setUser(null);
-          setHomeFeed([]);
-          setFriendsList([]);
-          setCalls([]);
-          setLiveMessages([]);
-          setNotifications([]);
-          setIncomingRequests([]);
-          setOutgoingRequests([]);
-        }}
-      />
 
       {/* Modals & Overlays */}
       <StoryCreatorModal
@@ -2690,10 +4793,18 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         open={groupCreatorOpen}
         contacts={groupCreatorContacts}
         onClose={() => setGroupCreatorOpen(false)}
-        onCreated={(grp) => {
+        onCreated={(grp, skippedPrivacyCount) => {
           setChatGroups((prev) => [grp, ...prev.filter((g) => g.id !== grp.id)]);
           setActiveChatFriend(null);
           setActiveChatGroup(grp);
+          if (skippedPrivacyCount && skippedPrivacyCount > 0) {
+            setCallNotice(
+              `${skippedPrivacyCount} contact${
+                skippedPrivacyCount === 1 ? ' was' : 's were'
+              } not added because of their Group Privacy settings. Share the invite link instead.`
+            );
+            window.setTimeout(() => setCallNotice(null), 6000);
+          }
           void refreshAllData();
         }}
       />
@@ -2713,13 +4824,117 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         open={notificationsOpen}
         language={language}
         notifications={notifications}
+        unreadByCategory={unreadByCategory}
         incomingRequests={incomingRequests}
         onClose={() => setNotificationsOpen(false)}
-        onMarkAllRead={async () => {
-          await apiFetch('/api/notifications/read-all', { method: 'POST' }).catch(() => {});
-          setNotifications((prev) => prev.map((n) => ({ ...n, isRead: true })));
-        }}
+        onMarkRead={(notificationId) => markNotificationReadLocal(notificationId)}
+        onMarkAllRead={(category) => handleMarkAllNotificationsRead(category)}
+        onDeleteNotification={(notificationId) => handleDeleteNotification(notificationId)}
+        onClearAllNotifications={(category) => handleClearAllNotifications(category)}
+        onOpenChat={(targetUserId, notificationId) =>
+          void handleNotificationDeepLink({
+            targetType: 'chat',
+            targetId: targetUserId,
+            notificationId,
+          })
+        }
+        onOpenHiddenChats={(notificationId) =>
+          void handleNotificationDeepLink({
+            targetType: 'hidden_chats',
+            notificationId,
+          })
+        }
+        onOpenCalls={(notificationId) =>
+          void handleNotificationDeepLink({
+            targetType: 'calls',
+            notificationId,
+          })
+        }
+        onOpenStories={(authorId, notificationId) =>
+          void handleNotificationDeepLink({
+            targetType: 'stories',
+            targetId: authorId,
+            notificationId,
+          })
+        }
+        onOpenProfile={(targetUserId, notificationId) =>
+          void handleNotificationDeepLink({
+            targetType: 'profile',
+            targetId: targetUserId,
+            notificationId,
+          })
+        }
+        onOpenGroup={(targetGroupId, notificationType, notificationId) =>
+          void handleNotificationDeepLink({
+            targetType: notificationType === 'group_invite' ? 'group_invites' : 'group',
+            targetId: targetGroupId,
+            notificationType,
+            notificationId,
+          })
+        }
+        onOpenSecurityDevices={(notificationId, subView) =>
+          void handleNotificationDeepLink({
+            targetType: 'security',
+            subView,
+            notificationId,
+          })
+        }
+        onOpenFamilyGuard={(notificationId) =>
+          void handleNotificationDeepLink({
+            targetType: 'family',
+            notificationId,
+          })
+        }
+        onOpenPrivacySettings={(notificationId) =>
+          void handleNotificationDeepLink({
+            targetType: 'privacy',
+            notificationId,
+          })
+        }
         onRespondFriendRequest={respondFriendRequest}
+      />
+
+      <UserProfileModal
+        userId={profileModalTarget?.userId || null}
+        selfUserId={user.id}
+        initialUser={profileModalTarget?.initialUser || null}
+        language={language}
+        onClose={() => setProfileModalTarget(null)}
+        onOpenChat={(peer) => {
+          setProfileModalTarget(null);
+          openChatWithPeer(peer);
+        }}
+        onStartCall={(peer, callType) => {
+          setProfileModalTarget(null);
+          startOutgoingCall(peer, callType);
+        }}
+        onFriendUpdated={() => void refreshAllData()}
+        onUserBlocked={handleUserBlocked}
+        onPreviewPhoto={setPhotoPreview}
+      />
+
+      <ContactSyncPromptModal
+        open={contactSyncPromptOpen && !callSession && !callPermModalOpen}
+        language={language}
+        onClose={(declined) => {
+          setContactSyncPromptOpen(false);
+          try {
+            window.localStorage.setItem(
+              `easycall_contact_prompt_${user.id}`,
+              declined ? 'declined' : 'synced'
+            );
+          } catch {
+            // Ignore storage errors
+          }
+        }}
+        onSynced={() => {
+          try {
+            window.localStorage.setItem(`easycall_contact_prompt_${user.id}`, 'synced');
+          } catch {
+            // Ignore storage errors
+          }
+          void refreshAllData();
+        }}
       />
 
       <ChatDrawer
@@ -2728,6 +4943,49 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         selfUser={user}
         language={language}
         incomingMessages={liveMessages}
+        statusEvent={lastChatStatusEvent}
+        peerIsTyping={activeChatFriend ? Boolean(typingByUserId[activeChatFriend.id]) : false}
+        groupTypingNames={
+          activeChatGroup ? Object.values(groupTypingByGroupId[activeChatGroup.id] || {}) : []
+        }
+        forwardContacts={groupCreatorContacts}
+        forwardGroups={chatGroups}
+        chatPreferences={
+          activeChatFriend
+            ? (() => {
+                const feedEntry = homeFeed.find((item) => item.peer.id === activeChatFriend.id);
+                return feedEntry
+                  ? {
+                      isPinned: Boolean(feedEntry.pinned),
+                      isArchived: Boolean(feedEntry.archived),
+                      isMuted: Boolean(feedEntry.muted),
+                      isHidden: false,
+                      hidePreviews: Boolean(feedEntry.hidePreviews),
+                      screenshotProtection: Boolean(feedEntry.screenshotProtection),
+                    }
+                  : undefined;
+              })()
+            : undefined
+        }
+        hiddenUnlockToken={hiddenUnlockToken}
+        privacyOverview={privacyOverview}
+        personalization={personalization}
+        storageSettings={storageSettings}
+        initialJumpMessageId={jumpToMessageId}
+        onClearJumpMessage={() => setJumpToMessageId(null)}
+        onSendTyping={sendChatTyping}
+        onSendGroupTyping={sendGroupTyping}
+        onUpdateChatPreferences={updateChatPreferences}
+        onOpenHiddenChatsVault={() => {
+          setActiveChatFriend(null);
+          setSubPage(null);
+          setActiveTab('settings');
+          setSettingsSectionTarget('privacy');
+          setPrivacyDeepLink('hiddenChats');
+        }}
+        onOpenGroupInfo={(grp) => setGroupInfoTarget(grp)}
+        onGroupUpdated={upsertGroupInState}
+        onMessagesChanged={refreshAllData}
         onClose={() => {
           setActiveChatFriend(null);
           setActiveChatGroup(null);
@@ -2740,6 +4998,90 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         }}
         onPreviewPhoto={setPhotoPreview}
         onUserBlocked={handleUserBlocked}
+      />
+
+      <GroupInfoDrawer
+        open={Boolean(groupInfoTarget)}
+        group={groupInfoTarget}
+        selfUser={user}
+        contacts={groupCreatorContacts}
+        pinnedMessages={
+          groupInfoTarget
+            ? liveMessages.filter(
+                (m) =>
+                  m.groupId === groupInfoTarget.id && m.isPinned && !m.deletedForEveryone
+              )
+            : []
+        }
+        onClose={() => setGroupInfoTarget(null)}
+        onGroupUpdated={upsertGroupInState}
+        onGroupLeftOrDeleted={(gid) => {
+          setGroupInfoTarget(null);
+          setActiveChatGroup((prev) => (prev?.id === gid ? null : prev));
+          setChatGroups((prev) => prev.filter((g) => g.id !== gid));
+          setUnreadByGroupId((prev) => {
+            if (!prev[gid]) return prev;
+            const next = { ...prev };
+            delete next[gid];
+            return next;
+          });
+          setLiveMessages((prev) => prev.filter((m) => m.groupId !== gid));
+          void refreshAllData();
+        }}
+        onViewMemberProfile={(member) => {
+          setGroupInfoTarget(null);
+          setProfileModalTarget({ userId: member.id, initialUser: member });
+        }}
+        onMessageMember={(member) => {
+          setGroupInfoTarget(null);
+          openChatWithPeer(member);
+        }}
+        onCallMember={(member, callType) => {
+          setGroupInfoTarget(null);
+          setActiveChatGroup(null);
+          setActiveChatFriend(null);
+          startOutgoingCall(member, callType);
+        }}
+        onJumpToMessage={(messageId) => {
+          if (groupInfoTarget) {
+            setJumpToMessageId(messageId || null);
+            openGroupChat(groupInfoTarget);
+          }
+        }}
+        onPreviewPhoto={(url, name) => setPhotoPreview({ url, name })}
+      />
+
+      <MediaGalleryModal
+        open={mediaGalleryOpen}
+        hiddenUnlockToken={hiddenUnlockToken}
+        onClose={() => setMediaGalleryOpen(false)}
+        onOpenConversation={(convType, convId, msgId) => {
+          setMediaGalleryOpen(false);
+          if (convType === 'group') {
+            const grp = chatGroups.find((g) => g.id === convId);
+            if (grp) {
+              setJumpToMessageId(msgId || null);
+              openGroupChat(grp);
+            }
+          } else {
+            const peer =
+              friendsList.find((f) => f.id === convId) ||
+              homeFeed.find((h) => h.peer.id === convId)?.peer;
+            if (peer) {
+              setJumpToMessageId(msgId || null);
+              openChatWithPeer(peer);
+            } else {
+              apiFetch<{ user: PublicUser }>(`/api/users/${encodeURIComponent(convId)}`)
+                .then((res) => {
+                  if (res?.user) {
+                    setJumpToMessageId(msgId || null);
+                    openChatWithPeer(res.user);
+                  }
+                })
+                .catch(() => {});
+            }
+          }
+        }}
       />
 
       <PhotoViewerModal photo={photoPreview} onClose={() => setPhotoPreview(null)} />

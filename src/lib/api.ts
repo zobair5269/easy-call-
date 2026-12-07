@@ -158,13 +158,81 @@ export class ApiRequestError extends Error {
   status: number;
   sessionInvalid: boolean;
   accountDeleted: boolean;
+  retryAfterSec?: number;
+  lockedUntil?: number;
+  attemptsRemaining?: number;
 
-  constructor(message: string, status: number, sessionInvalid = false, accountDeleted = false) {
+  constructor(
+    message: string,
+    status: number,
+    sessionInvalid = false,
+    accountDeleted = false,
+    extra?: { retryAfterSec?: number; lockedUntil?: number; attemptsRemaining?: number }
+  ) {
     super(message);
     this.status = status;
     this.sessionInvalid = sessionInvalid;
     this.accountDeleted = accountDeleted;
+    this.retryAfterSec = extra?.retryAfterSec;
+    this.lockedUntil = extra?.lockedUntil;
+    this.attemptsRemaining = extra?.attemptsRemaining;
   }
+}
+
+export interface ClientDeviceHints {
+  clientType: 'android_app' | 'mobile_web' | 'web';
+  osName?: string;
+  deviceModel?: string;
+}
+
+export function getClientDeviceHints(): ClientDeviceHints {
+  const isAndroidNative = hasNativeAndroidBridge() || isNativeApkOrigin();
+  let osName = '';
+  let deviceModel = '';
+  let isMobile = isAndroidNative;
+
+  if (typeof navigator !== 'undefined') {
+    const uaData = (
+      navigator as Navigator & {
+        userAgentData?: { platform?: string; mobile?: boolean };
+      }
+    ).userAgentData;
+    if (uaData?.platform) {
+      osName = uaData.platform;
+    }
+    if (typeof uaData?.mobile === 'boolean' && !isAndroidNative) {
+      isMobile = uaData.mobile;
+    }
+    const nativeBridge =
+      typeof window !== 'undefined'
+        ? (
+            window as Window & {
+              EasyCallNative?: {
+                getDeviceModel?: () => string;
+                getOsVersion?: () => string;
+              };
+            }
+          ).EasyCallNative
+        : undefined;
+    try {
+      const m = nativeBridge?.getDeviceModel?.();
+      if (typeof m === 'string' && m.trim()) deviceModel = m.trim().slice(0, 60);
+    } catch {
+      // Ignore bridge error
+    }
+    try {
+      const osVer = nativeBridge?.getOsVersion?.();
+      if (typeof osVer === 'string' && osVer.trim()) osName = osVer.trim().slice(0, 50);
+    } catch {
+      // Ignore bridge error
+    }
+  }
+
+  return {
+    clientType: isAndroidNative ? 'android_app' : isMobile ? 'mobile_web' : 'web',
+    ...(osName ? { osName } : {}),
+    ...(deviceModel ? { deviceModel } : {}),
+  };
 }
 
 export function isNativeApkOrigin(): boolean {
@@ -284,6 +352,9 @@ export async function apiFetch<T>(
     headers.set('Content-Type', 'application/json');
   }
   headers.set('X-Requested-With', 'EasyCallClient');
+  if (hasNativeAndroidBridge() || isNativeApkOrigin()) {
+    headers.set('X-EasyCall-Device-Type', 'android_app');
+  }
   if (activeToken) {
     headers.set('Authorization', `Bearer ${activeToken}`);
   }
@@ -344,6 +415,11 @@ export async function apiFetch<T>(
     throw new ApiRequestError('Unable to reach EASY CALL server. Please try again.', 0, false);
   }
 
+  const refreshedTokenHeader = res.headers.get('X-EasyCall-Refreshed-Token');
+  if (res.ok && refreshedTokenHeader && refreshedTokenHeader.trim()) {
+    setAuthToken(refreshedTokenHeader.trim());
+  }
+
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const isSessionInvalid =
@@ -365,7 +441,12 @@ export async function apiFetch<T>(
           : res.status >= 502 && res.status <= 504
             ? 'Server is starting up. Please wait a few seconds and try again.'
             : `Request failed (${res.status})`;
-    throw new ApiRequestError(message, res.status, isSessionInvalid, isAccountDeleted);
+    throw new ApiRequestError(message, res.status, isSessionInvalid, isAccountDeleted, {
+      retryAfterSec: typeof data?.retryAfterSec === 'number' ? data.retryAfterSec : undefined,
+      lockedUntil: typeof data?.lockedUntil === 'number' ? data.lockedUntil : undefined,
+      attemptsRemaining:
+        typeof data?.attemptsRemaining === 'number' ? data.attemptsRemaining : undefined,
+    });
   }
   return data as T;
 }
@@ -391,7 +472,43 @@ export function buildWsUrl(): string {
   return base;
 }
 
-export function fileToCompressedDataUrl(file: File, maxDim = 960): Promise<string> {
+export function detectClientNetworkType(): 'wifi' | 'mobile' | 'unknown' {
+  if (typeof navigator === 'undefined') return 'unknown';
+  const nav = navigator as Navigator & {
+    connection?: { type?: string; effectiveType?: string; saveData?: boolean };
+  };
+  const conn = nav.connection;
+  if (!conn) return 'unknown';
+  if (conn.type === 'wifi' || conn.type === 'ethernet') return 'wifi';
+  if (conn.type === 'cellular' || conn.type === 'wimax' || conn.saveData) return 'mobile';
+  return 'unknown';
+}
+
+export async function recordClientDataUsage(
+  bytes: number,
+  category: 'media_upload' | 'media_download' | 'other'
+): Promise<void> {
+  if (!Number.isFinite(bytes) || bytes <= 0 || !getAuthToken()) return;
+  try {
+    await apiFetch('/api/data-usage/record', {
+      method: 'POST',
+      maxRetries: 0,
+      body: JSON.stringify({
+        bytes: Math.round(bytes),
+        category,
+        networkType: detectClientNetworkType(),
+      }),
+    });
+  } catch {
+    // Non-blocking telemetry accounting
+  }
+}
+
+export function fileToCompressedDataUrl(
+  file: File,
+  maxDim = 960,
+  quality = 0.86
+): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(new Error('Failed to read image file.'));
@@ -411,10 +528,209 @@ export function fileToCompressedDataUrl(file: File, maxDim = 960): Promise<strin
           return;
         }
         ctx.drawImage(img, 0, 0, w, h);
-        resolve(canvas.toDataURL('image/jpeg', 0.86));
+        resolve(canvas.toDataURL('image/jpeg', quality));
       };
       img.src = String(reader.result);
     };
     reader.readAsDataURL(file);
   });
 }
+
+function dataUrlToBlobHelper(dataUrl: string): Blob {
+  const [header, base64] = dataUrl.split(',');
+  const mimeMatch = header.match(/data:([^;]+)/);
+  const mime = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+  const bin = atob(base64);
+  const arr = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    arr[i] = bin.charCodeAt(i);
+  }
+  return new Blob([arr], { type: mime });
+}
+
+export async function prepareImageForUploadQuality(
+  file: File,
+  qualitySetting: 'original' | 'standard' | 'data_saver'
+): Promise<{ blob: Blob; fileName: string }> {
+  if (qualitySetting === 'original') {
+    const isAllowedDirect =
+      file.type === 'image/jpeg' ||
+      file.type === 'image/png' ||
+      file.type === 'image/webp';
+    if (isAllowedDirect && file.size > 0 && file.size <= 5 * 1024 * 1024) {
+      return { blob: file, fileName: file.name || 'photo.jpg' };
+    }
+    const highDataUrl = await fileToCompressedDataUrl(file, 2048, 0.94);
+    const extSafe = /\.(jpe?g|png|webp)$/i.test(file.name) ? file.name : 'photo.jpg';
+    return { blob: dataUrlToBlobHelper(highDataUrl), fileName: extSafe };
+  }
+
+  if (qualitySetting === 'data_saver') {
+    const saverDataUrl = await fileToCompressedDataUrl(file, 960, 0.68);
+    const extSafe = /\.(jpe?g|png|webp)$/i.test(file.name) ? file.name : 'photo.jpg';
+    return { blob: dataUrlToBlobHelper(saverDataUrl), fileName: extSafe };
+  }
+
+  const standardDataUrl = await fileToCompressedDataUrl(file, 1280, 0.86);
+  const extSafe = /\.(jpe?g|png|webp)$/i.test(file.name) ? file.name : 'photo.jpg';
+  return { blob: dataUrlToBlobHelper(standardDataUrl), fileName: extSafe };
+}
+
+export interface UploadedChatMediaResult {
+  uploadId: string;
+  msgType: 'image' | 'video' | 'audio' | 'file';
+  mimeType: string;
+  fileName: string;
+  sizeBytes: number;
+  url: string;
+}
+
+export async function uploadChatMediaWithProgress(
+  blob: Blob,
+  options: {
+    kind: 'image' | 'video' | 'audio' | 'file';
+    fileName: string;
+    onProgress?: (percent: number) => void;
+    signal?: AbortSignal;
+  }
+): Promise<UploadedChatMediaResult> {
+  if (isNativeApkOrigin() && !apkConfigLoaded) {
+    await initApiConfig();
+  }
+  const activeToken = getAuthToken();
+  const mimeHint = blob.type || 'application/octet-stream';
+  const qs = new URLSearchParams({
+    kind: options.kind,
+    name: options.fileName || 'media',
+    mime: mimeHint,
+  });
+  const targetUrl = resolveApiUrl(`/api/uploads/chat-media?${qs.toString()}`);
+
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', targetUrl, true);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.setRequestHeader('X-Requested-With', 'EasyCallClient');
+    if (activeToken) {
+      xhr.setRequestHeader('Authorization', `Bearer ${activeToken}`);
+    }
+
+    const abortHandler = () => {
+      xhr.abort();
+      reject(new Error('Upload cancelled.'));
+    };
+    if (options.signal) {
+      if (options.signal.aborted) {
+        reject(new Error('Upload cancelled.'));
+        return;
+      }
+      options.signal.addEventListener('abort', abortHandler, { once: true });
+    }
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && ev.total > 0) {
+        const pct = Math.min(99, Math.max(1, Math.round((ev.loaded / ev.total) * 100)));
+        options.onProgress?.(pct);
+      }
+    };
+
+    xhr.onerror = () => {
+      options.signal?.removeEventListener('abort', abortHandler);
+      reject(new Error('Network error while uploading file. Check your connection and retry.'));
+    };
+
+    xhr.onload = () => {
+      options.signal?.removeEventListener('abort', abortHandler);
+      let parsed: Record<string, unknown> = {};
+      try {
+        parsed = JSON.parse(xhr.responseText || '{}') as Record<string, unknown>;
+      } catch {
+        // Ignore parse error
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        options.onProgress?.(100);
+        const result = parsed as unknown as UploadedChatMediaResult;
+        void recordClientDataUsage(result.sizeBytes || blob.size, 'media_upload');
+        resolve(result);
+      } else {
+        const msg =
+          typeof parsed.error === 'string'
+            ? parsed.error
+            : `Upload failed (${xhr.status})`;
+        reject(new Error(msg));
+      }
+    };
+
+    xhr.send(blob);
+  });
+}
+
+export async function downloadMediaWithProgress(
+  rawUrl: string,
+  fileName: string,
+  onProgress?: (percent: number) => void
+): Promise<void> {
+  if (isNativeApkOrigin() && !apkConfigLoaded) {
+    await initApiConfig();
+  }
+  const activeToken = getAuthToken();
+  const sep = rawUrl.includes('?') ? '&' : '?';
+  const urlWithDownload = resolveApiUrl(
+    `${rawUrl}${sep}download=1&name=${encodeURIComponent(fileName || 'download')}`
+  );
+  const headers = new Headers();
+  headers.set('X-Requested-With', 'EasyCallClient');
+  if (activeToken) {
+    headers.set('Authorization', `Bearer ${activeToken}`);
+  }
+
+  const res = await fetch(urlWithDownload, {
+    credentials: 'include',
+    headers,
+  });
+  if (!res.ok) {
+    throw new Error(`Unable to download file (${res.status}).`);
+  }
+
+  const total = Number(res.headers.get('content-length') || 0);
+  const reader = res.body?.getReader();
+  const chunks: Uint8Array[] = [];
+  let loaded = 0;
+
+  if (reader) {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        loaded += value.byteLength;
+        if (total > 0) {
+          onProgress?.(Math.min(100, Math.round((loaded / total) * 100)));
+        }
+      }
+    }
+  } else {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    chunks.push(buf);
+    loaded = buf.byteLength;
+    onProgress?.(100);
+  }
+
+  onProgress?.(100);
+  const blobParts = chunks.map((c) => new Uint8Array(c));
+  const blob = new Blob(blobParts, {
+    type: res.headers.get('content-type') || 'application/octet-stream',
+  });
+  void recordClientDataUsage(blob.size || loaded, 'media_download');
+  const blobUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = blobUrl;
+  a.download = fileName || 'easycall-file';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+}
+
+

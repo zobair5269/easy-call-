@@ -423,6 +423,7 @@ export async function compileDirectAndroidApk(
       `package ${cfg.applicationId};
 
 import android.app.AlarmManager;
+import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -471,6 +472,12 @@ public class EasyCallService extends Service {
 
     private static final String CHANNEL_BG = "easycall_bg_sync";
     private static final String CHANNEL_MSG = "easycall_messages";
+    private static final String CHANNEL_MSG_ALERTS = "easycall_msg_alerts_v2";
+    private static final String CHANNEL_GROUP_ALERTS = "easycall_group_alerts_v1";
+    private static final String CHANNEL_SECURITY_ALERTS = "easycall_security_alerts_v1";
+    private static final String CHANNEL_ACCOUNT_ALERTS = "easycall_account_alerts_v1";
+    private static final String CHANNEL_MISSED_CALLS = "easycall_missed_calls_v2";
+    private static final String CHANNEL_SILENT_ALERTS = "easycall_silent_alerts_v1";
     private static final String CHANNEL_CALL = "easycall_incoming_calls_v3";
     private static final String TELECOM_ACCOUNT_ID = "easycall_self_managed";
     private static final int FG_NOTIF_ID = 101;
@@ -485,6 +492,7 @@ public class EasyCallService extends Service {
     private static volatile String activeRingingCallId = null;
     private static volatile String presentedCallId = null;
     private static final Set<String> handledCallIds = Collections.synchronizedSet(new LinkedHashSet<String>());
+    private static final Set<String> handledNotifKeys = Collections.synchronizedSet(new LinkedHashSet<String>());
 
     private volatile boolean running = false;
     private volatile HttpURLConnection activeConn = null;
@@ -508,6 +516,32 @@ public class EasyCallService extends Service {
         synchronized (handledCallIds) {
             return handledCallIds.contains(callId.trim());
         }
+    }
+
+    private static boolean markNotifKeyIfNew(String key) {
+        if (key == null || key.trim().isEmpty()) return true;
+        String k = key.trim();
+        synchronized (handledNotifKeys) {
+            if (handledNotifKeys.contains(k)) return false;
+            handledNotifKeys.add(k);
+            while (handledNotifKeys.size() > 200) {
+                String oldest = handledNotifKeys.iterator().next();
+                handledNotifKeys.remove(oldest);
+            }
+            return true;
+        }
+    }
+
+    private JSONObject readNotificationPrefs() {
+        try {
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            String raw = prefs.getString("notifPrefsJson", "");
+            if (raw != null && !raw.trim().isEmpty()) {
+                return new JSONObject(raw);
+            }
+        } catch (Throwable ignored) {
+        }
+        return new JSONObject();
     }
 
     @Override
@@ -694,6 +728,37 @@ public class EasyCallService extends Service {
         msg.enableVibration(true);
         nm.createNotificationChannel(msg);
 
+        NotificationChannel msgAlerts = new NotificationChannel(CHANNEL_MSG_ALERTS, "Direct Messages & Voice Notes", NotificationManager.IMPORTANCE_HIGH);
+        msgAlerts.enableVibration(true);
+        msgAlerts.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
+        nm.createNotificationChannel(msgAlerts);
+
+        NotificationChannel groupAlerts = new NotificationChannel(CHANNEL_GROUP_ALERTS, "Group Messages & Mentions", NotificationManager.IMPORTANCE_HIGH);
+        groupAlerts.enableVibration(true);
+        groupAlerts.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
+        nm.createNotificationChannel(groupAlerts);
+
+        NotificationChannel securityAlerts = new NotificationChannel(CHANNEL_SECURITY_ALERTS, "Security & Family Guard Alerts", NotificationManager.IMPORTANCE_HIGH);
+        securityAlerts.enableVibration(true);
+        securityAlerts.enableLights(true);
+        securityAlerts.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
+        nm.createNotificationChannel(securityAlerts);
+
+        NotificationChannel accountAlerts = new NotificationChannel(CHANNEL_ACCOUNT_ALERTS, "Contacts, Stories & Account Updates", NotificationManager.IMPORTANCE_DEFAULT);
+        accountAlerts.enableVibration(true);
+        nm.createNotificationChannel(accountAlerts);
+
+        NotificationChannel missedCallAlerts = new NotificationChannel(CHANNEL_MISSED_CALLS, "Missed Calls", NotificationManager.IMPORTANCE_HIGH);
+        missedCallAlerts.enableVibration(true);
+        missedCallAlerts.enableLights(true);
+        missedCallAlerts.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+        nm.createNotificationChannel(missedCallAlerts);
+
+        NotificationChannel silentAlerts = new NotificationChannel(CHANNEL_SILENT_ALERTS, "Silent Notifications", NotificationManager.IMPORTANCE_LOW);
+        silentAlerts.setSound(null, null);
+        silentAlerts.enableVibration(false);
+        nm.createNotificationChannel(silentAlerts);
+
         NotificationChannel call = new NotificationChannel(CHANNEL_CALL, "Incoming Calls (Full Screen)", NotificationManager.IMPORTANCE_HIGH);
         call.setSound(null, null);
         call.enableLights(true);
@@ -778,6 +843,30 @@ public class EasyCallService extends Service {
         }
     }
 
+    private boolean isDeviceLockedOrScreenOff() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                boolean interactive = Build.VERSION.SDK_INT >= 20 ? pm.isInteractive() : pm.isScreenOn();
+                if (!interactive) return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+            if (km != null) {
+                if (Build.VERSION.SDK_INT >= 22 && km.isDeviceLocked()) {
+                    return true;
+                }
+                if (km.isKeyguardLocked()) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
     private void handleSseEvent(String json) {
         try {
             JSONObject obj = new JSONObject(json);
@@ -785,13 +874,20 @@ public class EasyCallService extends Service {
             if ("call:incoming".equals(type)) {
                 String callId = obj.optString("callId", "");
                 String callType = obj.optString("callType", "audio");
+                String callPrivacy = obj.optString("callNotificationPrivacy", "full");
                 JSONObject caller = obj.optJSONObject("caller");
                 String callerName = caller != null ? caller.optString("displayName", "") : "";
                 String callerPhone = caller != null ? caller.optString("phoneE164", "") : "";
-                if (callerName.isEmpty()) {
+                if ("hide_caller".equals(callPrivacy)) {
+                    callerName = "Incoming Call";
+                    callerPhone = "";
+                } else if ("minimal".equals(callPrivacy)) {
+                    if (callerName.isEmpty()) callerName = "Incoming Call";
+                    callerPhone = "";
+                } else if (callerName.isEmpty()) {
                     callerName = !callerPhone.isEmpty() ? callerPhone : "Incoming Call";
                 }
-                if (!isAppForeground && !callId.isEmpty() && !callId.equals(activeRingingCallId) && !isCallHandled(callId)) {
+                if ((!isAppForeground || isDeviceLockedOrScreenOff()) && !callId.isEmpty() && !callId.equals(activeRingingCallId) && !isCallHandled(callId)) {
                     showIncomingCallAlert(callId, callerName, callerPhone, "video".equals(callType));
                 }
             } else if ("call:ended".equals(type) || "call:rejected".equals(type)) {
@@ -807,25 +903,101 @@ public class EasyCallService extends Service {
                 IncomingCallActivity.dismissIfCallMatches(callId);
                 EasyCallConnectionService.setTelecomCallActive(callId);
             } else if ("chat:message".equals(type)) {
-                if (!isAppForeground) {
-                    String senderName = obj.optString("senderName", "EASY CALL");
-                    JSONObject msg = obj.optJSONObject("message");
-                    String body = msg != null ? msg.optString("body", "") : "";
-                    if (body.isEmpty()) {
-                        body = "Sent a photo";
+                if (!isAppForeground || isDeviceLockedOrScreenOff()) {
+                    if (obj.optBoolean("isMutedByRecipient", false)) {
+                        return;
                     }
-                    showMessageNotification(senderName, body);
+                    String dedupKey = obj.optString("dedupKey", "");
+                    if (!markNotifKeyIfNew(dedupKey)) {
+                        return;
+                    }
+                    JSONObject nPrefs = readNotificationPrefs();
+                    String notifCat = obj.optString("notificationCategory", "messages");
+                    boolean isGroup = "groups".equals(notifCat);
+                    if (isGroup && !nPrefs.optBoolean("groupsEnabled", true)) {
+                        return;
+                    }
+                    if (!isGroup && !nPrefs.optBoolean("messagesEnabled", true)) {
+                        return;
+                    }
+                    String soundPreset = isGroup
+                        ? nPrefs.optString("groupSound", "default")
+                        : nPrefs.optString("messageSound", "default");
+                    boolean vibrate = isGroup
+                        ? nPrefs.optBoolean("groupVibration", true)
+                        : nPrefs.optBoolean("messageVibration", true);
+                    String channelId = "silent".equals(soundPreset)
+                        ? CHANNEL_SILENT_ALERTS
+                        : (isGroup ? CHANNEL_GROUP_ALERTS : CHANNEL_MSG_ALERTS);
+
+                    String title = obj.optString("notificationTitle", "");
+                    if (title.isEmpty()) {
+                        title = obj.optString("senderName", "EASY CALL");
+                    }
+                    String body = obj.optString("notificationBody", "");
+                    if (body.isEmpty()) {
+                        JSONObject msg = obj.optJSONObject("message");
+                        body = msg != null ? msg.optString("body", "") : "";
+                        if (body.isEmpty()) body = "New message";
+                    }
+                    boolean suppressPreview = obj.optBoolean("suppressPreview", false);
+                    String targetType = obj.optString("openTargetType", isGroup ? "group" : "chat");
+                    String targetId = obj.optString("openTargetId", "");
+                    showCategorizedNotification(channelId, title, body, suppressPreview, vibrate, targetType, targetId, "");
                 }
-            } else if ("friend_request:new".equals(type)) {
-                if (!isAppForeground) {
-                    JSONObject fromUser = obj.optJSONObject("fromUser");
-                    String name = fromUser != null ? fromUser.optString("displayName", "Someone") : "Someone";
-                    showMessageNotification("New Connection", name + " wants to connect on EASY CALL");
-                }
-            } else if ("story:new".equals(type)) {
-                if (!isAppForeground) {
-                    String authorName = obj.optString("authorName", "A friend");
-                    showMessageNotification("New Story", authorName + " posted a new story.");
+            } else if ("notification:new".equals(type)) {
+                if (!isAppForeground || isDeviceLockedOrScreenOff()) {
+                    String dedupKey = obj.optString("dedupKey", "");
+                    if (!markNotifKeyIfNew(dedupKey)) {
+                        return;
+                    }
+                    JSONObject n = obj.optJSONObject("notification");
+                    if (n == null) return;
+                    String category = n.optString("category", "account");
+                    JSONObject meta = n.optJSONObject("meta");
+                    JSONObject nPrefs = readNotificationPrefs();
+                    if (("messages".equals(category) || "voice_messages".equals(category)) && !nPrefs.optBoolean("messagesEnabled", true)) {
+                        return;
+                    }
+                    if ("groups".equals(category) && !nPrefs.optBoolean("groupsEnabled", true)) {
+                        return;
+                    }
+                    if ("missed_calls".equals(category) && !nPrefs.optBoolean("missedCallNotifications", true)) {
+                        return;
+                    }
+                    if ("family_guard".equals(category) && !nPrefs.optBoolean("familySecurityAlerts", true)) {
+                        return;
+                    }
+                    boolean isSuspicious = meta != null && meta.optBoolean("suspicious", false);
+                    if ("security".equals(category) && !isSuspicious && !nPrefs.optBoolean("accountSecurityAlerts", true)) {
+                        return;
+                    }
+
+                    String title = n.optString("title", "EASY CALL");
+                    String body = n.optString("body", "");
+                    String notifId = n.optString("id", "");
+                    String targetType = obj.optString("openTargetType", n.optString("targetType", "notifications"));
+                    String targetId = obj.optString("openTargetId", n.optString("targetId", ""));
+                    boolean suppressPreview = meta != null && meta.optBoolean("suppressPreview", false);
+
+                    String channelId = CHANNEL_ACCOUNT_ALERTS;
+                    boolean vibrate = true;
+                    if ("messages".equals(category) || "voice_messages".equals(category)) {
+                        String sound = nPrefs.optString("messageSound", "default");
+                        vibrate = nPrefs.optBoolean("messageVibration", true);
+                        channelId = "silent".equals(sound) ? CHANNEL_SILENT_ALERTS : CHANNEL_MSG_ALERTS;
+                    } else if ("groups".equals(category)) {
+                        String sound = nPrefs.optString("groupSound", "default");
+                        vibrate = nPrefs.optBoolean("groupVibration", true);
+                        channelId = "silent".equals(sound) ? CHANNEL_SILENT_ALERTS : CHANNEL_GROUP_ALERTS;
+                    } else if ("security".equals(category) || "family_guard".equals(category)) {
+                        channelId = CHANNEL_SECURITY_ALERTS;
+                        suppressPreview = true;
+                    } else if ("missed_calls".equals(category)) {
+                        vibrate = nPrefs.optBoolean("callVibration", true);
+                        channelId = CHANNEL_MISSED_CALLS;
+                    }
+                    showCategorizedNotification(channelId, title, body, suppressPreview, vibrate, targetType, targetId, notifId);
                 }
             }
         } catch (Throwable ignored) {
@@ -990,28 +1162,58 @@ public class EasyCallService extends Service {
         }
     }
 
-    private void showMessageNotification(String title, String text) {
+    private void showCategorizedNotification(
+        String channelId,
+        String title,
+        String text,
+        boolean maskLockscreen,
+        boolean vibrate,
+        String targetType,
+        String targetId,
+        String notificationId
+    ) {
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm == null) return;
 
+        msgNotifSeq = msgNotifSeq >= 399 ? 300 : msgNotifSeq + 1;
         int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
         Intent openIntent = new Intent(this, MainActivity.class);
-        openIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        PendingIntent openPi = PendingIntent.getActivity(this, 31, openIntent, piFlags);
+        openIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        if (targetType != null && !targetType.isEmpty()) {
+            openIntent.putExtra("openTargetType", targetType);
+        }
+        if (targetId != null && !targetId.isEmpty()) {
+            openIntent.putExtra("openTargetId", targetId);
+        }
+        if (notificationId != null && !notificationId.isEmpty()) {
+            openIntent.putExtra("openNotificationId", notificationId);
+        }
+        PendingIntent openPi = PendingIntent.getActivity(this, msgNotifSeq, openIntent, piFlags);
 
+        String resolvedChannel = (channelId != null && !channelId.isEmpty()) ? channelId : CHANNEL_MSG;
         Notification.Builder nb = Build.VERSION.SDK_INT >= 26
-            ? new Notification.Builder(this, CHANNEL_MSG)
+            ? new Notification.Builder(this, resolvedChannel)
             : new Notification.Builder(this);
 
         nb.setSmallIcon(R.mipmap.ic_launcher)
           .setContentTitle(title)
           .setContentText(text)
-          .setPriority(Notification.PRIORITY_HIGH)
-          .setDefaults(Notification.DEFAULT_ALL)
+          .setVisibility(maskLockscreen ? Notification.VISIBILITY_PRIVATE : Notification.VISIBILITY_PUBLIC)
+          .setColor(0xFF0F766E)
           .setAutoCancel(true)
           .setContentIntent(openPi);
 
-        msgNotifSeq = msgNotifSeq >= 399 ? 300 : msgNotifSeq + 1;
+        if (CHANNEL_SILENT_ALERTS.equals(resolvedChannel)) {
+            nb.setPriority(Notification.PRIORITY_LOW);
+        } else {
+            nb.setPriority(Notification.PRIORITY_HIGH);
+            if (!vibrate && Build.VERSION.SDK_INT < 26) {
+                nb.setDefaults(Notification.DEFAULT_SOUND | Notification.DEFAULT_LIGHTS);
+            } else if (vibrate && Build.VERSION.SDK_INT < 26) {
+                nb.setDefaults(Notification.DEFAULT_ALL);
+            }
+        }
+
         nm.notify(msgNotifSeq, nb.build());
     }
 
@@ -1089,17 +1291,24 @@ public class EasyCallService extends Service {
                 }
             }
 
-            synchronized (RING_LOCK) {
-                if (ringGeneration != expectedGen) return;
-                Vibrator vib = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
-                if (vib != null && vib.hasVibrator()) {
-                    long[] pattern = new long[]{0, 600, 800};
-                    if (Build.VERSION.SDK_INT >= 26) {
-                        vib.vibrate(VibrationEffect.createWaveform(pattern, 0));
-                    } else {
-                        vib.vibrate(pattern, 0);
+            boolean shouldVibrate = true;
+            try {
+                shouldVibrate = readNotificationPrefs().optBoolean("callVibration", true);
+            } catch (Throwable ignored) {
+            }
+            if (shouldVibrate) {
+                synchronized (RING_LOCK) {
+                    if (ringGeneration != expectedGen) return;
+                    Vibrator vib = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+                    if (vib != null && vib.hasVibrator()) {
+                        long[] pattern = new long[]{0, 600, 800};
+                        if (Build.VERSION.SDK_INT >= 26) {
+                            vib.vibrate(VibrationEffect.createWaveform(pattern, 0));
+                        } else {
+                            vib.vibrate(pattern, 0);
+                        }
+                        activeVibrator = vib;
                     }
-                    activeVibrator = vib;
                 }
             }
 
@@ -1180,7 +1389,8 @@ public class EasyCallService extends Service {
                     String serverUrl = prefs.getString("serverUrl", "").replaceAll("/+$", "");
                     String token = prefs.getString("authToken", "");
                     if (serverUrl.isEmpty() || token.isEmpty()) return;
-                    URL url = new URL(serverUrl + "/api/calls/" + callId + "/decline");
+                    String encodedCallId = java.net.URLEncoder.encode(callId, "UTF-8").replace("+", "%20");
+                    URL url = new URL(serverUrl + "/api/calls/" + encodedCallId + "/decline");
                     HttpURLConnection conn = (HttpURLConnection) url.openConnection();
                     conn.setRequestMethod("POST");
                     conn.setRequestProperty("Authorization", "Bearer " + token);
@@ -1788,6 +1998,7 @@ public class MainActivity extends Activity {
     private static final int FILE_CHOOSER_CODE = 1002;
 
     private static volatile String pendingAutoAcceptCallId = "";
+    private static volatile String pendingNotificationTargetJson = "";
 
     private WebView webView;
     private ValueCallback<Uri[]> filePathCallback;
@@ -1807,6 +2018,7 @@ public class MainActivity extends Activity {
                 | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
         );
         handleCallLaunchIntent(getIntent());
+        handleNotificationLaunchIntent(getIntent());
 
         try {
             final FrameLayout root = new FrameLayout(this);
@@ -1881,9 +2093,7 @@ public class MainActivity extends Activity {
                     String originHost = origin != null && origin.getHost() != null ? origin.getHost() : "";
                     final boolean allowed =
                         APP_HOST.equalsIgnoreCase(originHost) ||
-                        (!SERVER_HOST.isEmpty() && originHost.equalsIgnoreCase(SERVER_HOST)) ||
-                        originHost.endsWith(".onrender.com") ||
-                        originHost.endsWith(".run.app");
+                        (!SERVER_HOST.isEmpty() && originHost.equalsIgnoreCase(SERVER_HOST));
 
                     runOnUiThread(new Runnable() {
                         @Override
@@ -2038,8 +2248,36 @@ public class MainActivity extends Activity {
         super.onNewIntent(intent);
         setIntent(intent);
         handleCallLaunchIntent(intent);
+        handleNotificationLaunchIntent(intent);
         if (webView != null) {
             webView.evaluateJavascript("window.dispatchEvent(new Event('easycall:resume'))", null);
+        }
+    }
+
+    private void handleNotificationLaunchIntent(Intent intent) {
+        if (intent == null) return;
+        try {
+            String targetType = intent.getStringExtra("openTargetType");
+            String targetId = intent.getStringExtra("openTargetId");
+            String notificationId = intent.getStringExtra("openNotificationId");
+            if ((targetType != null && !targetType.trim().isEmpty()) || (notificationId != null && !notificationId.trim().isEmpty())) {
+                org.json.JSONObject obj = new org.json.JSONObject();
+                obj.put("targetType", targetType != null ? targetType.trim() : "notifications");
+                obj.put("targetId", targetId != null ? targetId.trim() : "");
+                obj.put("notificationId", notificationId != null ? notificationId.trim() : "");
+                pendingNotificationTargetJson = obj.toString();
+                intent.removeExtra("openTargetType");
+                intent.removeExtra("openTargetId");
+                intent.removeExtra("openNotificationId");
+                if (webView != null) {
+                    final String json = pendingNotificationTargetJson;
+                    webView.evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('easycall:notification-open', { detail: " + json + " }))",
+                        null
+                    );
+                }
+            }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -2060,11 +2298,16 @@ public class MainActivity extends Activity {
             } catch (Throwable ignored) {
             }
             if (webView != null) {
-                final String safeId = pendingAutoAcceptCallId.replace("'", "");
-                webView.evaluateJavascript(
-                    "window.dispatchEvent(new CustomEvent('easycall:native-action', { detail: { action: 'accept', callId: '" + safeId + "' } }))",
-                    null
-                );
+                try {
+                    org.json.JSONObject detail = new org.json.JSONObject();
+                    detail.put("action", "accept");
+                    detail.put("callId", pendingAutoAcceptCallId);
+                    webView.evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('easycall:native-action', { detail: " + detail.toString() + " }))",
+                        null
+                    );
+                } catch (Throwable ignored) {
+                }
             }
         }
     }
@@ -2121,6 +2364,22 @@ public class MainActivity extends Activity {
         public String consumePendingAcceptCallId() {
             String val = pendingAutoAcceptCallId;
             pendingAutoAcceptCallId = "";
+            return val != null ? val : "";
+        }
+
+        @JavascriptInterface
+        public void setNotificationPrefsJson(final String json) {
+            try {
+                SharedPreferences prefs = getSharedPreferences(EasyCallService.PREFS_NAME, MODE_PRIVATE);
+                prefs.edit().putString("notifPrefsJson", json != null ? json : "").commit();
+            } catch (Throwable ignored) {
+            }
+        }
+
+        @JavascriptInterface
+        public String consumePendingNotificationTarget() {
+            String val = pendingNotificationTargetJson;
+            pendingNotificationTargetJson = "";
             return val != null ? val : "";
         }
 
@@ -2574,6 +2833,20 @@ public class MainActivity extends Activity {
                 requestPermissions(needed.toArray(new String[0]), PERMISSION_REQUEST_CODE);
             }
         } catch (Throwable ignored) {
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == PERMISSION_REQUEST_CODE && webView != null) {
+            try {
+                webView.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('easycall:permissions-updated'))",
+                    null
+                );
+            } catch (Throwable ignored) {
+            }
         }
     }
 

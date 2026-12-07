@@ -13,6 +13,8 @@ interface EasyCallNativeApi {
   setSpeakerphone?: (speakerOn: boolean) => void;
   setRingtone?: (ringtoneId: string) => void;
   consumePendingAcceptCallId?: () => string;
+  setNotificationPrefsJson?: (json: string) => void;
+  consumePendingNotificationTarget?: () => string;
   getCallDisplayStatusJson?: () => string;
   openCallDisplayPermissions?: () => void;
   openCallDisplayPermission?: (kind: string) => void;
@@ -139,6 +141,39 @@ export function consumeNativePendingAcceptCallId(): string {
     return window.EasyCallNative?.consumePendingAcceptCallId?.() || '';
   } catch {
     return '';
+  }
+}
+
+export interface PendingNativeNotificationTarget {
+  targetType: string;
+  targetId?: string;
+  notificationId?: string;
+}
+
+export function syncNativeNotificationPrefs(prefs: Record<string, unknown>): void {
+  try {
+    window.EasyCallNative?.setNotificationPrefsJson?.(JSON.stringify(prefs));
+  } catch {
+    // Ignore when running outside APK
+  }
+}
+
+export function consumeNativePendingNotificationTarget(): PendingNativeNotificationTarget | null {
+  try {
+    const raw = window.EasyCallNative?.consumePendingNotificationTarget?.();
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PendingNativeNotificationTarget>;
+    if (parsed && typeof parsed.targetType === 'string' && parsed.targetType) {
+      return {
+        targetType: parsed.targetType,
+        targetId: typeof parsed.targetId === 'string' ? parsed.targetId : undefined,
+        notificationId:
+          typeof parsed.notificationId === 'string' ? parsed.notificationId : undefined,
+      };
+    }
+    return null;
+  } catch {
+    return null;
   }
 }
 

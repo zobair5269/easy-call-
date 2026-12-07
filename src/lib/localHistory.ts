@@ -394,6 +394,23 @@ export function removePeerFromLocalHistory(phoneE164: string, peerId: string): v
   });
 }
 
+export function removeHiddenChatFromLocalHistory(phoneE164: string, peerId: string): void {
+  if (!phoneE164 || !peerId) return;
+  const snap = loadLocalHistory(phoneE164);
+  const nextFeed = snap.homeFeed.filter((item) => item.peer.id !== peerId);
+  const nextThreads: Record<string, StoredThread> = {};
+  for (const [key, thread] of Object.entries(snap.threads)) {
+    if (thread?.peerId === peerId || key === peerId) continue;
+    nextThreads[key] = thread;
+  }
+  saveLocalHistory({
+    ...snap,
+    homeFeed: nextFeed,
+    threads: nextThreads,
+    updatedAt: Date.now(),
+  });
+}
+
 export function mergeCalls(server: CallRecordItem[], local: CallRecordItem[]): CallRecordItem[] {
   const seenIds = new Set<string>();
   const seenKeys = new Set<string>();
@@ -430,8 +447,11 @@ export function mergeHomeFeed(server: HomeFeedItem[], local: HomeFeedItem[]): Ho
       byKey.set(key, {
         ...s,
         lastCall: s.lastCall || prev.lastCall || null,
-        lastMessage: s.lastMessage || prev.lastMessage || null,
+        lastMessage: s.lastMessage ?? prev.lastMessage ?? null,
         lastActivityAt: Math.max(Number(s.lastActivityAt) || 0, Number(prev.lastActivityAt) || 0),
+        pinned: s.pinned ?? prev.pinned,
+        archived: s.archived ?? prev.archived,
+        muted: s.muted ?? prev.muted,
       });
     }
   }
@@ -441,23 +461,30 @@ export function mergeHomeFeed(server: HomeFeedItem[], local: HomeFeedItem[]): Ho
 }
 
 export function mergeThreadMessages(server: ChatMessage[], local: ChatMessage[]): ChatMessage[] {
-  const byId = new Set<string>();
-  const byStamp = new Set<string>();
-  const merged: ChatMessage[] = [];
+  const map = new Map<string, ChatMessage>();
+  const stampKeys = new Set<string>();
 
-  for (const m of server) {
-    byId.add(m.id);
-    byStamp.add(`${m.createdAt}:${m.body}`);
-    merged.push(m);
-  }
   for (const m of local) {
-    if (byId.has(m.id) || byStamp.has(`${m.createdAt}:${m.body}`)) continue;
-    byId.add(m.id);
-    byStamp.add(`${m.createdAt}:${m.body}`);
-    merged.push(m);
+    map.set(m.id, m);
+    if (m.clientMsgId) stampKeys.add(`c:${m.clientMsgId}`);
+    stampKeys.add(`${m.createdAt}:${m.senderId}:${m.body}`);
   }
+  for (const m of server) {
+    if (m.clientMsgId) {
+      for (const [existingId, existing] of map.entries()) {
+        if (existing.clientMsgId === m.clientMsgId && existingId !== m.id) {
+          map.delete(existingId);
+        }
+      }
+      stampKeys.add(`c:${m.clientMsgId}`);
+    }
+    const existing = map.get(m.id);
+    map.set(m.id, existing ? { ...existing, ...m } : m);
+    stampKeys.add(`${m.createdAt}:${m.senderId}:${m.body}`);
+  }
+  const merged = Array.from(map.values());
   merged.sort((a, b) => Number(a.createdAt) - Number(b.createdAt));
-  return merged.slice(-200);
+  return merged.slice(-250);
 }
 
 export function getLocalMessagesForPeer(

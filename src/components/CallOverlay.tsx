@@ -147,8 +147,14 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             ? t('reconnecting')
             : formatDuration(durationSec);
 
+  const isIncomingRinging = session.direction === 'incoming' && session.phase === 'ringing';
+  const isOutgoingPending =
+    session.direction === 'outgoing' &&
+    (session.phase === 'calling' || session.phase === 'ringing' || session.phase === 'connecting');
+  const showActiveVideoBackdrop = isVideo && (showRelayVideo || showWebRtcVideo);
+
   return (
-    <div className="fixed inset-0 z-50 flex flex-col justify-between bg-slate-950 text-white">
+    <div className="fixed inset-0 z-50 flex flex-col justify-between bg-[#091324] text-white overflow-hidden">
       <audio
         ref={remoteAudioRef}
         autoPlay
@@ -189,92 +195,163 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
       ) : null}
 
       {/* Contrast Scrim */}
-      <div className="absolute inset-0 bg-gradient-to-b from-slate-950/80 via-slate-950/35 to-slate-950/90 pointer-events-none" />
+      <div
+        className={`absolute inset-0 pointer-events-none ${
+          hasRemoteVideo && session.phase === 'connected'
+            ? 'bg-gradient-to-b from-black/65 via-transparent to-black/75'
+            : 'bg-gradient-to-b from-[#0A1931]/90 via-[#091324]/80 to-[#060D1A]/95'
+        }`}
+      />
 
-      {/* Top Status & Peer Info */}
-      <div className="relative z-10 flex flex-col items-center pt-10 px-6 text-center">
-        <div className="flex items-center gap-2 text-xs font-medium text-teal-300">
-          <Wifi className="h-4 w-4" />
-          <span>{session.phase === 'connected' ? t('connected') : statusLabel}</span>
-          {dataSaver && (
-            <>
-              <span aria-hidden="true">·</span>
-              <span>{t('dataSaverActive')}</span>
-            </>
+      {/* Top Bar & Local PiP for Active Video Call */}
+      {isVideo && session.phase === 'connected' && hasRemoteVideo ? (
+        <div className="relative z-10 flex items-start justify-between gap-4 pt-safe px-5 pt-4">
+          <div className="min-w-0 space-y-1">
+            <p className="font-display text-lg font-bold text-white truncate">
+              {session.peer.displayName}
+            </p>
+            <div className="flex items-center gap-2 text-xs text-sky-200">
+              <Wifi className="h-3.5 w-3.5 shrink-0" />
+              <span className="font-mono tabular-nums text-white">{statusLabel}</span>
+              {dataSaver && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>{t('dataSaverActive')}</span>
+                </>
+              )}
+            </div>
+          </div>
+
+          {localStream && !cameraOff && (
+            <div className="h-36 w-24 sm:h-44 sm:w-32 shrink-0 overflow-hidden rounded-2xl border border-white/25 bg-slate-900 shadow-2xl">
+              <video
+                ref={localVideoRef}
+                autoPlay
+                playsInline
+                muted
+                className="h-full w-full object-cover"
+              />
+            </div>
           )}
         </div>
+      ) : (
+        /* Centered Identity Header for Incoming / Outgoing / Active Voice Call */
+        <div className="relative z-10 flex flex-1 flex-col items-center justify-center px-6 text-center pt-safe">
+          <div className="flex items-center gap-1.5 text-xs font-medium text-sky-300">
+            <Wifi className="h-3.5 w-3.5" />
+            <span>
+              {isIncomingRinging
+                ? isVideo
+                  ? 'Incoming Video Call'
+                  : 'Incoming Voice Call'
+                : isOutgoingPending
+                  ? isVideo
+                    ? 'Video Call'
+                    : 'Voice Call'
+                  : session.phase === 'connected'
+                    ? t('connected')
+                    : statusLabel}
+            </span>
+            {dataSaver && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>{t('dataSaverActive')}</span>
+              </>
+            )}
+          </div>
 
-        <div className="mt-6 flex flex-col items-center gap-3">
-          {(!isVideo || session.phase !== 'connected' || !hasRemoteVideo) && (
+          <div className="mt-7 relative flex items-center justify-center">
+            {(isIncomingRinging || isOutgoingPending) && (
+              <>
+                <span
+                  aria-hidden="true"
+                  className="absolute h-36 w-36 rounded-full border border-sky-400/20"
+                />
+                <span
+                  aria-hidden="true"
+                  className="absolute h-28 w-28 rounded-full border border-sky-400/35"
+                />
+              </>
+            )}
             <Avatar src={session.peer.avatarUrl} name={session.peer.displayName} size="xl" />
-          )}
-          <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-white">
+          </div>
+
+          <h2 className="mt-6 font-display text-2xl sm:text-3xl font-bold tracking-tight text-white">
             {session.peer.displayName}
           </h2>
-          <p className="font-mono text-lg text-slate-200 tabular-nums">{statusLabel}</p>
+          {session.peer.phoneE164 && (
+            <p className="mt-1 font-mono text-xs text-slate-400 tabular-nums">
+              {session.peer.phoneE164}
+            </p>
+          )}
+
+          <p className="mt-3 font-mono text-lg font-medium text-sky-100 tabular-nums">
+            {statusLabel}
+          </p>
+
           {mediaError && (
-            <p className="mt-2 max-w-sm rounded-xl bg-amber-500/20 border border-amber-400/40 px-4 py-2 text-xs text-amber-100">
+            <p className="mt-3 max-w-sm rounded-2xl bg-amber-500/20 border border-amber-400/35 px-4 py-2 text-xs text-amber-100">
               {mediaError}
             </p>
           )}
-        </div>
-      </div>
 
-      {/* Local PiP Camera Preview */}
-      {isVideo && localStream && !cameraOff && (
-        <div className="relative z-10 self-end mx-6 my-4 h-40 w-28 sm:h-48 sm:w-36 overflow-hidden rounded-2xl border-2 border-white/25 bg-slate-900 shadow-2xl">
-          <video
-            ref={localVideoRef}
-            autoPlay
-            playsInline
-            muted
-            className="h-full w-full object-cover"
-          />
+          {/* Local PiP preview when outgoing/connecting video before remote stream arrives */}
+          {isVideo && localStream && !cameraOff && !showActiveVideoBackdrop && (
+            <div className="mt-6 h-32 w-24 overflow-hidden rounded-2xl border border-white/25 bg-slate-900 shadow-2xl">
+              <video
+                ref={localVideoRef}
+                autoPlay
+                playsInline
+                muted
+                className="h-full w-full object-cover"
+              />
+            </div>
+          )}
         </div>
       )}
 
       {/* Bottom Ergonomic Controls */}
-      <div className="relative z-10 pb-10 px-6">
-        {session.direction === 'incoming' && session.phase === 'ringing' ? (
-          <div className="mx-auto flex max-w-sm items-center justify-around gap-6">
+      <div className="relative z-10 pb-safe px-5 pb-8">
+        {isIncomingRinging ? (
+          <div className="mx-auto flex max-w-xs items-center justify-between gap-6 pb-2">
             <button
               type="button"
               onClick={onReject}
-              className="flex flex-col items-center gap-2"
+              className="flex flex-col items-center gap-2 group"
             >
-              <span className="flex h-16 w-16 items-center justify-center rounded-full bg-rose-600 text-white shadow-lg hover:bg-rose-700 transition-colors">
+              <span className="flex h-16 w-16 items-center justify-center rounded-full bg-rose-600 text-white shadow-xl group-active:scale-95 hover:bg-rose-700 transition-all">
                 <PhoneOff className="h-7 w-7" />
               </span>
-              <span className="text-sm font-semibold text-white">{t('reject')}</span>
+              <span className="text-xs font-semibold text-slate-200">{t('reject')}</span>
             </button>
 
             <button
               type="button"
               onClick={onAccept}
-              className="flex flex-col items-center gap-2"
+              className="flex flex-col items-center gap-2 group"
             >
-              <span className="flex h-16 w-16 items-center justify-center rounded-full bg-emerald-600 text-white shadow-lg hover:bg-emerald-700 transition-colors">
+              <span className="flex h-16 w-16 items-center justify-center rounded-full bg-emerald-500 text-white shadow-xl group-active:scale-95 hover:bg-emerald-600 transition-all">
                 <Phone className="h-7 w-7" />
               </span>
-              <span className="text-sm font-semibold text-white">{t('accept')}</span>
+              <span className="text-xs font-semibold text-slate-200">{t('accept')}</span>
             </button>
           </div>
         ) : (
-          <div className="mx-auto flex max-w-lg flex-col items-center gap-6">
-            <div className="flex flex-wrap items-center justify-center gap-4 sm:gap-6">
+          <div className="mx-auto max-w-md rounded-3xl bg-white/10 backdrop-blur-md border border-white/15 px-4 py-4 space-y-4">
+            <div className="flex items-center justify-around gap-2">
               <button
                 type="button"
                 onClick={onToggleMute}
-                className="flex flex-col items-center gap-1.5 min-w-[64px]"
+                className="flex flex-col items-center gap-1 min-w-[56px]"
               >
                 <span
-                  className={`flex h-14 w-14 items-center justify-center rounded-full transition-colors ${
+                  className={`flex h-12 w-12 items-center justify-center rounded-full transition-colors ${
                     muted ? 'bg-white text-slate-900' : 'bg-white/15 text-white hover:bg-white/25'
                   }`}
                 >
-                  {muted ? <MicOff className="h-6 w-6" /> : <Mic className="h-6 w-6" />}
+                  {muted ? <MicOff className="h-5 w-5" /> : <Mic className="h-5 w-5" />}
                 </span>
-                <span className="text-xs font-medium text-slate-200">
+                <span className="text-[11px] font-medium text-slate-200 whitespace-nowrap">
                   {muted ? t('unmute') : t('mute')}
                 </span>
               </button>
@@ -282,16 +359,18 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
               <button
                 type="button"
                 onClick={onToggleSpeaker}
-                className="flex flex-col items-center gap-1.5 min-w-[64px]"
+                className="flex flex-col items-center gap-1 min-w-[56px]"
               >
                 <span
-                  className={`flex h-14 w-14 items-center justify-center rounded-full transition-colors ${
+                  className={`flex h-12 w-12 items-center justify-center rounded-full transition-colors ${
                     !speakerOn ? 'bg-white text-slate-900' : 'bg-white/15 text-white hover:bg-white/25'
                   }`}
                 >
-                  {speakerOn ? <Volume2 className="h-6 w-6" /> : <VolumeX className="h-6 w-6" />}
+                  {speakerOn ? <Volume2 className="h-5 w-5" /> : <VolumeX className="h-5 w-5" />}
                 </span>
-                <span className="text-xs font-medium text-slate-200">{t('speaker')}</span>
+                <span className="text-[11px] font-medium text-slate-200 whitespace-nowrap">
+                  {t('speaker')}
+                </span>
               </button>
 
               {isVideo && (
@@ -299,18 +378,18 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                   <button
                     type="button"
                     onClick={onToggleCamera}
-                    className="flex flex-col items-center gap-1.5 min-w-[64px]"
+                    className="flex flex-col items-center gap-1 min-w-[56px]"
                   >
                     <span
-                      className={`flex h-14 w-14 items-center justify-center rounded-full transition-colors ${
+                      className={`flex h-12 w-12 items-center justify-center rounded-full transition-colors ${
                         cameraOff
                           ? 'bg-white text-slate-900'
                           : 'bg-white/15 text-white hover:bg-white/25'
                       }`}
                     >
-                      {cameraOff ? <CameraOff className="h-6 w-6" /> : <Camera className="h-6 w-6" />}
+                      {cameraOff ? <CameraOff className="h-5 w-5" /> : <Camera className="h-5 w-5" />}
                     </span>
-                    <span className="text-xs font-medium text-slate-200">
+                    <span className="text-[11px] font-medium text-slate-200 whitespace-nowrap">
                       {cameraOff ? t('cameraOn') : t('cameraOff')}
                     </span>
                   </button>
@@ -318,12 +397,14 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                   <button
                     type="button"
                     onClick={onFlipCamera}
-                    className="flex flex-col items-center gap-1.5 min-w-[64px]"
+                    className="flex flex-col items-center gap-1 min-w-[56px]"
                   >
-                    <span className="flex h-14 w-14 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25 transition-colors">
-                      <RefreshCw className="h-6 w-6" />
+                    <span className="flex h-12 w-12 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25 transition-colors">
+                      <RefreshCw className="h-5 w-5" />
                     </span>
-                    <span className="text-xs font-medium text-slate-200">{t('flipCamera')}</span>
+                    <span className="text-[11px] font-medium text-slate-200 whitespace-nowrap">
+                      {t('flipCamera')}
+                    </span>
                   </button>
                 </>
               )}
@@ -332,10 +413,10 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             <button
               type="button"
               onClick={onEnd}
-              className="flex min-h-[56px] min-w-[180px] items-center justify-center gap-2.5 rounded-full bg-rose-600 px-8 py-3.5 text-base font-semibold text-white shadow-xl hover:bg-rose-700 transition-colors"
+              className="flex min-h-[50px] w-full items-center justify-center gap-2 rounded-2xl bg-rose-600 px-6 text-sm font-semibold text-white shadow-lg hover:bg-rose-700 active:scale-[0.98] transition-all"
             >
-              <PhoneOff className="h-6 w-6" />
-              {t('endCall')}
+              <PhoneOff className="h-5 w-5" />
+              <span>{t('endCall')}</span>
             </button>
           </div>
         )}

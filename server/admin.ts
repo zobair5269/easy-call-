@@ -665,12 +665,37 @@ export function createAdminRouter(): Router {
 
   router.get('/android-builder/check-url', requireAdmin, async (req, res) => {
     const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim().replace(/\/+$/, '') : '';
-    if (!rawUrl || !/^https?:\/\/[^\s"'`]+$/i.test(rawUrl)) {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(rawUrl);
+    } catch {
       res.status(400).json({ reachable: false, status: 0, error: 'Invalid URL' });
       return;
     }
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      res.status(400).json({ reachable: false, status: 0, error: 'Invalid URL protocol' });
+      return;
+    }
+    const hostname = parsedUrl.hostname.toLowerCase();
+    const isBlockedInternalHost =
+      hostname === 'localhost' ||
+      hostname === '0.0.0.0' ||
+      hostname === '::1' ||
+      hostname === '[::1]' ||
+      hostname.endsWith('.local') ||
+      hostname.endsWith('.internal') ||
+      /^127\./.test(hostname) ||
+      /^10\./.test(hostname) ||
+      /^169\.254\./.test(hostname) ||
+      /^192\.168\./.test(hostname) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(hostname) ||
+      /^(fc|fd|fe80)/i.test(hostname.replace(/^\[|\]$/g, ''));
+    if (isBlockedInternalHost) {
+      res.status(400).json({ reachable: false, status: 0, error: 'Internal or private hosts cannot be probed.' });
+      return;
+    }
     try {
-      const resp = await fetch(`${rawUrl}/api/geo/detect`, {
+      const resp = await fetch(`${parsedUrl.origin}/api/geo/detect`, {
         method: 'GET',
         redirect: 'manual',
         signal: AbortSignal.timeout(5000),

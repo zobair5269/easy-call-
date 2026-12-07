@@ -120,13 +120,21 @@ export const ContactsPanel: React.FC<ContactsPanelProps> = ({
     setSyncing(true);
     setFeedback(null);
     try {
-      const res = await apiFetch<{ matches: PublicUser[]; storedPhonebookCount?: number }>(
-        '/api/contacts/match',
-        {
-          method: 'POST',
-          body: JSON.stringify({ contacts }),
-        }
-      );
+      const res = await apiFetch<{
+        matches: PublicUser[];
+        storedPhonebookCount?: number;
+        disabledByPreference?: boolean;
+      }>('/api/contacts/match', {
+        method: 'POST',
+        body: JSON.stringify({ contacts }),
+      });
+      if (res.disabledByPreference) {
+        setMatchedContacts([]);
+        setFeedback(
+          'Automatic contact sync is currently turned off in Settings > Security & Privacy.'
+        );
+        return;
+      }
       setMatchedContacts(res.matches);
       if (res.matches.length === 0) {
         setFeedback(

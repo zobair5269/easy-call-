@@ -30,7 +30,11 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type, Authorization, X-Requested-With, X-User-Token'
+        'Content-Type, Authorization, X-Requested-With, X-User-Token, X-Hidden-Chat-Unlock, Range'
+      );
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        'Content-Range, Content-Length, Accept-Ranges, X-EasyCall-Refreshed-Token, X-EasyCall-Session, X-EasyCall-Account'
       );
       if (req.method === 'OPTIONS') {
         res.status(204).end();

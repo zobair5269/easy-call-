@@ -6,10 +6,23 @@ import {
   getPublicUserView,
   type UserRow,
 } from './db.ts';
-import { resolveOrRestoreSessionUser } from './session.ts';
+import {
+  canCallTargetUser,
+  canEmitTypingIndicator,
+  getPrivacySettings,
+  resolveViewerVisibility,
+} from './privacy.ts';
+import {
+  createAppNotification,
+  getNotificationSettings,
+  registerNotificationRealtimeEmitter,
+} from './notifications.ts';
+import { isSessionIdRevoked, resolveOrRestoreSessionUser } from './session.ts';
 
 const userSockets = new Map<string, Set<WebSocket>>();
 const backgroundStreams = new Map<string, Set<ServerResponse>>();
+const socketSessionMeta = new WeakMap<WebSocket, { userId: string; sessionId: string }>();
+const streamSessionMeta = new WeakMap<ServerResponse, { userId: string; sessionId: string }>();
 const ringTimeouts = new Map<string, NodeJS.Timeout>();
 const deliveredCallIds = new Set<string>();
 
@@ -17,6 +30,36 @@ export function notifyCallerRinging(callId: string, callerId: string): void {
   if (deliveredCallIds.has(callId)) return;
   deliveredCallIds.add(callId);
   sendToUser(callerId, { type: 'call:ringing', callId });
+}
+
+function resolveSavedCallerLabel(
+  calleeId: string,
+  caller: { id?: string; display_name: string; phone_e164: string } | undefined
+): string {
+  if (!caller) return 'Someone';
+  if (caller.id) {
+    const syncRow = db
+      .prepare(
+        `SELECT saved_name FROM synced_contacts
+         WHERE owner_id = ? AND contact_user_id = ? AND saved_name != '' LIMIT 1`
+      )
+      .get(calleeId, caller.id) as { saved_name?: string } | undefined;
+    if (syncRow?.saved_name?.trim()) {
+      return syncRow.saved_name.trim();
+    }
+  }
+  if (caller.phone_e164) {
+    const phoneRow = db
+      .prepare(
+        `SELECT saved_name FROM saved_phonebook_contacts
+         WHERE owner_id = ? AND phone_e164 = ? AND saved_name != '' LIMIT 1`
+      )
+      .get(calleeId, caller.phone_e164) as { saved_name?: string } | undefined;
+    if (phoneRow?.saved_name?.trim()) {
+      return phoneRow.saved_name.trim();
+    }
+  }
+  return caller.display_name || caller.phone_e164 || 'Contact';
 }
 
 interface CallSignalCache {
@@ -40,13 +83,67 @@ const BG_EVENT_TYPES = new Set([
   'call:accepted',
   'calls:refresh',
   'chat:message',
+  'chat:status',
+  'chat:message_updated',
+  'chat:reaction',
+  'chat:preferences',
   'friend_request:new',
   'friend_request:accepted',
   'stories:refresh',
   'story:viewed',
   'story:reaction',
   'groups:refresh',
+  'group:updated',
+  'group:member_removed',
+  'group:invitation',
+  'notifications:refresh',
+  'notification:new',
+  'notifications:settings_updated',
+  'security:new_login',
+  'security:sessions_updated',
+  'family:updated',
+  'family:alert',
+  'privacy:updated',
+  'personalization:updated',
+  'storage:settings_updated',
+  'backup:updated',
 ]);
+
+registerNotificationRealtimeEmitter(sendToUser);
+
+function markPendingMessagesDeliveredForUser(userId: string): void {
+  try {
+    const rows = db
+      .prepare(
+        `SELECT id, sender_id FROM messages
+         WHERE receiver_id = ? AND group_id IS NULL AND status = 'sent' AND deleted_for_everyone_at IS NULL`
+      )
+      .all(userId) as Array<{ id: string; sender_id: string }>;
+    if (rows.length === 0) return;
+
+    db.prepare(
+      `UPDATE messages SET status = 'delivered'
+       WHERE receiver_id = ? AND group_id IS NULL AND status = 'sent' AND deleted_for_everyone_at IS NULL`
+    ).run(userId);
+
+    const bySender = new Map<string, string[]>();
+    for (const r of rows) {
+      const list = bySender.get(r.sender_id) || [];
+      list.push(r.id);
+      bySender.set(r.sender_id, list);
+    }
+    for (const [senderId, messageIds] of bySender.entries()) {
+      sendToUser(senderId, {
+        type: 'chat:status',
+        peerId: userId,
+        status: 'delivered',
+        messageIds,
+      });
+    }
+  } catch {
+    // Ignore transient DB errors during status delivery update
+  }
+}
 
 export function isUserOnline(userId: string): boolean {
   const wsSet = userSockets.get(userId);
@@ -65,7 +162,11 @@ export function isUserOnline(userId: string): boolean {
   return false;
 }
 
-export function registerBackgroundStream(userId: string, res: ServerResponse): void {
+export function registerBackgroundStream(
+  userId: string,
+  res: ServerResponse,
+  sessionId = ''
+): void {
   let set = backgroundStreams.get(userId);
   const wasOffline = !isUserOnline(userId);
   if (!set) {
@@ -78,8 +179,10 @@ export function registerBackgroundStream(userId: string, res: ServerResponse): v
       }
     }
   }
+  streamSessionMeta.set(res, { userId, sessionId });
   set.add(res);
   db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(Date.now(), userId);
+  markPendingMessagesDeliveredForUser(userId);
   if (wasOffline) {
     broadcastPresenceToFriends(userId, true);
   }
@@ -95,6 +198,70 @@ export function unregisterBackgroundStream(userId: string, res: ServerResponse):
       db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(Date.now(), userId);
       broadcastPresenceToFriends(userId, false);
     }
+  }
+}
+
+export function disconnectRevokedSessions(
+  userId: string,
+  sessionIds: string[],
+  reason = 'remote_logout'
+): void {
+  if (!userId || sessionIds.length === 0) return;
+  const targetSet = new Set(sessionIds.filter(Boolean));
+  if (targetSet.size === 0) return;
+
+  const revokedFrame = JSON.stringify({ type: 'session:revoked', reason });
+
+  const sockets = userSockets.get(userId);
+  if (sockets && sockets.size > 0) {
+    for (const ws of Array.from(sockets)) {
+      const meta = socketSessionMeta.get(ws);
+      if (meta && meta.sessionId && targetSet.has(meta.sessionId)) {
+        try {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(revokedFrame);
+          }
+          ws.close(4001, 'Session revoked');
+        } catch {
+          try {
+            ws.terminate();
+          } catch {
+            // Ignore close failures
+          }
+        }
+        sockets.delete(ws);
+      }
+    }
+    if (sockets.size === 0) {
+      userSockets.delete(userId);
+    }
+  }
+
+  const streams = backgroundStreams.get(userId);
+  if (streams && streams.size > 0) {
+    const sseFrame = `data: ${revokedFrame}\n\n`;
+    for (const res of Array.from(streams)) {
+      const meta = streamSessionMeta.get(res);
+      if (meta && meta.sessionId && targetSet.has(meta.sessionId)) {
+        try {
+          if (!res.destroyed && !res.writableEnded) {
+            res.write(sseFrame);
+            res.end();
+          }
+        } catch {
+          // Ignore SSE close error
+        }
+        streams.delete(res);
+      }
+    }
+    if (streams.size === 0) {
+      backgroundStreams.delete(userId);
+    }
+  }
+
+  if (!isUserOnline(userId)) {
+    db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(Date.now(), userId);
+    broadcastPresenceToFriends(userId, false);
   }
 }
 
@@ -139,11 +306,9 @@ export function sendToUser(userId: string, payload: unknown): boolean {
   return sent;
 }
 
-function broadcastPresenceToFriends(userId: string, online: boolean) {
-  const user = db.prepare('SELECT show_online_status FROM users WHERE id = ?').get(userId) as
-    | { show_online_status: number }
-    | undefined;
-  if (!user || !user.show_online_status) return;
+export function broadcastPresenceToFriends(userId: string, online: boolean) {
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as UserRow | undefined;
+  if (!user) return;
 
   const peerIds = new Set<string>();
   const friends = db
@@ -181,20 +346,26 @@ function broadcastPresenceToFriends(userId: string, online: boolean) {
     .all(userId, userId, userId) as Array<{ peer_id: string }>;
   for (const row of recentMsgPeers) peerIds.add(row.peer_id);
 
+  const nowTs = Date.now();
   for (const peerId of peerIds) {
     if (peerId === userId) continue;
+    const vis = resolveViewerVisibility(peerId, user);
     sendToUser(peerId, {
       type: 'presence:update',
       userId,
-      online,
-      lastSeenAt: Date.now(),
+      online: vis.canSeeOnline ? online : false,
+      lastSeenAt: vis.canSeeLastSeen ? nowTs : 0,
+      showOnlineStatus: vis.canSeeOnline,
     });
   }
 }
 
-function authenticateToken(rawToken: string | null): string | null {
+function authenticateToken(rawToken: string | null): { userId: string; sessionId: string } | null {
   const resolved = resolveOrRestoreSessionUser(rawToken);
-  return resolved && 'user' in resolved ? resolved.user.id : null;
+  if (resolved && 'user' in resolved) {
+    return { userId: resolved.user.id, sessionId: resolved.sessionId };
+  }
+  return null;
 }
 
 function parseCookieToken(cookieHeader: string | undefined): string | null {
@@ -438,21 +609,39 @@ export function endCallById(callId: string, userId: string): boolean {
     nextStatus = userId === call.caller_id ? 'cancelled' : 'missed';
     calleeSeenVal = 0;
     if (nextStatus === 'cancelled') {
-      const caller = db
-        .prepare('SELECT display_name, phone_e164 FROM users WHERE id = ?')
-        .get(call.caller_id) as { display_name: string; phone_e164: string } | undefined;
-      const notifId = crypto.randomUUID();
-      db.prepare(
-        `INSERT INTO notifications (id, user_id, type, title, body, related_user_id, created_at)
-         VALUES (?, ?, 'missed_call', 'Missed call', ?, ?, ?)`
-      ).run(
-        notifId,
-        call.callee_id,
-        `Missed ${call.call_type} call from ${caller?.display_name || caller?.phone_e164 || 'Contact'}`,
-        call.caller_id,
-        endedAt
-      );
-      sendToUser(call.callee_id, { type: 'notifications:refresh' });
+      const calleeNotifSettings = getNotificationSettings(call.callee_id);
+      if (calleeNotifSettings.missedCallNotifications) {
+        const caller = db
+          .prepare('SELECT id, display_name, phone_e164, avatar_id FROM users WHERE id = ?')
+          .get(call.caller_id) as
+          | { id: string; display_name: string; phone_e164: string; avatar_id: string | null }
+          | undefined;
+        const calleePrivacy = getPrivacySettings(call.callee_id);
+        const hideCaller = calleePrivacy.callNotificationPrivacy === 'hide_caller';
+        const callerName = hideCaller
+          ? 'Easy Call User'
+          : resolveSavedCallerLabel(call.callee_id, caller);
+        createAppNotification({
+          userId: call.callee_id,
+          type: 'missed_call',
+          category: 'missed_calls',
+          title: 'Missed call',
+          body: hideCaller
+            ? `Missed ${call.call_type} call`
+            : `Missed ${call.call_type} call from ${callerName}`,
+          relatedUserId: call.caller_id,
+          avatarUrl: hideCaller || !caller?.avatar_id ? null : `/api/uploads/${caller.avatar_id}`,
+          senderName: hideCaller ? null : callerName,
+          dedupKey: `missed_call:${callId}`,
+          meta: {
+            targetType: 'calls',
+            callId,
+            callType: call.call_type,
+            suppressPreview: hideCaller,
+          },
+          createdAt: endedAt,
+        });
+      }
     }
   }
 
@@ -568,21 +757,25 @@ export function initWebSocketServer(httpServer: HttpServer) {
     const queryToken = reqUrl.searchParams.get('token');
     const cookieToken = parseCookieToken(req.headers.cookie);
 
-    let authedUserId: string | null = authenticateToken(queryToken || cookieToken);
+    const initialAuth = authenticateToken(queryToken || cookieToken);
+    let authedUserId: string | null = initialAuth?.userId || null;
+    let authedSessionId: string | null = initialAuth?.sessionId || null;
 
-    const registerSocket = (userId: string) => {
+    const registerSocket = (userId: string, sessionId: string) => {
       let set = userSockets.get(userId);
       const wasOffline = !isUserOnline(userId);
       if (!set) {
         set = new Set<WebSocket>();
         userSockets.set(userId, set);
       }
+      socketSessionMeta.set(ws, { userId, sessionId });
       set.add(ws);
       db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(Date.now(), userId);
       if (wasOffline) {
         broadcastPresenceToFriends(userId, true);
       }
-      ws.send(JSON.stringify({ type: 'ws:ready', userId }));
+      ws.send(JSON.stringify({ type: 'ws:ready', userId, sessionId }));
+      markPendingMessagesDeliveredForUser(userId);
       replayCachedSignalsForUser(ws, userId);
 
       // Deliver any active pending incoming call queued while this user was offline
@@ -601,12 +794,19 @@ export function initWebSocketServer(httpServer: HttpServer) {
           .prepare('SELECT * FROM users WHERE id = ?')
           .get(pendingIncoming.caller_id) as UserRow | undefined;
         if (callerRow && !isBlockedBetween(userId, callerRow.id)) {
+          const calleePrivacy = getPrivacySettings(userId);
+          const callerPublic = getPublicUserView(callerRow, true);
+          const savedLabel = resolveSavedCallerLabel(userId, callerRow);
+          if (savedLabel && savedLabel !== callerPublic.displayName) {
+            callerPublic.displayName = savedLabel;
+          }
           ws.send(
             JSON.stringify({
               type: 'call:incoming',
               callId: pendingIncoming.id,
               callType: pendingIncoming.call_type,
-              caller: getPublicUserView(callerRow, true),
+              caller: callerPublic,
+              callNotificationPrivacy: calleePrivacy.callNotificationPrivacy,
             })
           );
           notifyCallerRinging(pendingIncoming.id, pendingIncoming.caller_id);
@@ -614,8 +814,8 @@ export function initWebSocketServer(httpServer: HttpServer) {
       }
     };
 
-    if (authedUserId) {
-      registerSocket(authedUserId);
+    if (authedUserId && authedSessionId) {
+      registerSocket(authedUserId, authedSessionId);
     }
 
     ws.on('message', (raw) => {
@@ -627,10 +827,11 @@ export function initWebSocketServer(httpServer: HttpServer) {
       }
 
       if (msg.type === 'auth' && typeof msg.token === 'string') {
-        const uid = authenticateToken(msg.token);
-        if (uid) {
-          authedUserId = uid;
-          registerSocket(uid);
+        const auth = authenticateToken(msg.token);
+        if (auth) {
+          authedUserId = auth.userId;
+          authedSessionId = auth.sessionId;
+          registerSocket(auth.userId, auth.sessionId);
         } else {
           ws.send(JSON.stringify({ type: 'ws:error', error: 'Unauthorized' }));
         }
@@ -639,6 +840,16 @@ export function initWebSocketServer(httpServer: HttpServer) {
 
       if (!authedUserId) {
         ws.send(JSON.stringify({ type: 'ws:error', error: 'Not authenticated' }));
+        return;
+      }
+
+      if (authedSessionId && isSessionIdRevoked(authedSessionId)) {
+        try {
+          ws.send(JSON.stringify({ type: 'session:revoked', reason: 'remote_logout' }));
+          ws.close(4001, 'Session revoked');
+        } catch {
+          // Ignore close error
+        }
         return;
       }
 
@@ -675,6 +886,17 @@ export function initWebSocketServer(httpServer: HttpServer) {
               type: 'call:error',
               code: 'PERMISSION_DENIED',
               message: 'Cannot call this user because a block is active.',
+            })
+          );
+          return;
+        }
+        const callPolicy = canCallTargetUser(userId, targetUserId);
+        if (!callPolicy.allowed) {
+          ws.send(
+            JSON.stringify({
+              type: 'call:error',
+              code: 'CALL_PRIVACY_RESTRICTED',
+              message: callPolicy.reason || 'This user restricts incoming calls.',
             })
           );
           return;
@@ -738,11 +960,18 @@ export function initWebSocketServer(httpServer: HttpServer) {
         );
 
         if (targetOnline) {
+          const calleePrivacy = getPrivacySettings(targetUserId);
+          const callerPublic = getPublicUserView(callerRow, true);
+          const savedLabel = resolveSavedCallerLabel(targetUserId, callerRow);
+          if (savedLabel && savedLabel !== callerPublic.displayName) {
+            callerPublic.displayName = savedLabel;
+          }
           const delivered = sendToUser(targetUserId, {
             type: 'call:incoming',
             callId,
             callType,
-            caller: getPublicUserView(callerRow, true),
+            caller: callerPublic,
+            callNotificationPrivacy: calleePrivacy.callNotificationPrivacy,
           });
           if (delivered) {
             notifyCallerRinging(callId, userId);
@@ -761,21 +990,40 @@ export function initWebSocketServer(httpServer: HttpServer) {
               `UPDATE call_records SET status = 'missed', ended_at = ?, callee_seen = 0 WHERE id = ?`
             ).run(endedAt, callId);
 
-            const caller = db
-              .prepare('SELECT display_name, phone_e164 FROM users WHERE id = ?')
-              .get(row.caller_id) as { display_name: string; phone_e164: string } | undefined;
-            const callerName = caller?.display_name || caller?.phone_e164 || 'Someone';
-            const notifId = crypto.randomUUID();
-            db.prepare(
-              `INSERT INTO notifications (id, user_id, type, title, body, related_user_id, created_at)
-               VALUES (?, ?, 'missed_call', 'Missed call', ?, ?, ?)`
-            ).run(
-              notifId,
-              row.callee_id,
-              `Missed ${row.call_type} call from ${callerName}`,
-              row.caller_id,
-              endedAt
-            );
+            const calleeNotifSettings = getNotificationSettings(row.callee_id);
+            if (calleeNotifSettings.missedCallNotifications) {
+              const caller = db
+                .prepare('SELECT id, display_name, phone_e164, avatar_id FROM users WHERE id = ?')
+                .get(row.caller_id) as
+                | { id: string; display_name: string; phone_e164: string; avatar_id: string | null }
+                | undefined;
+              const calleePrivacy = getPrivacySettings(row.callee_id);
+              const hideCaller = calleePrivacy.callNotificationPrivacy === 'hide_caller';
+              const callerName = hideCaller
+                ? 'Easy Call User'
+                : resolveSavedCallerLabel(row.callee_id, caller);
+              createAppNotification({
+                userId: row.callee_id,
+                type: 'missed_call',
+                category: 'missed_calls',
+                title: 'Missed call',
+                body: hideCaller
+                  ? `Missed ${row.call_type} call`
+                  : `Missed ${row.call_type} call from ${callerName}`,
+                relatedUserId: row.caller_id,
+                avatarUrl:
+                  hideCaller || !caller?.avatar_id ? null : `/api/uploads/${caller.avatar_id}`,
+                senderName: hideCaller ? null : callerName,
+                dedupKey: `missed_call:${callId}`,
+                meta: {
+                  targetType: 'calls',
+                  callId,
+                  callType: row.call_type,
+                  suppressPreview: hideCaller,
+                },
+                createdAt: endedAt,
+              });
+            }
 
             sendToUser(row.caller_id, { type: 'call:ended', callId, reason: 'no_answer' });
             sendToUser(row.callee_id, {
@@ -785,7 +1033,6 @@ export function initWebSocketServer(httpServer: HttpServer) {
             });
             sendToUser(row.caller_id, { type: 'calls:refresh' });
             sendToUser(row.callee_id, { type: 'calls:refresh' });
-            sendToUser(row.callee_id, { type: 'notifications:refresh' });
           }
           deliveredCallIds.delete(callId);
           ringTimeouts.delete(callId);
@@ -890,15 +1137,28 @@ export function initWebSocketServer(httpServer: HttpServer) {
       if (msg.type === 'chat:typing') {
         const groupId = typeof msg.groupId === 'string' ? msg.groupId.trim() : '';
         if (groupId) {
-          const isMember = db
-            .prepare('SELECT 1 FROM chat_group_members WHERE group_id = ? AND user_id = ?')
-            .get(groupId, userId);
-          if (!isMember) return;
+          if (!canEmitTypingIndicator(userId)) return;
+          const membership = db
+            .prepare(
+              `SELECT gm.role, g.who_can_send
+               FROM chat_group_members gm
+               INNER JOIN chat_groups g ON g.id = gm.group_id
+               WHERE gm.group_id = ? AND gm.user_id = ?`
+            )
+            .get(groupId, userId) as { role: string; who_can_send: string } | undefined;
+          if (!membership) return;
+          if (
+            membership.who_can_send === 'admins' &&
+            membership.role !== 'owner' &&
+            membership.role !== 'admin'
+          ) {
+            return;
+          }
           const members = db
             .prepare('SELECT user_id FROM chat_group_members WHERE group_id = ? AND user_id != ?')
             .all(groupId, userId) as Array<{ user_id: string }>;
           for (const m of members) {
-            if (!isBlockedBetween(userId, m.user_id)) {
+            if (!isBlockedBetween(userId, m.user_id) && canEmitTypingIndicator(userId, m.user_id)) {
               sendToUser(m.user_id, {
                 type: 'chat:typing',
                 fromUserId: userId,
@@ -910,7 +1170,7 @@ export function initWebSocketServer(httpServer: HttpServer) {
           return;
         }
         const targetUserId = typeof msg.targetUserId === 'string' ? msg.targetUserId : '';
-        if (!targetUserId || isBlockedBetween(userId, targetUserId)) {
+        if (!targetUserId || !canEmitTypingIndicator(userId, targetUserId)) {
           return;
         }
         sendToUser(targetUserId, {

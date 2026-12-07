@@ -7,7 +7,7 @@ const config: CapacitorConfig = {
   server: {
     androidScheme: 'https',
     iosScheme: 'https',
-    url: 'https://ais-dev-okhi65ketiut5guwbkvuqv-888822968659.us-east1.run.app',
+    ...(process.env.CAPACITOR_SERVER_URL ? { url: process.env.CAPACITOR_SERVER_URL } : {}),
   },
   plugins: {
     PushNotifications: {

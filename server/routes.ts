@@ -23,27 +23,45 @@ import {
   COOKIE_MAX_AGE_MS,
   SESSION_TTL_MS,
   checkRateLimit,
+  createSignedMediaToken,
+  detectAudioMimeFromMagicBytes,
   detectImageMimeFromMagicBytes,
   detectVideoMimeFromMagicBytes,
   generateOtpCode,
   getClientIp,
   hashOtp,
   hashPin,
-  normalizeContactCandidates,
   normalizePhoneE164,
   resolveSafeUploadPath,
+  sanitizeUploadFileName,
+  validateSafeChatDocument,
   verifyOtpHash,
   verifyPin,
   verifySameOriginIfCookie,
+  verifySignedMediaToken,
 } from './security.ts';
 import {
   createPersistentSession,
+  hasDeviceFingerprintForUser,
+  listDevicesForUser,
   resolveOrRestoreSessionUser,
   revokeAllSessionsForDeletedUser,
+  revokeOtherSessionsForUser,
+  revokeSessionByIdForUser,
   revokeSessionToken,
+  rotateSessionTokenForId,
 } from './session.ts';
 import {
+  computeDeviceFingerprint,
+  extractDeviceMetadata,
+  verifyWebAuthnAssertionSignature,
+  verifyWebAuthnRegistrationClientData,
+  type ParsedDeviceMetadata,
+} from './deviceSecurity.ts';
+import {
   acceptIncomingCallById,
+  broadcastPresenceToFriends,
+  disconnectRevokedSessions,
   endCallById,
   isUserOnline,
   notifyCallerRinging,
@@ -53,9 +71,95 @@ import {
   terminateCallsBetweenUsers,
   unregisterBackgroundStream,
 } from './ws.ts';
+import {
+  PRIVACY_CATEGORIES,
+  applyPrivacyToPublicUser,
+  canAddUserToGroupByPrivacy,
+  createPrivacySecurityAlertNotification,
+  getHiddenPeerIdSet,
+  getPrivacyExceptionsByOwner,
+  getPrivacySettings,
+  isChatHiddenByUser,
+  issueHiddenChatUnlockToken,
+  revokeHiddenChatUnlocksForUser,
+  setCategoryPrivacyExceptions,
+  shouldExchangeReadReceipts,
+  syncPrivacyPresenceFromLegacyFlag,
+  updatePrivacySettings,
+  verifyHiddenChatUnlockToken,
+  type PrivacyCategory,
+} from './privacy.ts';
+import {
+  clearUserSyncedPhonebook,
+  getContactPreferences,
+  matchAndSyncPhonebookContacts,
+  notifyFriendsOnManualLogin,
+  recordManualLogout,
+  resolveContactProfileByUsernameForViewer,
+  resolveContactProfileForViewer,
+  syncPhonebookWatchersForUser,
+  updateContactPreferences,
+} from './contactDiscovery.ts';
+import {
+  applyVerifiedPhoneNumberChange,
+  createAccountChallenge,
+  deleteUserAccountSafely,
+  getPersonalizationSettings,
+  isValidEmailAddress,
+  normalizeAppLanguage,
+  normalizeEmailInput,
+  updatePersonalizationSettings,
+  validateAndCheckUsername,
+  verifyAccountChallenge,
+  verifyReauthForAccountDeletion,
+} from './profileAccount.ts';
+import {
+  cancelFamilyInvitation,
+  createFamilyGroupForUser,
+  emitConsentedFamilySecurityEvent,
+  getFamilyGuardOverview,
+  leaveFamilyGroup,
+  markFamilyAlertsRead,
+  recordMemberSecurityReview,
+  removeFamilyMemberAsOwner,
+  renameFamilyGroupForOwner,
+  respondToFamilyInvitation,
+  sendConsentedSafetyReminder,
+  sendFamilyInvitation,
+  transferFamilyOwnership,
+  unlinkWholeFamilyAsOwner,
+  updateFamilyNotifPrefs,
+  updateMemberRoleAsOwner,
+  updateMyFamilyConsent,
+} from './familyGuard.ts';
+import {
+  buildSafeMessageNotificationPreview,
+  createAppNotification,
+  getNotificationSettings,
+  listNotificationsForUser,
+  mapNotificationRowToDto,
+  resetNotificationSettings,
+  updateNotificationSettings,
+} from './notifications.ts';
+import {
+  createChatBackupForUser,
+  deleteUserBackup,
+  getDataUsageSummary,
+  getOwnedBackupDownloadInfo,
+  getServerStorageSummary,
+  getStorageAndDataSettings,
+  listAuthorizedMediaForUser,
+  listUserBackups,
+  recordDataUsageBytes,
+  resetDataUsageStats,
+  restoreChatBackupForUser,
+  updateStorageAndDataSettings,
+} from './mediaStorage.ts';
 
 interface AuthedRequest extends Request {
   user?: UserRow;
+  sessionId?: string;
+  tokenHash?: string;
   usedCookieAuth?: boolean;
   authToken?: string;
   refreshedToken?: string;
@@ -153,10 +257,8 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   }
 
   const now = Date.now();
-  const resolved = resolveOrRestoreSessionUser(
-    token,
-    String(req.headers['user-agent'] || '').slice(0, 200)
-  );
+  const deviceMeta = extractDeviceMetadata(req);
+  const resolved = resolveOrRestoreSessionUser(token, deviceMeta);
 
   if (!resolved) {
     res.setHeader('X-EasyCall-Session', 'invalid');
@@ -174,10 +276,15 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   const user = resolved.user;
   const activeToken = resolved.refreshedToken || token;
   db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(now, user.id);
+  if (resolved.refreshedToken) {
+    res.setHeader('X-EasyCall-Refreshed-Token', resolved.refreshedToken);
+  }
   if (usedCookie || req.path === '/users/me' || resolved.refreshedToken) {
     setSessionCookie(req, res, activeToken, COOKIE_MAX_AGE_MS);
   }
   req.user = user;
+  req.sessionId = resolved.sessionId;
+  req.tokenHash = resolved.tokenHash;
   req.usedCookieAuth = usedCookie;
   req.authToken = token;
   req.refreshedToken = resolved.refreshedToken;
@@ -257,52 +364,324 @@ function applySavedNameView(
   };
 }
 
-function connectPhonebookWatchersForUser(targetUser: UserRow): void {
-  if (!targetUser.discoverable_by_phone) return;
-  const watchers = db
-    .prepare(
-      `SELECT owner_id, saved_name FROM saved_phonebook_contacts WHERE phone_e164 = ?`
-    )
-    .all(targetUser.phone_e164) as Array<{ owner_id: string; saved_name: string }>;
+function buildSelfUserPayload(row: UserRow) {
+  return {
+    ...getFullSelfView(row),
+    ...getContactPreferences(row.id),
+  };
+}
 
-  if (watchers.length === 0) return;
+function connectPhonebookWatchersForUser(targetUser: UserRow, isNewRegistration = false): void {
+  syncPhonebookWatchersForUser(targetUser, { isNewRegistration });
+}
+
+const ALLOWED_AUTO_LOCK_SECONDS = new Set([0, 30, 60, 300, 900]);
+
+interface SecuritySettingsRow {
+  user_id: string;
+  app_passcode_hash: string | null;
+  app_passcode_length: number;
+  auto_lock_seconds: number;
+  lock_on_minimize: number;
+  lock_on_screen_off: number;
+  biometric_enabled: number;
+  new_device_alerts: number;
+  passcode_failed_attempts: number;
+  passcode_locked_until: number;
+  updated_at: number;
+}
+
+function ensureSecuritySettingsRow(userId: string): SecuritySettingsRow {
+  const existing = db
+    .prepare('SELECT * FROM user_security_settings WHERE user_id = ?')
+    .get(userId) as SecuritySettingsRow | undefined;
+  if (existing) return existing;
 
   const now = Date.now();
-  const insertSyncedStmt = db.prepare(
-    `INSERT OR IGNORE INTO synced_contacts (owner_id, contact_user_id, saved_name, created_at)
-     VALUES (?, ?, ?, ?)`
-  );
-  const updateSavedNameStmt = db.prepare(
-    `UPDATE synced_contacts SET saved_name = ? WHERE owner_id = ? AND contact_user_id = ? AND saved_name = ''`
-  );
-  const insertNotifStmt = db.prepare(
-    `INSERT INTO notifications (id, user_id, type, title, body, related_user_id, created_at)
-     VALUES (?, ?, 'contact_joined', 'Contact joined EASY CALL', ?, ?, ?)`
-  );
+  db.prepare(
+    `INSERT OR IGNORE INTO user_security_settings (
+       user_id, app_passcode_hash, app_passcode_length, auto_lock_seconds,
+       lock_on_minimize, lock_on_screen_off, biometric_enabled, new_device_alerts,
+       passcode_failed_attempts, passcode_locked_until, updated_at
+     ) VALUES (?, NULL, 4, 60, 1, 1, 0, 1, 0, 0, ?)`
+  ).run(userId, now);
 
-  for (const w of watchers) {
-    if (!w.owner_id || w.owner_id === targetUser.id) continue;
-    if (isBlockedBetween(w.owner_id, targetUser.id)) continue;
+  return db
+    .prepare('SELECT * FROM user_security_settings WHERE user_id = ?')
+    .get(userId) as unknown as SecuritySettingsRow;
+}
 
-    const savedName = (w.saved_name || '').trim();
-    const res = insertSyncedStmt.run(w.owner_id, targetUser.id, savedName, now);
-    if (Number(res.changes) > 0) {
-      const label = savedName || targetUser.display_name || targetUser.phone_e164;
-      insertNotifStmt.run(
-        crypto.randomUUID(),
-        w.owner_id,
-        `${label} is now on EASY CALL and added to your Contacts.`,
-        targetUser.id,
-        now
-      );
-      sendToUser(w.owner_id, { type: 'notifications:refresh' });
-    } else if (savedName) {
-      updateSavedNameStmt.run(savedName, w.owner_id, targetUser.id);
-    }
+function buildSecurityOverview(userId: string, currentSessionId: string | null) {
+  const settings = ensureSecuritySettingsRow(userId);
+  const now = Date.now();
+  const credRows = db
+    .prepare('SELECT id FROM biometric_credentials WHERE user_id = ? ORDER BY created_at DESC')
+    .all(userId) as Array<{ id: string }>;
+  const activeCountRow = db
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM sessions
+       WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?`
+    )
+    .get(userId, now) as { cnt: number } | undefined;
 
-    sendToUser(w.owner_id, { type: 'friends:refresh' });
-    sendToUser(w.owner_id, { type: 'stories:refresh' });
+  return {
+    passcodeEnabled: Boolean(settings.app_passcode_hash),
+    passcodeLength: (settings.app_passcode_length === 6 ? 6 : 4) as 4 | 6,
+    autoLockSeconds: (ALLOWED_AUTO_LOCK_SECONDS.has(settings.auto_lock_seconds)
+      ? settings.auto_lock_seconds
+      : 60) as 0 | 30 | 60 | 300 | 900,
+    lockOnMinimize: Boolean(settings.lock_on_minimize),
+    lockOnScreenOff: Boolean(settings.lock_on_screen_off),
+    biometricEnabled: Boolean(settings.biometric_enabled && credRows.length > 0),
+    biometricCredentialCount: credRows.length,
+    biometricCredentialIds: credRows.map((c) => c.id),
+    newDeviceAlerts: Boolean(settings.new_device_alerts),
+    activeDeviceCount: Number(activeCountRow?.cnt || 0),
+    currentSessionId,
+    passcodeLockedUntil: settings.passcode_locked_until > now ? settings.passcode_locked_until : 0,
+  };
+}
+
+function verifyUserPasscodeWithLockout(
+  userId: string,
+  candidatePasscode: string,
+  ip: string
+):
+  | { ok: true }
+  | {
+      ok: false;
+      status: number;
+      error: string;
+      retryAfterSec?: number;
+      lockedUntil?: number;
+      attemptsRemaining?: number;
+    } {
+  if (!checkRateLimit(`passcode-ip:${ip}`, 25, 5 * 60_000)) {
+    return {
+      ok: false,
+      status: 429,
+      error: 'Too many passcode attempts from this network. Try again shortly.',
+      retryAfterSec: 60,
+    };
   }
+
+  const settings = ensureSecuritySettingsRow(userId);
+  if (!settings.app_passcode_hash) {
+    return { ok: false, status: 400, error: 'App passcode lock is not enabled.' };
+  }
+
+  const now = Date.now();
+  if (settings.passcode_locked_until > now) {
+    const retryAfterSec = Math.max(1, Math.ceil((settings.passcode_locked_until - now) / 1000));
+    return {
+      ok: false,
+      status: 429,
+      error: `Too many wrong passcodes. Try again in ${retryAfterSec}s.`,
+      retryAfterSec,
+      lockedUntil: settings.passcode_locked_until,
+      attemptsRemaining: 0,
+    };
+  }
+
+  if (!/^\d{4}$|^\d{6}$/.test(candidatePasscode)) {
+    return { ok: false, status: 400, error: 'Passcode must be 4 or 6 digits.' };
+  }
+
+  if (verifyPin(candidatePasscode, settings.app_passcode_hash)) {
+    db.prepare(
+      `UPDATE user_security_settings
+       SET passcode_failed_attempts = 0, passcode_locked_until = 0, updated_at = ?
+       WHERE user_id = ?`
+    ).run(now, userId);
+    return { ok: true };
+  }
+
+  const nextAttempts = (settings.passcode_failed_attempts || 0) + 1;
+  if (nextAttempts >= 5) {
+    const tier = nextAttempts - 5;
+    const lockMs =
+      tier === 0 ? 30_000 : tier === 1 ? 60_000 : tier === 2 ? 300_000 : 900_000;
+    const lockedUntil = now + lockMs;
+    const retryAfterSec = Math.ceil(lockMs / 1000);
+    db.prepare(
+      `UPDATE user_security_settings
+       SET passcode_failed_attempts = ?, passcode_locked_until = ?, updated_at = ?
+       WHERE user_id = ?`
+    ).run(nextAttempts, lockedUntil, now, userId);
+    return {
+      ok: false,
+      status: 429,
+      error: `Too many failed passcode attempts. Locked for ${retryAfterSec} seconds.`,
+      retryAfterSec,
+      lockedUntil,
+      attemptsRemaining: 0,
+    };
+  }
+
+  db.prepare(
+    `UPDATE user_security_settings
+     SET passcode_failed_attempts = ?, updated_at = ?
+     WHERE user_id = ?`
+  ).run(nextAttempts, now, userId);
+
+  const attemptsRemaining = Math.max(0, 5 - nextAttempts);
+  return {
+    ok: false,
+    status: 401,
+    error: `Incorrect passcode. ${attemptsRemaining} attempt${attemptsRemaining === 1 ? '' : 's'} remaining before temporary lockout.`,
+    attemptsRemaining,
+  };
+}
+
+function detectSuspiciousLoginReason(params: {
+  userId: string;
+  currentSessionId: string;
+  deviceMeta: ParsedDeviceMetadata;
+  authMethod: 'otp' | 'recover';
+  priorFailedAttempts: number;
+  now: number;
+}): string | null {
+  if (params.authMethod === 'recover') {
+    return 'Signed in with Account Recovery PIN';
+  }
+  if (params.priorFailedAttempts >= 2) {
+    return 'Multiple failed verification attempts before sign-in';
+  }
+  if (params.deviceMeta.countryIso && params.deviceMeta.locationLabel) {
+    const otherActive = db
+      .prepare(
+        `SELECT location_label FROM sessions
+         WHERE user_id = ? AND id != ? AND revoked_at IS NULL AND expires_at > ? AND location_label != ''`
+      )
+      .all(params.userId, params.currentSessionId, params.now) as Array<{ location_label: string }>;
+    const currentCountrySuffix = params.deviceMeta.locationLabel.split(',').pop()?.trim().toLowerCase() || '';
+    for (const row of otherActive) {
+      const otherCountry = row.location_label.split(',').pop()?.trim().toLowerCase() || '';
+      if (otherCountry && currentCountrySuffix && otherCountry !== currentCountrySuffix) {
+        return `Sign-in from another region (${params.deviceMeta.locationLabel})`;
+      }
+    }
+  }
+  return null;
+}
+
+function emitLoginSecurityAlert(params: {
+  userId: string;
+  sessionId: string;
+  deviceMeta: ParsedDeviceMetadata;
+  isNewDevice: boolean;
+  suspiciousReason: string | null;
+  now: number;
+}): void {
+  const settings = ensureSecuritySettingsRow(params.userId);
+  const notifSettings = getNotificationSettings(params.userId);
+  if (
+    (!settings.new_device_alerts || !notifSettings.accountSecurityAlerts) &&
+    !params.suspiciousReason
+  ) {
+    return;
+  }
+
+  const timeFormatted = new Date(params.now).toUTCString().replace(' GMT', ' UTC');
+  const title = params.suspiciousReason
+    ? 'Suspicious sign-in detected'
+    : params.isNewDevice
+      ? 'New device logged into your account'
+      : 'New sign-in detected';
+
+  const parts = [
+    `${params.deviceMeta.deviceName} (${params.deviceMeta.osName})`,
+    params.deviceMeta.locationLabel ? `Location: ${params.deviceMeta.locationLabel}` : null,
+    params.suspiciousReason ? `Alert: ${params.suspiciousReason}` : null,
+    `Time: ${timeFormatted}`,
+  ].filter(Boolean);
+  const body = parts.join(' • ');
+
+  // Deduplicate identical device/title security alerts within 120 seconds
+  const recentDup = db
+    .prepare(
+      `SELECT 1 FROM notifications
+       WHERE user_id = ? AND category = 'security' AND title = ? AND body LIKE ? AND created_at > ?
+       LIMIT 1`
+    )
+    .get(
+      params.userId,
+      title,
+      `${params.deviceMeta.deviceName}%`,
+      params.now - 120_000
+    );
+  if (recentDup) {
+    return;
+  }
+
+  const created = createAppNotification({
+    userId: params.userId,
+    type: 'security',
+    category: 'security',
+    title,
+    body,
+    sessionId: params.sessionId,
+    dedupKey: `login:${params.sessionId}`,
+    meta: {
+      targetType: 'security',
+      subView: 'devices',
+      sessionId: params.sessionId,
+      suspicious: Boolean(params.suspiciousReason),
+      isNewDevice: params.isNewDevice,
+    },
+    createdAt: params.now,
+    emitRealtimeEvent: true,
+  });
+
+  if (created) {
+    sendToUser(params.userId, {
+      type: 'security:new_login',
+      notificationId: created.id,
+      sessionId: params.sessionId,
+      title,
+      body,
+      deviceName: params.deviceMeta.deviceName,
+      osName: params.deviceMeta.osName,
+      locationLabel: params.deviceMeta.locationLabel,
+      isNewDevice: params.isNewDevice,
+      suspicious: Boolean(params.suspiciousReason),
+      timestamp: params.now,
+    });
+  }
+  sendToUser(params.userId, { type: 'security:sessions_updated' });
+}
+
+function getRequestOriginContext(req: Request): { rpId: string; allowedOrigins: string[] } {
+  const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  const protoHeader = String(req.headers['x-forwarded-proto'] || (req.secure ? 'https' : 'http'))
+    .split(',')[0]
+    .trim();
+
+  let rpId = hostHeader.split(':')[0] || 'localhost';
+  const allowedOrigins = new Set<string>();
+  if (originHeader) {
+    allowedOrigins.add(originHeader);
+    try {
+      const parsed = new URL(originHeader);
+      if (!hostHeader) rpId = parsed.hostname;
+    } catch {
+      // Ignore malformed origin
+    }
+  }
+  if (hostHeader) {
+    allowedOrigins.add(`${protoHeader}://${hostHeader}`);
+    allowedOrigins.add(`https://${hostHeader}`);
+  }
+  if (process.env.APP_URL) {
+    try {
+      const appUrl = new URL(process.env.APP_URL);
+      allowedOrigins.add(appUrl.origin);
+    } catch {
+      // Ignore malformed APP_URL
+    }
+  }
+  return { rpId, allowedOrigins: Array.from(allowedOrigins) };
 }
 
 export function createApiRouter(): Router {
@@ -560,25 +939,60 @@ export function createApiRouter(): Router {
       user = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id) as unknown as UserRow;
     }
 
-    const { rawToken } = createPersistentSession(
-      user,
-      String(req.headers['user-agent'] || '').slice(0, 200)
-    );
+    const deviceMeta = extractDeviceMetadata(req, req.body?.deviceHint);
+    const deviceFingerprint = computeDeviceFingerprint(user.id, deviceMeta);
+    const isNewDevice = isNewUser
+      ? true
+      : !hasDeviceFingerprintForUser(user.id, deviceFingerprint);
 
-    connectPhonebookWatchersForUser(user);
+    const { rawToken, sessionId } = createPersistentSession(user, deviceMeta, {
+      deviceFingerprint,
+      isNewDevice,
+    });
+
+    connectPhonebookWatchersForUser(user, isNewUser);
 
     if (!isNewUser) {
-      db.prepare(
-        `INSERT INTO notifications (id, user_id, type, title, body, created_at)
-         VALUES (?, ?, 'security', 'New sign-in detected', 'Your EASY CALL account was signed in via OTP verification.', ?)`
-      ).run(crypto.randomUUID(), user.id, now);
+      notifyFriendsOnManualLogin(user);
+      const suspiciousReason = detectSuspiciousLoginReason({
+        userId: user.id,
+        currentSessionId: sessionId,
+        deviceMeta,
+        authMethod: 'otp',
+        priorFailedAttempts: challenge.attempts || 0,
+        now,
+      });
+      emitLoginSecurityAlert({
+        userId: user.id,
+        sessionId,
+        deviceMeta,
+        isNewDevice,
+        suspiciousReason,
+        now,
+      });
+      if (suspiciousReason || isNewDevice) {
+        emitConsentedFamilySecurityEvent({
+          userId: user.id,
+          eventType: suspiciousReason ? 'suspicious_login' : 'new_device_login',
+          title: suspiciousReason ? 'Suspicious sign-in detected' : 'New device login',
+          body: suspiciousReason
+            ? `${deviceMeta.deviceName} (${deviceMeta.osName}) — ${suspiciousReason}`
+            : `Signed in on ${deviceMeta.deviceName} (${deviceMeta.osName})`,
+          dedupSuffix: `${deviceMeta.deviceName}:${deviceMeta.osName}`,
+          now,
+        });
+      }
+    } else {
+      ensureSecuritySettingsRow(user.id);
     }
 
     setSessionCookie(req, res, rawToken, SESSION_TTL_MS);
     res.json({
       token: rawToken,
+      currentSessionId: sessionId,
       isNewUser,
-      user: getFullSelfView(user),
+      isNewDevice,
+      user: buildSelfUserPayload(user),
     });
   });
 
@@ -606,21 +1020,54 @@ export function createApiRouter(): Router {
     }
 
     const now = Date.now();
-    const { rawToken } = createPersistentSession(
-      user,
-      String(req.headers['user-agent'] || '').slice(0, 200)
-    );
-    connectPhonebookWatchersForUser(user);
+    const deviceMeta = extractDeviceMetadata(req, req.body?.deviceHint);
+    const deviceFingerprint = computeDeviceFingerprint(user.id, deviceMeta);
+    const isNewDevice = !hasDeviceFingerprintForUser(user.id, deviceFingerprint);
 
-    db.prepare(
-      `INSERT INTO notifications (id, user_id, type, title, body, created_at)
-       VALUES (?, ?, 'security', 'Account recovered via PIN', 'Your account was accessed using your Recovery PIN.', ?)`
-    ).run(crypto.randomUUID(), user.id, now);
+    const { rawToken, sessionId } = createPersistentSession(user, deviceMeta, {
+      deviceFingerprint,
+      isNewDevice,
+    });
+    connectPhonebookWatchersForUser(user, false);
+    notifyFriendsOnManualLogin(user);
+
+    const suspiciousReason = detectSuspiciousLoginReason({
+      userId: user.id,
+      currentSessionId: sessionId,
+      deviceMeta,
+      authMethod: 'recover',
+      priorFailedAttempts: 0,
+      now,
+    });
+    emitLoginSecurityAlert({
+      userId: user.id,
+      sessionId,
+      deviceMeta,
+      isNewDevice,
+      suspiciousReason,
+      now,
+    });
+    if (suspiciousReason || isNewDevice) {
+      emitConsentedFamilySecurityEvent({
+        userId: user.id,
+        eventType: suspiciousReason ? 'suspicious_login' : 'new_device_login',
+        title: suspiciousReason
+          ? 'Suspicious recovery sign-in detected'
+          : 'New device recovery sign-in',
+        body: suspiciousReason
+          ? `${deviceMeta.deviceName} (${deviceMeta.osName}) — ${suspiciousReason}`
+          : `Account recovered on ${deviceMeta.deviceName} (${deviceMeta.osName})`,
+        dedupSuffix: `recover:${deviceMeta.deviceName}:${deviceMeta.osName}`,
+        now,
+      });
+    }
 
     setSessionCookie(req, res, rawToken, SESSION_TTL_MS);
     res.json({
       token: rawToken,
-      user: getFullSelfView(user),
+      currentSessionId: sessionId,
+      isNewDevice,
+      user: buildSelfUserPayload(user),
     });
   });
 
@@ -632,7 +1079,15 @@ export function createApiRouter(): Router {
         : req.cookies?.easycall_sid;
 
     if (token) {
-      revokeSessionToken(token);
+      const resolved = resolveOrRestoreSessionUser(token);
+      const revokedSid = revokeSessionToken(token);
+      if (resolved && 'user' in resolved) {
+        recordManualLogout(resolved.user.id);
+        if (revokedSid) {
+          disconnectRevokedSessions(resolved.user.id, [revokedSid], 'logout');
+        }
+        sendToUser(resolved.user.id, { type: 'security:sessions_updated' });
+      }
     }
     clearSessionCookie(req, res);
     res.json({ ok: true });
@@ -640,8 +1095,9 @@ export function createApiRouter(): Router {
 
   router.get('/users/me', requireAuth, (req: AuthedRequest, res) => {
     res.json({
-      user: getFullSelfView(req.user!),
+      user: buildSelfUserPayload(req.user!),
       token: req.refreshedToken || req.authToken,
+      currentSessionId: req.sessionId || null,
     });
   });
 
@@ -652,8 +1108,40 @@ export function createApiRouter(): Router {
     const displayName =
       typeof body.displayName === 'string' ? body.displayName.trim().slice(0, 60) : user.display_name;
     const bio = typeof body.bio === 'string' ? body.bio.trim().slice(0, 160) : user.bio;
+    const statusText =
+      typeof body.statusText === 'string'
+        ? body.statusText.trim().slice(0, 100)
+        : user.status_text || '';
+    const statusUpdatedAt =
+      typeof body.statusText === 'string' && statusText !== (user.status_text || '')
+        ? statusText
+          ? Date.now()
+          : 0
+        : Number(user.status_updated_at || 0);
+
+    let nextUsername: string | null = user.username || null;
+    if (typeof body.username === 'string') {
+      const trimmedRaw = body.username.trim();
+      if (!trimmedRaw) {
+        nextUsername = null;
+      } else {
+        const check = validateAndCheckUsername(trimmedRaw, user.id);
+        if (!check.valid) {
+          res.status(400).json({ error: check.error || 'Invalid username format.' });
+          return;
+        }
+        if (!check.available) {
+          res.status(409).json({ error: check.error || 'This username is already taken.' });
+          return;
+        }
+        nextUsername = check.normalized;
+      }
+    }
+
     const language =
-      typeof body.language === 'string' ? body.language.trim().slice(0, 8) : user.language;
+      typeof body.language === 'string'
+        ? normalizeAppLanguage(body.language, user.language || 'en')
+        : user.language || 'en';
     const discoverableByPhone =
       typeof body.discoverableByPhone === 'boolean'
         ? body.discoverableByPhone
@@ -676,6 +1164,7 @@ export function createApiRouter(): Router {
       typeof body.dataSaver === 'boolean' ? (body.dataSaver ? 1 : 0) : user.data_saver;
 
     let recoveryPinHash = user.recovery_pin_hash;
+    let recoveryPinUpdated = false;
     if (typeof body.recoveryPin === 'string' && body.recoveryPin.trim().length > 0) {
       const pin = body.recoveryPin.trim();
       if (!/^\d{4,8}$/.test(pin)) {
@@ -683,57 +1172,126 @@ export function createApiRouter(): Router {
         return;
       }
       recoveryPinHash = hashPin(pin);
+      recoveryPinUpdated = true;
     }
 
-    db.prepare(
-      `UPDATE users
-       SET display_name = ?, bio = ?, language = ?,
-           discoverable_by_phone = ?, discoverable_by_name = ?,
-           show_online_status = ?, data_saver = ?, recovery_pin_hash = ?
-       WHERE id = ?`
-    ).run(
-      displayName,
-      bio,
-      language,
-      discoverableByPhone,
-      discoverableByName,
-      showOnlineStatus,
-      dataSaver,
-      recoveryPinHash,
-      user.id
-    );
+    try {
+      db.prepare(
+        `UPDATE users
+         SET display_name = ?, username = ?, bio = ?, status_text = ?, status_updated_at = ?, language = ?,
+             discoverable_by_phone = ?, discoverable_by_name = ?,
+             show_online_status = ?, data_saver = ?, recovery_pin_hash = ?
+         WHERE id = ?`
+      ).run(
+        displayName,
+        nextUsername,
+        bio,
+        statusText,
+        statusUpdatedAt,
+        language,
+        discoverableByPhone,
+        discoverableByName,
+        showOnlineStatus,
+        dataSaver,
+        recoveryPinHash,
+        user.id
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.toLowerCase().includes('unique')) {
+        res.status(409).json({ error: 'This username is already taken.' });
+        return;
+      }
+      throw err;
+    }
 
     const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id) as unknown as UserRow;
+    if (typeof body.showOnlineStatus === 'boolean' && showOnlineStatus !== user.show_online_status) {
+      syncPrivacyPresenceFromLegacyFlag(user.id, Boolean(showOnlineStatus));
+      broadcastPresenceToFriends(user.id, isUserOnline(user.id));
+    }
+    if (typeof body.dataSaver === 'boolean') {
+      updateStorageAndDataSettings(user.id, { lowDataMode: Boolean(body.dataSaver) });
+      sendToUser(user.id, {
+        type: 'storage:settings_updated',
+        settings: getStorageAndDataSettings(user.id),
+      });
+    }
+    updateContactPreferences(user.id, {
+      autoContactSync:
+        typeof body.autoContactSync === 'boolean' ? body.autoContactSync : undefined,
+      notifyContactJoined:
+        typeof body.notifyContactJoined === 'boolean' ? body.notifyContactJoined : undefined,
+      notifyFriendLogin:
+        typeof body.notifyFriendLogin === 'boolean' ? body.notifyFriendLogin : undefined,
+    });
     if (updated.discoverable_by_phone && !user.discoverable_by_phone) {
-      connectPhonebookWatchersForUser(updated);
+      connectPhonebookWatchersForUser(updated, false);
     }
     let nextToken = req.refreshedToken || req.authToken;
-    if (updated.display_name !== user.display_name || !nextToken) {
-      const fresh = createPersistentSession(
-        updated,
-        String(req.headers['user-agent'] || '').slice(0, 200)
-      );
-      nextToken = fresh.rawToken;
+    if (
+      updated.display_name !== user.display_name ||
+      updated.language !== user.language ||
+      !nextToken
+    ) {
+      const rotated = rotateSessionTokenForId(updated, req.sessionId);
+      if (rotated) {
+        nextToken = rotated;
+      } else {
+        const fresh = createPersistentSession(updated, extractDeviceMetadata(req));
+        nextToken = fresh.rawToken;
+      }
       setSessionCookie(req, res, nextToken, COOKIE_MAX_AGE_MS);
     }
-    res.json({ user: getFullSelfView(updated), token: nextToken });
+    if (recoveryPinUpdated) {
+      if (getNotificationSettings(user.id).accountSecurityAlerts) {
+        createAppNotification({
+          userId: user.id,
+          type: 'security_recovery_pin',
+          category: 'security',
+          title: 'Recovery PIN updated',
+          body: 'Your Account Recovery PIN was updated.',
+          sessionId: req.sessionId || null,
+          dedupKey: `sec_rec_pin:${user.id}:${Math.floor(Date.now() / 10000)}`,
+          meta: { targetType: 'security', subView: 'passcode' },
+        });
+      }
+      emitConsentedFamilySecurityEvent({
+        userId: user.id,
+        eventType: 'recovery_event',
+        title: 'Recovery PIN updated',
+        body: 'Account Recovery PIN settings were updated.',
+        dedupSuffix: 'rec_pin',
+      });
+    }
+    res.json({ user: buildSelfUserPayload(updated), token: nextToken });
   });
 
   router.delete('/users/me', requireAuth, (req: AuthedRequest, res) => {
     const user = req.user!;
-    const uploads = db
-      .prepare('SELECT file_name FROM uploads WHERE owner_id = ?')
-      .all(user.id) as Array<{ file_name: string }>;
-
-    for (const u of uploads) {
-      const safePath = resolveSafeUploadPath(u.file_name);
-      if (safePath && fs.existsSync(safePath)) {
-        fs.unlinkSync(safePath);
-      }
+    const confirmPhrase =
+      typeof req.body?.confirmPhrase === 'string' ? req.body.confirmPhrase.trim().toUpperCase() : '';
+    const method = typeof req.body?.method === 'string' ? req.body.method.trim() : '';
+    if (confirmPhrase !== 'DELETE') {
+      res.status(400).json({ error: 'Type DELETE to confirm permanent account deletion.' });
+      return;
+    }
+    const reauth = verifyReauthForAccountDeletion({
+      user,
+      method,
+      otpCode: typeof req.body?.code === 'string' ? req.body.code : undefined,
+      pin: typeof req.body?.pin === 'string' ? req.body.pin : undefined,
+    });
+    if (!reauth.ok) {
+      res.status(reauth.status).json({ error: reauth.error });
+      return;
     }
 
-    revokeAllSessionsForDeletedUser(user.id);
-    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+    const { revokedSids, affectedFamilyMemberIds } = deleteUserAccountSafely(user.id);
+    disconnectRevokedSessions(user.id, revokedSids, 'account_deleted');
+    for (const memberId of affectedFamilyMemberIds) {
+      sendToUser(memberId, { type: 'family:updated' });
+    }
     clearSessionCookie(req, res);
     res.json({ ok: true });
   });
@@ -751,7 +1309,11 @@ export function createApiRouter(): Router {
         ? 'chat'
         : req.body?.purpose === 'story'
           ? 'story'
-          : 'avatar';
+          : req.body?.purpose === 'group_avatar'
+            ? 'group_avatar'
+            : req.body?.purpose === 'wallpaper'
+              ? 'wallpaper'
+              : 'avatar';
     const match = dataUrl.match(/^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)$/);
     if (!match) {
       res.status(400).json({ error: 'Only JPEG, PNG, or WebP images are permitted.' });
@@ -800,9 +1362,138 @@ export function createApiRouter(): Router {
 
     res.json({
       uploadId,
-      url: `/api/uploads/${uploadId}`,
+      url:
+        purpose === 'chat' || purpose === 'wallpaper'
+          ? `/api/uploads/${uploadId}?mt=${encodeURIComponent(createSignedMediaToken(uploadId, user.id))}`
+          : `/api/uploads/${uploadId}`,
     });
   });
+
+  router.post(
+    '/uploads/chat-media',
+    requireAuth,
+    express.raw({
+      type: () => true,
+      limit: '26mb',
+    }),
+    (req: AuthedRequest, res) => {
+      const user = req.user!;
+      if (!checkRateLimit(`upload-chat-media:${user.id}`, 40, 10 * 60_000)) {
+        res.status(429).json({ error: 'Upload rate limit reached. Please wait a moment.' });
+        return;
+      }
+
+      const rawKind = typeof req.query.kind === 'string' ? req.query.kind.trim().toLowerCase() : 'file';
+      const kind: 'image' | 'video' | 'audio' | 'file' =
+        rawKind === 'image' || rawKind === 'video' || rawKind === 'audio' ? rawKind : 'file';
+      const originalName = sanitizeUploadFileName(
+        typeof req.query.name === 'string' ? req.query.name : `media`
+      );
+      const hintMime = typeof req.query.mime === 'string' ? req.query.mime.trim().toLowerCase() : '';
+
+      const buffer = Buffer.isBuffer(req.body) ? req.body : null;
+      if (!buffer || buffer.length === 0) {
+        res.status(400).json({ error: 'Uploaded file cannot be empty.' });
+        return;
+      }
+
+      let detectedMime = '';
+      let ext = '';
+      let displayFileName = originalName;
+      let purpose = 'chat_file';
+
+      if (kind === 'image') {
+        if (buffer.length > 5 * 1024 * 1024) {
+          res.status(400).json({ error: 'Image must be smaller than 5 MB.' });
+          return;
+        }
+        const detected = detectImageMimeFromMagicBytes(buffer);
+        if (!detected) {
+          res.status(400).json({ error: 'Only JPEG, PNG, or WebP images are permitted.' });
+          return;
+        }
+        detectedMime = detected.mime;
+        ext = detected.ext;
+        purpose = 'chat_image';
+        if (!/\.(jpe?g|png|webp)$/i.test(displayFileName)) {
+          displayFileName = `photo.${ext}`;
+        }
+      } else if (kind === 'video') {
+        if (buffer.length > 25 * 1024 * 1024) {
+          res.status(400).json({ error: 'Video must be smaller than 25 MB.' });
+          return;
+        }
+        const detected = detectVideoMimeFromMagicBytes(buffer);
+        if (!detected) {
+          res.status(400).json({ error: 'Only MP4, MOV, or WebM videos are permitted.' });
+          return;
+        }
+        detectedMime = detected.mime;
+        ext = detected.ext;
+        purpose = 'chat_video';
+        if (!/\.(mp4|mov|webm)$/i.test(displayFileName)) {
+          displayFileName = `video.${ext}`;
+        }
+      } else if (kind === 'audio') {
+        if (buffer.length > 12 * 1024 * 1024) {
+          res.status(400).json({ error: 'Voice message must be smaller than 12 MB.' });
+          return;
+        }
+        const detected = detectAudioMimeFromMagicBytes(buffer, hintMime);
+        if (!detected) {
+          res.status(400).json({ error: 'Unsupported audio recording format.' });
+          return;
+        }
+        detectedMime = detected.mime;
+        ext = detected.ext;
+        purpose = 'chat_audio';
+        if (!/\.(webm|ogg|m4a|mp3|wav|aac)$/i.test(displayFileName)) {
+          displayFileName = `voice-note.${ext}`;
+        }
+      } else {
+        if (buffer.length > 20 * 1024 * 1024) {
+          res.status(400).json({ error: 'File must be smaller than 20 MB.' });
+          return;
+        }
+        const doc = validateSafeChatDocument(buffer, originalName);
+        if (!doc) {
+          res.status(400).json({
+            error:
+              'Unsupported or unsafe file type. Allowed: PDF, DOC/DOCX, XLS/XLSX, PPT/PPTX, TXT, CSV, RTF, JSON, ZIP.',
+          });
+          return;
+        }
+        detectedMime = doc.mime;
+        ext = doc.ext;
+        displayFileName = doc.safeName;
+        purpose = 'chat_file';
+      }
+
+      const uploadId = crypto.randomUUID();
+      const storedFileName = `${uploadId}.${ext}`;
+      const safePath = resolveSafeUploadPath(storedFileName);
+      if (!safePath) {
+        res.status(500).json({ error: 'Storage path validation failed.' });
+        return;
+      }
+
+      fs.writeFileSync(safePath, buffer);
+      db.prepare(
+        `INSERT INTO uploads (id, owner_id, mime_type, file_name, size_bytes, purpose, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      ).run(uploadId, user.id, detectedMime, storedFileName, buffer.length, purpose, Date.now());
+
+      const mt = createSignedMediaToken(uploadId, user.id);
+      res.json({
+        uploadId,
+        msgType: kind,
+        mimeType: detectedMime,
+        fileName: displayFileName,
+        sizeBytes: buffer.length,
+        url: `/api/uploads/${uploadId}?mt=${encodeURIComponent(mt)}`,
+      });
+    }
+  );
 
   router.post(
     '/uploads/story-video',
@@ -865,7 +1556,7 @@ export function createApiRouter(): Router {
       db.prepare('UPDATE users SET avatar_id = NULL WHERE id = ?').run(user.id);
     }
     const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id) as unknown as UserRow;
-    res.json({ user: getFullSelfView(updated) });
+    res.json({ user: buildSelfUserPayload(updated) });
   });
 
   router.get('/uploads/:id', (req, res) => {
@@ -875,12 +1566,67 @@ export function createApiRouter(): Router {
       return;
     }
     const row = db
-      .prepare('SELECT mime_type, file_name FROM uploads WHERE id = ?')
-      .get(id) as { mime_type: string; file_name: string } | undefined;
+      .prepare('SELECT owner_id, mime_type, file_name, purpose FROM uploads WHERE id = ?')
+      .get(id) as
+      | { owner_id: string; mime_type: string; file_name: string; purpose: string }
+      | undefined;
     if (!row) {
       res.status(404).end();
       return;
     }
+
+    // Secure private chat & wallpaper uploads against public unrestricted links
+    if (row.purpose === 'chat' || row.purpose.startsWith('chat_') || row.purpose === 'wallpaper') {
+      let viewerId: string | null = null;
+      const authHeader = req.headers.authorization;
+      let sessionTok: string | null = null;
+      if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+        sessionTok = authHeader.slice(7).trim();
+      } else if (req.cookies && typeof req.cookies.easycall_sid === 'string' && req.cookies.easycall_sid) {
+        sessionTok = req.cookies.easycall_sid;
+      }
+      if (sessionTok) {
+        const resolved = resolveOrRestoreSessionUser(sessionTok);
+        if (resolved && 'user' in resolved) {
+          viewerId = resolved.user.id;
+        }
+      }
+      if (!viewerId && typeof req.query.mt === 'string') {
+        viewerId = verifySignedMediaToken(req.query.mt, id);
+      }
+      if (!viewerId) {
+        res.status(401).json({ error: 'Authentication required to access private media.' });
+        return;
+      }
+
+      if (row.purpose === 'wallpaper') {
+        if (row.owner_id !== viewerId) {
+          res.status(403).json({ error: 'You do not have access to this wallpaper.' });
+          return;
+        }
+      } else if (row.owner_id !== viewerId) {
+        const participantMsg = db
+          .prepare(
+            `SELECT id FROM messages
+             WHERE (image_id = ? OR media_upload_id = ?)
+               AND deleted_for_everyone_at IS NULL
+               AND (
+                 sender_id = ?
+                 OR receiver_id = ?
+                 OR (group_id IS NOT NULL AND EXISTS (
+                   SELECT 1 FROM chat_group_members gm WHERE gm.group_id = messages.group_id AND gm.user_id = ?
+                 ))
+               )
+             LIMIT 1`
+          )
+          .get(id, id, viewerId, viewerId, viewerId);
+        if (!participantMsg) {
+          res.status(403).json({ error: 'You do not have access to this media.' });
+          return;
+        }
+      }
+    }
+
     const safePath = resolveSafeUploadPath(row.file_name);
     if (!safePath || !fs.existsSync(safePath)) {
       res.status(404).end();
@@ -893,11 +1639,21 @@ export function createApiRouter(): Router {
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cache-Control', 'private, max-age=3600');
 
+    const forceDownload = req.query.download === '1' || row.purpose === 'chat_file';
+    if (forceDownload) {
+      const requestedName =
+        typeof req.query.name === 'string' && req.query.name.trim()
+          ? sanitizeUploadFileName(req.query.name)
+          : row.file_name;
+      res.setHeader('Content-Disposition', `attachment; filename="${requestedName.replace(/"/g, '')}"`);
+    }
+
     const rangeHeader = req.headers.range;
     if (typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=') && total > 0) {
       const parts = rangeHeader.replace(/^bytes=/, '').split('-');
       const start = Math.max(0, parseInt(parts[0] || '0', 10) || 0);
-      const end = parts[1] ? Math.min(total - 1, parseInt(parts[1], 10)) : total - 1;
+      const parsedEnd = parts[1] ? parseInt(parts[1], 10) : total - 1;
+      const end = Number.isFinite(parsedEnd) ? Math.min(total - 1, parsedEnd) : total - 1;
       if (start <= end && start < total) {
         res.status(206);
         res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
@@ -966,12 +1722,15 @@ export function createApiRouter(): Router {
         )
         .all(user.id, containsDigits, containsStripped) as unknown as UserRow[];
     } else {
+      const cleanHandle = q.replace(/^@+/, '').toLowerCase();
       const pattern = `%${q}%`;
+      const handlePattern = `%${cleanHandle}%`;
       rows = db
         .prepare(
           `SELECT * FROM users
            WHERE id != ? AND (
              display_name LIKE ? COLLATE NOCASE
+             OR (username IS NOT NULL AND lower(username) LIKE ?)
              OR phone_e164 LIKE ?
              OR qr_token = ?
              OR id IN (SELECT contact_user_id FROM synced_contacts WHERE owner_id = ? AND saved_name LIKE ? COLLATE NOCASE)
@@ -980,7 +1739,17 @@ export function createApiRouter(): Router {
            ORDER BY last_seen_at DESC
            LIMIT 25`
         )
-        .all(user.id, pattern, pattern, q, user.id, pattern, user.id, pattern) as unknown as UserRow[];
+        .all(
+          user.id,
+          pattern,
+          handlePattern,
+          pattern,
+          q,
+          user.id,
+          pattern,
+          user.id,
+          pattern
+        ) as unknown as UserRow[];
     }
 
     const nameMaps = getSavedContactNamesByOwner(user.id);
@@ -1006,10 +1775,10 @@ export function createApiRouter(): Router {
               )
               .get(r.id, user.id)
           );
+        const savedBase = applySavedNameView(user.id, r, friend || Boolean(r.discoverable_by_phone), nameMaps);
+        const masked = applyPrivacyToPublicUser(user.id, r, savedBase, isUserOnline);
         return {
-          ...applySavedNameView(user.id, r, true, nameMaps),
-          online: r.show_online_status ? isUserOnline(r.id) : false,
-          showOnlineStatus: Boolean(r.show_online_status),
+          ...masked,
           isFriend: friend,
           requestStatus: friend
             ? 'accepted'
@@ -1058,9 +1827,12 @@ export function createApiRouter(): Router {
           .get(target.id, user.id)
       );
 
+    const qrBase = applySavedNameView(user.id, target, friend);
+    const qrMasked = applyPrivacyToPublicUser(user.id, target, qrBase, isUserOnline);
+
     res.json({
       user: {
-        ...applySavedNameView(user.id, target, friend),
+        ...qrMasked,
         isFriend: friend,
         requestStatus: friend
           ? 'accepted'
@@ -1073,6 +1845,21 @@ export function createApiRouter(): Router {
     });
   });
 
+  router.get('/users/:userId/profile', requireAuth, (req: AuthedRequest, res) => {
+    const viewer = req.user!;
+    const targetUserId = String(req.params.userId || '').trim();
+    if (!targetUserId) {
+      res.status(400).json({ error: 'User ID is required.' });
+      return;
+    }
+    const profile = resolveContactProfileForViewer(viewer.id, targetUserId);
+    if (!profile) {
+      res.status(404).json({ error: 'User profile not found.' });
+      return;
+    }
+    res.json({ user: profile });
+  });
+
   router.post('/contacts/match', requireAuth, (req: AuthedRequest, res) => {
     const user = req.user!;
     if (!checkRateLimit(`contacts-match:${user.id}`, 30, 10 * 60_000)) {
@@ -1082,102 +1869,38 @@ export function createApiRouter(): Router {
 
     const rawContacts = Array.isArray(req.body?.contacts) ? req.body.contacts : [];
     const rawNumbers = Array.isArray(req.body?.numbers) ? req.body.numbers : [];
-    const phoneToSavedName = new Map<string, string>();
+    const result = matchAndSyncPhonebookContacts(user, rawContacts, rawNumbers);
+    res.json(result);
+  });
 
-    const ingestContact = (rawNum: unknown, rawName: unknown) => {
-      if (typeof rawNum !== 'string') return;
-      const savedName = typeof rawName === 'string' ? rawName.trim().slice(0, 60) : '';
-      const candidates = normalizeContactCandidates(rawNum, user.country_code || '+1');
-      for (const e164 of candidates) {
-        if (e164 === user.phone_e164) continue;
-        const prev = phoneToSavedName.get(e164);
-        if (prev === undefined || (!prev && savedName)) {
-          phoneToSavedName.set(e164, savedName);
-        }
-      }
-    };
-
-    for (const item of rawContacts.slice(0, 1500)) {
-      if (item && typeof item === 'object') {
-        const rec = item as { number?: unknown; phone?: unknown; name?: unknown };
-        ingestContact(rec.number ?? rec.phone, rec.name);
-      }
-    }
-    for (const item of rawNumbers.slice(0, 1500)) {
-      ingestContact(item, '');
-    }
-
-    const now = Date.now();
-    const savePhonebookStmt = db.prepare(
-      `INSERT INTO saved_phonebook_contacts (owner_id, phone_e164, saved_name, updated_at)
-       VALUES (?, ?, ?, ?)
-       ON CONFLICT(owner_id, phone_e164) DO UPDATE SET
-         saved_name = CASE WHEN excluded.saved_name != '' THEN excluded.saved_name ELSE saved_phonebook_contacts.saved_name END,
-         updated_at = excluded.updated_at`
-    );
-
-    const matched: Array<Record<string, unknown>> = [];
-    const seenIds = new Set<string>();
-    const stmt = db.prepare(
-      `SELECT * FROM users WHERE phone_e164 = ? AND discoverable_by_phone = 1 LIMIT 1`
-    );
-    const saveSyncedStmt = db.prepare(
-      `INSERT INTO synced_contacts (owner_id, contact_user_id, saved_name, created_at)
-       VALUES (?, ?, ?, ?)
-       ON CONFLICT(owner_id, contact_user_id) DO UPDATE SET
-         saved_name = CASE WHEN excluded.saved_name != '' THEN excluded.saved_name ELSE synced_contacts.saved_name END`
-    );
-
-    for (const [phone, savedName] of phoneToSavedName.entries()) {
-      savePhonebookStmt.run(user.id, phone, savedName, now);
-      const target = stmt.get(phone) as UserRow | undefined;
-      if (target && target.id !== user.id && !seenIds.has(target.id) && !isBlockedBetween(user.id, target.id)) {
-        seenIds.add(target.id);
-        saveSyncedStmt.run(user.id, target.id, savedName, now);
-        const basePub = getPublicUserView(target, true);
-        const finalName = savedName || basePub.displayName;
-        matched.push({
-          ...basePub,
-          displayName: finalName,
-          ...(savedName ? { savedName, profileName: basePub.displayName } : {}),
-          lastSeenAt: target.show_online_status ? target.last_seen_at : 0,
-          online: target.show_online_status ? isUserOnline(target.id) : false,
-          showOnlineStatus: Boolean(target.show_online_status),
-          isFriend: true,
-          requestStatus: 'accepted',
-        });
-      }
-    }
-
-    if (matched.length > 0) {
-      sendToUser(user.id, { type: 'friends:refresh' });
-      sendToUser(user.id, { type: 'stories:refresh' });
-    }
-
-    res.json({
-      matches: matched,
-      storedPhonebookCount: phoneToSavedName.size,
-    });
+  router.post('/contacts/clear-synced', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    clearUserSyncedPhonebook(user.id);
+    sendToUser(user.id, { type: 'friends:refresh' });
+    res.json({ ok: true });
   });
 
   router.get('/friends', requireAuth, (req: AuthedRequest, res) => {
     const user = req.user!;
     const now = Date.now();
-    // Catch-up link any saved phonebook numbers whose owners registered on EASY CALL
-    db.prepare(
-      `INSERT OR IGNORE INTO synced_contacts (owner_id, contact_user_id, saved_name, created_at)
-       SELECT sp.owner_id, u.id, sp.saved_name, ?
-       FROM saved_phonebook_contacts sp
-       INNER JOIN users u ON u.phone_e164 = sp.phone_e164
-       WHERE sp.owner_id = ?
-         AND u.id != ?
-         AND u.discoverable_by_phone = 1
-         AND NOT EXISTS (
-           SELECT 1 FROM blocks b
-           WHERE (b.blocker_id = sp.owner_id AND b.blocked_id = u.id)
-              OR (b.blocker_id = u.id AND b.blocked_id = sp.owner_id)
-         )`
-    ).run(now, user.id, user.id);
+    const contactPrefs = getContactPreferences(user.id);
+    if (contactPrefs.autoContactSync) {
+      // Catch-up link any saved phonebook numbers whose owners registered on EASY CALL
+      db.prepare(
+        `INSERT OR IGNORE INTO synced_contacts (owner_id, contact_user_id, saved_name, created_at)
+         SELECT sp.owner_id, u.id, sp.saved_name, ?
+         FROM saved_phonebook_contacts sp
+         INNER JOIN users u ON u.phone_e164 = sp.phone_e164
+         WHERE sp.owner_id = ?
+           AND u.id != ?
+           AND u.discoverable_by_phone = 1
+           AND NOT EXISTS (
+             SELECT 1 FROM blocks b
+             WHERE (b.blocker_id = sp.owner_id AND b.blocked_id = u.id)
+                OR (b.blocker_id = u.id AND b.blocked_id = sp.owner_id)
+           )`
+      ).run(now, user.id, user.id);
+    }
 
     const rows = db
       .prepare(
@@ -1198,12 +1921,10 @@ export function createApiRouter(): Router {
     const nameMaps = getSavedContactNamesByOwner(user.id);
     const friends = rows
       .filter((r) => !isBlockedBetween(user.id, r.id))
-      .map((r) => ({
-        ...applySavedNameView(user.id, r, true, nameMaps),
-        lastSeenAt: r.show_online_status ? r.last_seen_at : 0,
-        online: r.show_online_status ? isUserOnline(r.id) : false,
-        showOnlineStatus: Boolean(r.show_online_status),
-      }));
+      .map((r) => {
+        const base = applySavedNameView(user.id, r, true, nameMaps);
+        return applyPrivacyToPublicUser(user.id, r, base, isUserOnline);
+      });
 
     friends.sort((a, b) =>
       String(a.displayName || '').localeCompare(String(b.displayName || ''))
@@ -1333,17 +2054,25 @@ export function createApiRouter(): Router {
     }
 
     const senderName = user.display_name || user.phone_e164;
-    db.prepare(
-      `INSERT INTO notifications (id, user_id, type, title, body, related_user_id, created_at)
-       VALUES (?, ?, 'friend_request', 'New Friend Request', ?, ?, ?)`
-    ).run(crypto.randomUUID(), toUserId, `${senderName} wants to connect with you.`, user.id, now);
+    createAppNotification({
+      userId: toUserId,
+      type: 'friend_request',
+      category: 'account',
+      title: 'New Friend Request',
+      body: `${senderName} wants to connect with you.`,
+      relatedUserId: user.id,
+      avatarUrl: user.avatar_id ? `/api/uploads/${user.avatar_id}` : null,
+      senderName,
+      dedupKey: `fr:${requestId}`,
+      meta: { targetType: 'profile', targetId: user.id, requestId },
+      createdAt: now,
+    });
 
     sendToUser(toUserId, {
       type: 'friend_request:new',
       requestId,
       fromUser: getPublicUserView(user, false),
     });
-    sendToUser(toUserId, { type: 'notifications:refresh' });
 
     res.json({ ok: true, requestId });
   });
@@ -1400,23 +2129,25 @@ export function createApiRouter(): Router {
     ).run(user.id, fr.from_user_id);
 
     const accepterName = user.display_name || user.phone_e164;
-    db.prepare(
-      `INSERT INTO notifications (id, user_id, type, title, body, related_user_id, created_at)
-       VALUES (?, ?, 'friend_accepted', 'Friend Request Accepted', ?, ?, ?)`
-    ).run(
-      crypto.randomUUID(),
-      fr.from_user_id,
-      `${accepterName} accepted your friend request. You can now call and message.`,
-      user.id,
-      now
-    );
+    createAppNotification({
+      userId: fr.from_user_id,
+      type: 'friend_accepted',
+      category: 'account',
+      title: 'Friend Request Accepted',
+      body: `${accepterName} accepted your friend request. You can now call and message.`,
+      relatedUserId: user.id,
+      avatarUrl: user.avatar_id ? `/api/uploads/${user.avatar_id}` : null,
+      senderName: accepterName,
+      dedupKey: `fr_acc:${fr.id}`,
+      meta: { targetType: 'chat', targetId: user.id },
+      createdAt: now,
+    });
 
     sendToUser(fr.from_user_id, {
       type: 'friend_request:accepted',
       friend: getPublicUserView(user, true),
     });
     sendToUser(fr.from_user_id, { type: 'friends:refresh' });
-    sendToUser(fr.from_user_id, { type: 'notifications:refresh' });
     sendToUser(user.id, { type: 'friends:refresh' });
     sendToUser(user.id, { type: 'notifications:refresh' });
 
@@ -1435,9 +2166,14 @@ export function createApiRouter(): Router {
       )
       .all(user.id) as unknown as Array<UserRow & { blocked_at: number }>;
 
+    const nameMaps = getSavedContactNamesByOwner(user.id);
     res.json({
       blocked: rows.map((r) => ({
-        ...getPublicUserView(r, false),
+        ...applySavedNameView(user.id, r, false, nameMaps),
+        bio: '',
+        lastSeenAt: 0,
+        online: false,
+        showOnlineStatus: false,
         blockedAt: r.blocked_at,
       })),
     });
@@ -1602,6 +2338,171 @@ export function createApiRouter(): Router {
     res.json({ ok: true });
   });
 
+  interface MessageDbRow {
+    id: string;
+    sender_id: string;
+    receiver_id: string;
+    group_id: string | null;
+    body: string;
+    image_id: string | null;
+    status: string;
+    created_at: number;
+    client_msg_id: string | null;
+    msg_type: string;
+    media_upload_id: string | null;
+    media_mime: string | null;
+    media_name: string | null;
+    media_size: number;
+    media_duration_sec: number;
+    reply_to_id: string | null;
+    forwarded_from_id: string | null;
+    edited_at: number | null;
+    deleted_for_everyone_at: number | null;
+    system_event?: string | null;
+  }
+
+  function signChatUploadUrl(uploadId: string | null, viewerId: string): string | null {
+    if (!uploadId) return null;
+    return `/api/uploads/${uploadId}?mt=${encodeURIComponent(createSignedMediaToken(uploadId, viewerId))}`;
+  }
+
+  function buildMessageReactions(messageId: string, viewerId: string) {
+    const rows = db
+      .prepare('SELECT user_id, emoji FROM message_reactions WHERE message_id = ? ORDER BY created_at ASC')
+      .all(messageId) as Array<{ user_id: string; emoji: string }>;
+    if (rows.length === 0) return [];
+    const byEmoji = new Map<string, { emoji: string; count: number; reactedByMe: boolean }>();
+    for (const r of rows) {
+      const entry = byEmoji.get(r.emoji) || { emoji: r.emoji, count: 0, reactedByMe: false };
+      entry.count += 1;
+      if (r.user_id === viewerId) entry.reactedByMe = true;
+      byEmoji.set(r.emoji, entry);
+    }
+    return Array.from(byEmoji.values());
+  }
+
+  function buildChatMessageDto(row: MessageDbRow, viewerId: string) {
+    const isDeleted = Boolean(row.deleted_for_everyone_at);
+    const isSystem = row.msg_type === 'system';
+    const msgType = (row.msg_type || (row.image_id ? 'image' : 'text')) as
+      | 'text'
+      | 'image'
+      | 'video'
+      | 'audio'
+      | 'file'
+      | 'system';
+    const effectiveImageId =
+      !isDeleted && !isSystem && (msgType === 'image' || row.image_id)
+        ? row.image_id || row.media_upload_id
+        : null;
+    const effectiveMediaId = !isDeleted && !isSystem ? row.media_upload_id || row.image_id : null;
+
+    let replyTo: {
+      id: string;
+      senderId: string;
+      senderName?: string;
+      body: string;
+      msgType?: string;
+      mediaName?: string | null;
+      deletedForEveryone?: boolean;
+    } | null = null;
+
+    if (row.reply_to_id) {
+      const parent = db
+        .prepare(
+          `SELECT m.id, m.sender_id, m.body, m.msg_type, m.media_name, m.deleted_for_everyone_at,
+                  u.display_name AS sender_name, u.phone_e164 AS sender_phone
+           FROM messages m
+           LEFT JOIN users u ON u.id = m.sender_id
+           WHERE m.id = ?`
+        )
+        .get(row.reply_to_id) as
+        | {
+            id: string;
+            sender_id: string;
+            body: string;
+            msg_type: string;
+            media_name: string | null;
+            deleted_for_everyone_at: number | null;
+            sender_name?: string | null;
+            sender_phone?: string | null;
+          }
+        | undefined;
+      if (parent) {
+        const hiddenForViewer = db
+          .prepare('SELECT 1 FROM message_hidden WHERE message_id = ? AND user_id = ?')
+          .get(parent.id, viewerId);
+        const parentDeleted = Boolean(parent.deleted_for_everyone_at) || Boolean(hiddenForViewer);
+        replyTo = {
+          id: parent.id,
+          senderId: parent.sender_id,
+          senderName: parent.sender_name || parent.sender_phone || undefined,
+          body: parentDeleted ? '' : parent.body,
+          msgType: parent.msg_type || 'text',
+          mediaName: parentDeleted ? null : parent.media_name,
+          deletedForEveryone: parentDeleted,
+        };
+      }
+    }
+
+    let senderName: string | undefined;
+    let senderAvatarUrl: string | null | undefined;
+    let isPinned = false;
+    if (row.group_id) {
+      const sender = db
+        .prepare('SELECT display_name, phone_e164, avatar_id FROM users WHERE id = ?')
+        .get(row.sender_id) as
+        | { display_name: string; phone_e164: string; avatar_id: string | null }
+        | undefined;
+      senderName = sender ? sender.display_name || sender.phone_e164 || 'Member' : 'Member';
+      senderAvatarUrl = sender?.avatar_id ? `/api/uploads/${sender.avatar_id}` : null;
+      if (!isDeleted && !isSystem) {
+        const pinRow = db
+          .prepare('SELECT 1 FROM group_pinned_messages WHERE group_id = ? AND message_id = ?')
+          .get(row.group_id, row.id);
+        isPinned = Boolean(pinRow);
+      }
+    }
+
+    let resolvedStatus: 'sent' | 'delivered' | 'read' =
+      row.status === 'read' ? 'read' : row.status === 'delivered' ? 'delivered' : 'sent';
+    if (
+      !row.group_id &&
+      resolvedStatus === 'read' &&
+      row.sender_id === viewerId &&
+      !shouldExchangeReadReceipts(row.sender_id, row.receiver_id)
+    ) {
+      resolvedStatus = 'delivered';
+    }
+
+    return {
+      id: row.id,
+      senderId: row.sender_id,
+      receiverId: row.receiver_id,
+      groupId: row.group_id,
+      clientMsgId: row.client_msg_id || undefined,
+      senderName,
+      senderAvatarUrl,
+      msgType: isDeleted ? 'text' : msgType,
+      systemEvent: row.system_event || null,
+      body: isDeleted ? '' : row.body,
+      imageUrl: signChatUploadUrl(effectiveImageId, viewerId),
+      mediaUrl: signChatUploadUrl(effectiveMediaId, viewerId),
+      mediaMime: isDeleted ? null : row.media_mime,
+      mediaName: isDeleted ? null : row.media_name,
+      mediaSize: isDeleted ? 0 : Number(row.media_size || 0),
+      mediaDurationSec: isDeleted ? 0 : Number(row.media_duration_sec || 0),
+      replyTo,
+      forwardedFromId: isDeleted ? null : row.forwarded_from_id,
+      editedAt: row.edited_at || null,
+      deletedForEveryone: isDeleted,
+      isPinned,
+      reactions: isDeleted || isSystem ? [] : buildMessageReactions(row.id, viewerId),
+      status: resolvedStatus,
+      createdAt: row.created_at,
+    };
+  }
+
   router.get('/home-feed', requireAuth, (req: AuthedRequest, res) => {
     const user = req.user!;
     const peerActivity = new Map<
@@ -1621,6 +2522,11 @@ export function createApiRouter(): Router {
           senderId: string;
           body: string;
           hasImage: boolean;
+          msgType: string;
+          mediaName: string | null;
+          mediaDurationSec: number;
+          status: string;
+          deletedForEveryone: boolean;
           createdAt: number;
         };
         unreadCount: number;
@@ -1683,21 +2589,46 @@ export function createApiRouter(): Router {
 
     const msgRows = db
       .prepare(
-        `SELECT id, sender_id, receiver_id, body, image_id, status, created_at
-         FROM messages
-         WHERE (sender_id = ? OR receiver_id = ?) AND group_id IS NULL
-         ORDER BY created_at DESC
-         LIMIT 300`
+        `SELECT m.id, m.sender_id, m.receiver_id, m.body, m.image_id, m.msg_type, m.media_name,
+                m.media_duration_sec, m.status, m.deleted_for_everyone_at, m.created_at
+         FROM messages m
+         LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
+         WHERE (m.sender_id = ? OR m.receiver_id = ?)
+           AND m.group_id IS NULL
+           AND mh.message_id IS NULL
+         ORDER BY m.created_at DESC
+         LIMIT 400`
       )
-      .all(user.id, user.id) as Array<{
+      .all(user.id, user.id, user.id) as Array<{
       id: string;
       sender_id: string;
       receiver_id: string;
       body: string;
       image_id: string | null;
+      msg_type: string;
+      media_name: string | null;
+      media_duration_sec: number;
       status: string;
+      deleted_for_everyone_at: number | null;
       created_at: number;
     }>;
+
+    const prefRows = db
+      .prepare(
+        `SELECT peer_id, is_pinned, is_archived, is_muted, is_hidden, hide_previews, screenshot_protection, last_read_at
+         FROM chat_preferences WHERE owner_id = ?`
+      )
+      .all(user.id) as Array<{
+      peer_id: string;
+      is_pinned: number;
+      is_archived: number;
+      is_muted: number;
+      is_hidden: number;
+      hide_previews: number;
+      screenshot_protection: number;
+      last_read_at: number;
+    }>;
+    const prefByPeer = new Map(prefRows.map((p) => [p.peer_id, p]));
 
     for (const m of msgRows) {
       const peerId = m.sender_id === user.id ? m.receiver_id : m.sender_id;
@@ -1707,16 +2638,34 @@ export function createApiRouter(): Router {
         unreadCount: 0,
         missedCount: 0,
       };
+      const isDeleted = Boolean(m.deleted_for_everyone_at);
       if (!existing.lastMessage) {
+        const maskedStatus =
+          m.status === 'read' &&
+          m.sender_id === user.id &&
+          !shouldExchangeReadReceipts(user.id, peerId)
+            ? 'delivered'
+            : m.status;
         existing.lastMessage = {
           id: m.id,
           senderId: m.sender_id,
-          body: m.body,
-          hasImage: Boolean(m.image_id),
+          body: isDeleted ? '' : m.body,
+          hasImage: !isDeleted && (Boolean(m.image_id) || m.msg_type === 'image'),
+          msgType: isDeleted ? 'text' : m.msg_type || (m.image_id ? 'image' : 'text'),
+          mediaName: isDeleted ? null : m.media_name,
+          mediaDurationSec: isDeleted ? 0 : Number(m.media_duration_sec || 0),
+          status: maskedStatus,
+          deletedForEveryone: isDeleted,
           createdAt: m.created_at,
         };
       }
-      if (m.receiver_id === user.id && m.status !== 'read') {
+      const prefLastRead = Number(prefByPeer.get(peerId)?.last_read_at || 0);
+      if (
+        m.receiver_id === user.id &&
+        m.status !== 'read' &&
+        m.created_at > prefLastRead &&
+        !isDeleted
+      ) {
         existing.unreadCount += 1;
       }
       if (m.created_at > existing.lastActivityAt) {
@@ -1744,28 +2693,155 @@ export function createApiRouter(): Router {
     const items: Array<Record<string, unknown>> = [];
     const userStmt = db.prepare('SELECT * FROM users WHERE id = ?');
     const feedNameMaps = getSavedContactNamesByOwner(user.id);
+    let hiddenChatsCount = 0;
 
     for (const [peerId, info] of peerActivity.entries()) {
       if (isBlockedBetween(user.id, peerId)) continue;
       const peerRow = userStmt.get(peerId) as UserRow | undefined;
       if (!peerRow) continue;
+      const prefs = prefByPeer.get(peerId);
+      if (prefs?.is_hidden) {
+        hiddenChatsCount += 1;
+        continue;
+      }
+      const savedBase = applySavedNameView(user.id, peerRow, true, feedNameMaps);
       items.push({
-        peer: {
-          ...applySavedNameView(user.id, peerRow, true, feedNameMaps),
-          lastSeenAt: peerRow.show_online_status ? peerRow.last_seen_at : 0,
-          online: peerRow.show_online_status ? isUserOnline(peerRow.id) : false,
-          showOnlineStatus: Boolean(peerRow.show_online_status),
-        },
+        peer: applyPrivacyToPublicUser(user.id, peerRow, savedBase, isUserOnline),
         lastActivityAt: info.lastActivityAt,
         lastCall: info.lastCall || null,
         lastMessage: info.lastMessage || null,
         unreadCount: info.unreadCount,
         missedCount: info.missedCount,
+        pinned: Boolean(prefs?.is_pinned),
+        archived: Boolean(prefs?.is_archived),
+        muted: Boolean(prefs?.is_muted),
+        hidePreviews: Boolean(prefs?.hide_previews),
+        screenshotProtection: Boolean(prefs?.screenshot_protection),
       });
     }
 
     items.sort((a, b) => Number(b.lastActivityAt) - Number(a.lastActivityAt));
-    res.json({ items });
+    res.json({ items, hiddenChatsCount });
+  });
+
+  router.patch('/chats/:peerId/preferences', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const peerId = req.params.peerId;
+    if (!peerId || peerId === user.id) {
+      res.status(400).json({ error: 'Invalid chat peer.' });
+      return;
+    }
+    const targetExists = db.prepare('SELECT 1 FROM users WHERE id = ?').get(peerId);
+    if (!targetExists) {
+      res.status(404).json({ error: 'Contact not found.' });
+      return;
+    }
+
+    const existing = db
+      .prepare(
+        `SELECT is_pinned, is_archived, is_muted, is_hidden, hide_previews, screenshot_protection
+         FROM chat_preferences WHERE owner_id = ? AND peer_id = ?`
+      )
+      .get(user.id, peerId) as
+      | {
+          is_pinned: number;
+          is_archived: number;
+          is_muted: number;
+          is_hidden: number;
+          hide_previews: number;
+          screenshot_protection: number;
+        }
+      | undefined;
+
+    if (typeof req.body?.isHidden === 'boolean') {
+      if (req.body.isHidden) {
+        const sec = ensureSecuritySettingsRow(user.id);
+        if (!sec.app_passcode_hash) {
+          res.status(400).json({
+            error: 'Enable App Passcode Lock in Settings > Security before hiding chats.',
+            passcodeRequired: true,
+          });
+          return;
+        }
+      } else if (existing?.is_hidden) {
+        const headerTok = typeof req.headers['x-hidden-chat-unlock'] === 'string'
+          ? req.headers['x-hidden-chat-unlock']
+          : '';
+        if (!verifyHiddenChatUnlockToken(user.id, req.sessionId || null, headerTok)) {
+          res.status(423).json({
+            error: 'Unlock Hidden Chats with your passcode before unhiding.',
+            hiddenChatLocked: true,
+          });
+          return;
+        }
+      }
+    }
+
+    const nextPinned =
+      typeof req.body?.isPinned === 'boolean' ? (req.body.isPinned ? 1 : 0) : existing?.is_pinned ?? 0;
+    const nextArchived =
+      typeof req.body?.isArchived === 'boolean'
+        ? req.body.isArchived
+          ? 1
+          : 0
+        : existing?.is_archived ?? 0;
+    const nextMuted =
+      typeof req.body?.isMuted === 'boolean' ? (req.body.isMuted ? 1 : 0) : existing?.is_muted ?? 0;
+    const nextHidden =
+      typeof req.body?.isHidden === 'boolean' ? (req.body.isHidden ? 1 : 0) : existing?.is_hidden ?? 0;
+    const nextHidePreviews =
+      typeof req.body?.hidePreviews === 'boolean'
+        ? req.body.hidePreviews
+          ? 1
+          : 0
+        : existing?.hide_previews ?? 0;
+    const nextScreenshot =
+      typeof req.body?.screenshotProtection === 'boolean'
+        ? req.body.screenshotProtection
+          ? 1
+          : 0
+        : existing?.screenshot_protection ?? 0;
+    const now = Date.now();
+    const hiddenAt = nextHidden ? (existing?.is_hidden ? now : now) : 0;
+
+    db.prepare(
+      `INSERT INTO chat_preferences (
+         owner_id, peer_id, is_pinned, is_archived, is_muted, is_hidden, hidden_at,
+         hide_previews, screenshot_protection, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(owner_id, peer_id) DO UPDATE SET
+         is_pinned = excluded.is_pinned,
+         is_archived = excluded.is_archived,
+         is_muted = excluded.is_muted,
+         is_hidden = excluded.is_hidden,
+         hidden_at = excluded.hidden_at,
+         hide_previews = excluded.hide_previews,
+         screenshot_protection = excluded.screenshot_protection,
+         updated_at = excluded.updated_at`
+    ).run(
+      user.id,
+      peerId,
+      nextPinned,
+      nextArchived,
+      nextMuted,
+      nextHidden,
+      hiddenAt,
+      nextHidePreviews,
+      nextScreenshot,
+      now
+    );
+
+    const payload = {
+      peerId,
+      isPinned: Boolean(nextPinned),
+      isArchived: Boolean(nextArchived),
+      isMuted: Boolean(nextMuted),
+      isHidden: Boolean(nextHidden),
+      hidePreviews: Boolean(nextHidePreviews),
+      screenshotProtection: Boolean(nextScreenshot),
+    };
+    sendToUser(user.id, { type: 'chat:preferences', ...payload });
+    res.json(payload);
   });
 
   router.delete('/calls', requireAuth, (req: AuthedRequest, res) => {
@@ -1779,46 +2855,31 @@ export function createApiRouter(): Router {
     const user = req.user!;
     const msgRows = db
       .prepare(
-        `SELECT m.id, m.sender_id, m.receiver_id, m.body, m.image_id, m.status, m.created_at,
-                su.phone_e164 AS sender_phone, ru.phone_e164 AS receiver_phone
+        `SELECT m.*, su.phone_e164 AS sender_phone, ru.phone_e164 AS receiver_phone
          FROM messages m
          INNER JOIN users su ON su.id = m.sender_id
          INNER JOIN users ru ON ru.id = m.receiver_id
-         WHERE (m.sender_id = ? OR m.receiver_id = ?) AND m.group_id IS NULL
+         LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
+         WHERE (m.sender_id = ? OR m.receiver_id = ?) AND m.group_id IS NULL AND mh.message_id IS NULL
          ORDER BY m.created_at DESC
          LIMIT 600`
       )
-      .all(user.id, user.id) as Array<{
-      id: string;
-      sender_id: string;
-      receiver_id: string;
-      body: string;
-      image_id: string | null;
-      status: string;
-      created_at: number;
-      sender_phone: string;
-      receiver_phone: string;
-    }>;
+      .all(user.id, user.id, user.id) as unknown as Array<
+      MessageDbRow & { sender_phone: string; receiver_phone: string }
+    >;
 
+    const hiddenPeers = getHiddenPeerIdSet(user.id);
     const threads: Record<string, { peerId: string; peerPhone: string; messages: Array<Record<string, unknown>> }> = {};
     for (let i = msgRows.length - 1; i >= 0; i--) {
       const m = msgRows[i];
       const senderIsSelf = m.sender_id === user.id;
       const peerId = senderIsSelf ? m.receiver_id : m.sender_id;
       const peerPhone = senderIsSelf ? m.receiver_phone : m.sender_phone;
-      if (!peerId || !peerPhone || isBlockedBetween(user.id, peerId)) continue;
+      if (!peerId || !peerPhone || isBlockedBetween(user.id, peerId) || hiddenPeers.has(peerId)) continue;
       if (!threads[peerPhone]) {
         threads[peerPhone] = { peerId, peerPhone, messages: [] };
       }
-      threads[peerPhone].messages.push({
-        id: m.id,
-        senderId: m.sender_id,
-        receiverId: m.receiver_id,
-        body: m.body,
-        imageUrl: m.image_id ? `/api/uploads/${m.image_id}` : null,
-        status: m.status,
-        createdAt: m.created_at,
-      });
+      threads[peerPhone].messages.push(buildChatMessageDto(m, user.id));
     }
 
     res.json({ threads });
@@ -1953,7 +3014,7 @@ export function createApiRouter(): Router {
       let body = typeof m.body === 'string' ? m.body.trim().slice(0, 2000) : '';
       let imageId: string | null = null;
       if (typeof m.imageUrl === 'string') {
-        const match = m.imageUrl.match(/\/api\/uploads\/([0-9a-f-]{36})$/i);
+        const match = m.imageUrl.match(/\/api\/uploads\/([0-9a-f-]{36})/i);
         if (match && findUpload.get(match[1])) {
           imageId = match[1];
         }
@@ -1984,41 +3045,204 @@ export function createApiRouter(): Router {
       return;
     }
 
-    db.prepare(
-      `UPDATE messages SET status = 'read'
-       WHERE sender_id = ? AND receiver_id = ? AND group_id IS NULL AND status != 'read'`
-    ).run(friendId, user.id);
+    if (isChatHiddenByUser(user.id, friendId)) {
+      const unlockTok =
+        typeof req.headers['x-hidden-chat-unlock'] === 'string'
+          ? req.headers['x-hidden-chat-unlock']
+          : '';
+      if (!verifyHiddenChatUnlockToken(user.id, req.sessionId || null, unlockTok)) {
+        res.status(423).json({
+          error: 'Hidden chat is locked. Unlock Hidden Chats with your passcode.',
+          hiddenChatLocked: true,
+        });
+        return;
+      }
+    }
 
-    const rows = db
+    const nowTs = Date.now();
+    db.prepare(
+      `INSERT INTO chat_preferences (owner_id, peer_id, last_read_at, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(owner_id, peer_id) DO UPDATE SET
+         last_read_at = MAX(chat_preferences.last_read_at, excluded.last_read_at)`
+    ).run(user.id, friendId, nowTs, nowTs);
+
+    const exchangeReadReceipts = shouldExchangeReadReceipts(user.id, friendId);
+    const unreadRows = exchangeReadReceipts
+      ? (db
+          .prepare(
+            `SELECT id FROM messages
+             WHERE sender_id = ? AND receiver_id = ? AND group_id IS NULL AND status != 'read' AND deleted_for_everyone_at IS NULL`
+          )
+          .all(friendId, user.id) as Array<{ id: string }>)
+      : [];
+
+    if (exchangeReadReceipts && unreadRows.length > 0) {
+      db.prepare(
+        `UPDATE messages SET status = 'read'
+         WHERE sender_id = ? AND receiver_id = ? AND group_id IS NULL AND status != 'read'`
+      ).run(friendId, user.id);
+
+      sendToUser(friendId, {
+        type: 'chat:status',
+        peerId: user.id,
+        status: 'read',
+        messageIds: unreadRows.map((r) => r.id),
+      });
+    }
+
+    const rawLimit = Number(req.query.limit);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(100, Math.floor(rawLimit)) : 40;
+    const rawBefore = Number(req.query.before);
+    const hasBefore = Number.isFinite(rawBefore) && rawBefore > 0;
+    const searchQ = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+
+    let rows: MessageDbRow[];
+    let hasMore = false;
+
+    if (searchQ) {
+      const pattern = `%${searchQ}%`;
+      rows = db
+        .prepare(
+          `SELECT m.* FROM messages m
+           LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
+           WHERE m.group_id IS NULL
+             AND mh.message_id IS NULL
+             AND m.deleted_for_everyone_at IS NULL
+             AND ((m.sender_id = ? AND m.receiver_id = ?) OR (m.sender_id = ? AND m.receiver_id = ?))
+             AND (LOWER(m.body) LIKE ? OR LOWER(COALESCE(m.media_name, '')) LIKE ?)
+           ORDER BY m.created_at ASC
+           LIMIT 100`
+        )
+        .all(user.id, user.id, friendId, friendId, user.id, pattern, pattern) as unknown as MessageDbRow[];
+    } else if (hasBefore) {
+      const descRows = db
+        .prepare(
+          `SELECT m.* FROM messages m
+           LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
+           WHERE m.group_id IS NULL
+             AND mh.message_id IS NULL
+             AND m.created_at < ?
+             AND ((m.sender_id = ? AND m.receiver_id = ?) OR (m.sender_id = ? AND m.receiver_id = ?))
+           ORDER BY m.created_at DESC
+           LIMIT ?`
+        )
+        .all(user.id, rawBefore, user.id, friendId, friendId, user.id, limit + 1) as unknown as MessageDbRow[];
+      hasMore = descRows.length > limit;
+      rows = (hasMore ? descRows.slice(0, limit) : descRows).reverse();
+    } else {
+      const descRows = db
+        .prepare(
+          `SELECT m.* FROM messages m
+           LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
+           WHERE m.group_id IS NULL
+             AND mh.message_id IS NULL
+             AND ((m.sender_id = ? AND m.receiver_id = ?) OR (m.sender_id = ? AND m.receiver_id = ?))
+           ORDER BY m.created_at DESC
+           LIMIT ?`
+        )
+        .all(user.id, user.id, friendId, friendId, user.id, limit + 1) as unknown as MessageDbRow[];
+      hasMore = descRows.length > limit;
+      rows = (hasMore ? descRows.slice(0, limit) : descRows).reverse();
+    }
+
+    const prefs = db
       .prepare(
-        `SELECT * FROM messages
-         WHERE group_id IS NULL
-           AND ((sender_id = ? AND receiver_id = ?) OR (sender_id = ? AND receiver_id = ?))
-         ORDER BY created_at ASC
-         LIMIT 200`
+        `SELECT is_pinned, is_archived, is_muted, is_hidden, hide_previews, screenshot_protection
+         FROM chat_preferences WHERE owner_id = ? AND peer_id = ?`
       )
-      .all(user.id, friendId, friendId, user.id) as Array<{
-      id: string;
-      sender_id: string;
-      receiver_id: string;
-      body: string;
-      image_id: string | null;
-      status: string;
-      created_at: number;
-    }>;
+      .get(user.id, friendId) as
+      | {
+          is_pinned: number;
+          is_archived: number;
+          is_muted: number;
+          is_hidden: number;
+          hide_previews: number;
+          screenshot_protection: number;
+        }
+      | undefined;
 
     res.json({
-      messages: rows.map((m) => ({
-        id: m.id,
-        senderId: m.sender_id,
-        receiverId: m.receiver_id,
-        groupId: null,
-        body: m.body,
-        imageUrl: m.image_id ? `/api/uploads/${m.image_id}` : null,
-        status: m.status,
-        createdAt: m.created_at,
-      })),
+      messages: rows.map((m) => buildChatMessageDto(m, user.id)),
+      hasMore,
+      nextBefore: hasMore && rows.length > 0 ? rows[0].created_at : null,
+      preferences: {
+        isPinned: Boolean(prefs?.is_pinned),
+        isArchived: Boolean(prefs?.is_archived),
+        isMuted: Boolean(prefs?.is_muted),
+        isHidden: Boolean(prefs?.is_hidden),
+        hidePreviews: Boolean(prefs?.hide_previews),
+        screenshotProtection: Boolean(prefs?.screenshot_protection),
+      },
     });
+  });
+
+  router.post('/messages/:friendId/read', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const friendId = req.params.friendId;
+    if (!friendId || isBlockedBetween(user.id, friendId)) {
+      res.status(403).json({ error: 'Cannot update read status.' });
+      return;
+    }
+    if (isChatHiddenByUser(user.id, friendId)) {
+      const unlockTok =
+        typeof req.headers['x-hidden-chat-unlock'] === 'string'
+          ? req.headers['x-hidden-chat-unlock']
+          : '';
+      if (!verifyHiddenChatUnlockToken(user.id, req.sessionId || null, unlockTok)) {
+        res.status(423).json({
+          error: 'Hidden chat is locked.',
+          hiddenChatLocked: true,
+        });
+        return;
+      }
+    }
+
+    const nowTs = Date.now();
+    db.prepare(
+      `INSERT INTO chat_preferences (owner_id, peer_id, last_read_at, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(owner_id, peer_id) DO UPDATE SET
+         last_read_at = MAX(chat_preferences.last_read_at, excluded.last_read_at)`
+    ).run(user.id, friendId, nowTs, nowTs);
+
+    const clearedNotifs = db
+      .prepare(
+        `UPDATE notifications SET is_read = 1
+         WHERE user_id = ? AND category IN ('messages', 'voice_messages')
+           AND related_user_id = ? AND is_read = 0`
+      )
+      .run(user.id, friendId);
+    if (Number(clearedNotifs?.changes || 0) > 0) {
+      sendToUser(user.id, { type: 'notifications:refresh' });
+    }
+
+    if (!shouldExchangeReadReceipts(user.id, friendId)) {
+      res.json({ ok: true, count: 0, readReceiptsDisabled: true });
+      return;
+    }
+
+    const unreadRows = db
+      .prepare(
+        `SELECT id FROM messages
+         WHERE sender_id = ? AND receiver_id = ? AND group_id IS NULL AND status != 'read' AND deleted_for_everyone_at IS NULL`
+      )
+      .all(friendId, user.id) as Array<{ id: string }>;
+
+    if (unreadRows.length > 0) {
+      db.prepare(
+        `UPDATE messages SET status = 'read'
+         WHERE sender_id = ? AND receiver_id = ? AND group_id IS NULL AND status != 'read'`
+      ).run(friendId, user.id);
+
+      sendToUser(friendId, {
+        type: 'chat:status',
+        peerId: user.id,
+        status: 'read',
+        messageIds: unreadRows.map((r) => r.id),
+      });
+    }
+    res.json({ ok: true, count: unreadRows.length });
   });
 
   router.post('/messages/:friendId', requireAuth, (req: AuthedRequest, res) => {
@@ -2030,91 +3254,616 @@ export function createApiRouter(): Router {
       return;
     }
 
-    const body = typeof req.body?.body === 'string' ? req.body.body.trim().slice(0, 2000) : '';
+    const clientMsgId =
+      typeof req.body?.clientMsgId === 'string' && /^[A-Za-z0-9_-]{8,80}$/.test(req.body.clientMsgId)
+        ? req.body.clientMsgId
+        : null;
+
+    if (clientMsgId) {
+      const existing = db
+        .prepare('SELECT * FROM messages WHERE sender_id = ? AND client_msg_id = ?')
+        .get(user.id, clientMsgId) as unknown as MessageDbRow | undefined;
+      if (existing) {
+        res.json({ message: buildChatMessageDto(existing, user.id) });
+        return;
+      }
+    }
+
+    const body = typeof req.body?.body === 'string' ? req.body.body.trim().slice(0, 4000) : '';
     const imageId =
       typeof req.body?.imageId === 'string' && /^[0-9a-f-]{36}$/i.test(req.body.imageId)
         ? req.body.imageId
         : null;
+    const rawMediaUploadId =
+      typeof req.body?.mediaUploadId === 'string' && /^[0-9a-f-]{36}$/i.test(req.body.mediaUploadId)
+        ? req.body.mediaUploadId
+        : null;
 
-    if (!body && !imageId) {
-      res.status(400).json({ error: 'Message text or image is required.' });
+    const uploadRefId = rawMediaUploadId || imageId;
+    let resolvedUpload:
+      | { id: string; owner_id: string; mime_type: string; size_bytes: number; purpose: string }
+      | undefined;
+
+    if (uploadRefId) {
+      resolvedUpload = db
+        .prepare('SELECT id, owner_id, mime_type, size_bytes, purpose FROM uploads WHERE id = ?')
+        .get(uploadRefId) as
+        | { id: string; owner_id: string; mime_type: string; size_bytes: number; purpose: string }
+        | undefined;
+      if (!resolvedUpload) {
+        res.status(400).json({ error: 'Referenced media upload was not found.' });
+        return;
+      }
+      if (resolvedUpload.owner_id !== user.id) {
+        const accessibleMsg = db
+          .prepare(
+            `SELECT 1 FROM messages
+             WHERE (image_id = ? OR media_upload_id = ?)
+               AND deleted_for_everyone_at IS NULL
+               AND (sender_id = ? OR receiver_id = ?)
+             LIMIT 1`
+          )
+          .get(uploadRefId, uploadRefId, user.id, user.id);
+        if (!accessibleMsg) {
+          res.status(403).json({ error: 'You cannot attach another user’s private media.' });
+          return;
+        }
+      }
+    }
+
+    if (!body && !uploadRefId) {
+      res.status(400).json({ error: 'Message text or attachment is required.' });
       return;
     }
+
+    let msgType: 'text' | 'image' | 'video' | 'audio' | 'file' = 'text';
+    const reqType = typeof req.body?.msgType === 'string' ? req.body.msgType : '';
+    if (reqType === 'image' || reqType === 'video' || reqType === 'audio' || reqType === 'file') {
+      msgType = reqType;
+    } else if (resolvedUpload) {
+      if (resolvedUpload.purpose === 'chat_video') msgType = 'video';
+      else if (resolvedUpload.purpose === 'chat_audio') msgType = 'audio';
+      else if (resolvedUpload.purpose === 'chat_file') msgType = 'file';
+      else msgType = 'image';
+    }
+
+    let replyToId: string | null = null;
+    if (typeof req.body?.replyToId === 'string' && /^[0-9a-f-]{36}$/i.test(req.body.replyToId)) {
+      const replyRow = db
+        .prepare(
+          `SELECT id FROM messages
+           WHERE id = ? AND group_id IS NULL
+             AND ((sender_id = ? AND receiver_id = ?) OR (sender_id = ? AND receiver_id = ?))`
+        )
+        .get(req.body.replyToId, user.id, friendId, friendId, user.id) as { id: string } | undefined;
+      if (replyRow) {
+        replyToId = replyRow.id;
+      }
+    }
+
+    let forwardedFromId: string | null = null;
+    if (
+      typeof req.body?.forwardedFromId === 'string' &&
+      /^[0-9a-f-]{36}$/i.test(req.body.forwardedFromId)
+    ) {
+      const fwdRow = db
+        .prepare(
+          `SELECT id FROM messages
+           WHERE id = ? AND (sender_id = ? OR receiver_id = ?) AND deleted_for_everyone_at IS NULL`
+        )
+        .get(req.body.forwardedFromId, user.id, user.id) as { id: string } | undefined;
+      if (fwdRow) {
+        forwardedFromId = fwdRow.id;
+      }
+    }
+
+    const mediaName =
+      typeof req.body?.mediaName === 'string' && req.body.mediaName.trim()
+        ? sanitizeUploadFileName(req.body.mediaName)
+        : null;
+    const rawDuration = Number(req.body?.mediaDurationSec);
+    const mediaDurationSec =
+      Number.isFinite(rawDuration) && rawDuration > 0 ? Math.min(3600, Math.round(rawDuration * 10) / 10) : 0;
 
     const id = crypto.randomUUID();
     const now = Date.now();
     const delivered = isUserOnline(friendId) ? 'delivered' : 'sent';
+    const effectiveImageId = msgType === 'image' ? uploadRefId : null;
 
     db.prepare(
-      `INSERT INTO messages (id, sender_id, receiver_id, group_id, body, image_id, status, created_at)
-       VALUES (?, ?, ?, NULL, ?, ?, ?, ?)`
-    ).run(id, user.id, friendId, body, imageId, delivered, now);
-
-    const message = {
+      `INSERT INTO messages (
+         id, sender_id, receiver_id, group_id, body, image_id, status, created_at,
+         client_msg_id, msg_type, media_upload_id, media_mime, media_name, media_size,
+         media_duration_sec, reply_to_id, forwarded_from_id
+       )
+       VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
       id,
-      senderId: user.id,
-      receiverId: friendId,
-      groupId: null,
+      user.id,
+      friendId,
       body,
-      imageUrl: imageId ? `/api/uploads/${imageId}` : null,
-      status: delivered,
-      createdAt: now,
-    };
+      effectiveImageId,
+      delivered,
+      now,
+      clientMsgId,
+      msgType,
+      uploadRefId,
+      resolvedUpload?.mime_type || null,
+      mediaName,
+      resolvedUpload?.size_bytes || 0,
+      mediaDurationSec,
+      replyToId,
+      forwardedFromId
+    );
+
+    const savedRow = db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as unknown as MessageDbRow;
+    const recipientPrefs = db
+      .prepare(
+        'SELECT is_muted, is_hidden, hide_previews FROM chat_preferences WHERE owner_id = ? AND peer_id = ?'
+      )
+      .get(friendId, user.id) as
+      | { is_muted: number; is_hidden: number; hide_previews: number }
+      | undefined;
+    const recipientPrivacy = getPrivacySettings(friendId);
+    const recipientNotifSettings = getNotificationSettings(friendId);
+    const isHiddenChat = Boolean(recipientPrefs?.is_hidden);
+
+    let isReplyToRecipient = false;
+    if (replyToId) {
+      const replyTarget = db
+        .prepare('SELECT sender_id FROM messages WHERE id = ?')
+        .get(replyToId) as { sender_id: string } | undefined;
+      isReplyToRecipient = Boolean(replyTarget && replyTarget.sender_id === friendId);
+    }
+
+    const recipientSavedNames = getSavedContactNamesByOwner(friendId);
+    const rawSenderName =
+      recipientSavedNames.byUserId.get(user.id) ||
+      recipientSavedNames.byPhone.get(user.phone_e164) ||
+      user.display_name ||
+      user.phone_e164;
+    const rawAvatarUrl = user.avatar_id ? `/api/uploads/${user.avatar_id}` : null;
+
+    const preview = buildSafeMessageNotificationPreview({
+      senderName: rawSenderName,
+      senderAvatarUrl: rawAvatarUrl,
+      msgType,
+      body,
+      mediaName,
+      mediaDurationSec,
+      isHiddenChat,
+      hideHiddenChatPreviews: recipientPrivacy.hideHiddenChatPreviews,
+      chatHidePreviews: Boolean(recipientPrefs?.hide_previews),
+      previewMode: recipientNotifSettings.messagePreviewMode,
+      isReply: isReplyToRecipient,
+    });
+
+    const notifCategory = msgType === 'audio' ? 'voice_messages' : 'messages';
+    const dedupKey = `dm:${id}`;
+    const shouldAlert = recipientNotifSettings.messagesEnabled && !recipientPrefs?.is_muted;
 
     sendToUser(friendId, {
       type: 'chat:message',
-      message,
-      senderName: user.display_name || user.phone_e164,
+      message: buildChatMessageDto(savedRow, friendId),
+      senderName: preview.hideSender ? 'Hidden Chat' : rawSenderName,
+      senderAvatarUrl: preview.avatarUrl,
+      notificationTitle: preview.title,
+      notificationBody: preview.body,
+      notificationCategory: notifCategory,
+      previewMode: recipientNotifSettings.messagePreviewMode,
+      isMutedByRecipient: !shouldAlert,
+      isHiddenByRecipient: isHiddenChat,
+      suppressPreview: preview.suppressPreview,
+      isReplyToRecipient,
+      dedupKey,
+      openTargetType: isHiddenChat ? 'hidden_chats' : 'chat',
+      openTargetId: isHiddenChat ? null : user.id,
     });
 
-    res.json({ message });
+    if (shouldAlert) {
+      createAppNotification({
+        userId: friendId,
+        type: msgType === 'audio' ? 'chat_voice' : 'chat_message',
+        category: notifCategory,
+        title: preview.title,
+        body: preview.body,
+        relatedUserId: user.id,
+        avatarUrl: preview.avatarUrl,
+        senderName: preview.hideSender ? null : rawSenderName,
+        dedupKey,
+        meta: {
+          targetType: isHiddenChat ? 'hidden_chats' : 'chat',
+          targetId: isHiddenChat ? null : user.id,
+          messageId: id,
+          msgType,
+          isHiddenChat,
+          suppressPreview: preview.suppressPreview,
+          previewMode: recipientNotifSettings.messagePreviewMode,
+          isReply: isReplyToRecipient,
+        },
+        createdAt: now,
+        emitRealtimeEvent: true,
+      });
+    }
+
+    res.json({ message: buildChatMessageDto(savedRow, user.id) });
   });
 
-  const buildChatGroupResponse = (
-    groupRow: {
-      id: string;
-      name: string;
-      creator_id: string;
-      created_at: number;
-      updated_at: number;
-    },
-    viewerId: string
-  ) => {
+  router.patch('/messages/:messageId', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const messageId = req.params.messageId;
+    const row = db
+      .prepare('SELECT * FROM messages WHERE id = ? AND group_id IS NULL')
+      .get(messageId) as unknown as MessageDbRow | undefined;
+    if (!row || row.sender_id !== user.id) {
+      res.status(403).json({ error: 'You can only edit your own messages.' });
+      return;
+    }
+    if (row.deleted_for_everyone_at) {
+      res.status(400).json({ error: 'Deleted messages cannot be edited.' });
+      return;
+    }
+    if (Date.now() - row.created_at > 24 * 60 * 60_000) {
+      res.status(400).json({ error: 'Messages can only be edited within 24 hours.' });
+      return;
+    }
+    if (isBlockedBetween(user.id, row.receiver_id)) {
+      res.status(403).json({ error: 'Cannot edit message for blocked user.' });
+      return;
+    }
+
+    const nextBody = typeof req.body?.body === 'string' ? req.body.body.trim().slice(0, 4000) : '';
+    const hasAttachment = Boolean(row.image_id || row.media_upload_id);
+    if (!nextBody && !hasAttachment) {
+      res.status(400).json({ error: 'Edited message cannot be empty.' });
+      return;
+    }
+
+    const editedAt = Date.now();
+    db.prepare('UPDATE messages SET body = ?, edited_at = ? WHERE id = ?').run(
+      nextBody,
+      editedAt,
+      messageId
+    );
+    const updatedRow = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId) as unknown as MessageDbRow;
+
+    sendToUser(row.receiver_id, {
+      type: 'chat:message_updated',
+      message: buildChatMessageDto(updatedRow, row.receiver_id),
+    });
+    sendToUser(user.id, {
+      type: 'chat:message_updated',
+      message: buildChatMessageDto(updatedRow, user.id),
+    });
+
+    res.json({ message: buildChatMessageDto(updatedRow, user.id) });
+  });
+
+  router.delete('/messages/:messageId', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const messageId = req.params.messageId;
+    const scope = req.query.scope === 'everyone' ? 'everyone' : 'me';
+
+    const row = db
+      .prepare('SELECT * FROM messages WHERE id = ? AND group_id IS NULL')
+      .get(messageId) as unknown as MessageDbRow | undefined;
+    if (!row || (row.sender_id !== user.id && row.receiver_id !== user.id)) {
+      res.status(404).json({ error: 'Message not found.' });
+      return;
+    }
+
+    if (scope === 'everyone') {
+      if (row.sender_id !== user.id) {
+        res.status(403).json({ error: 'Only the sender can delete a message for everyone.' });
+        return;
+      }
+      const deletedAt = Date.now();
+      db.prepare(
+        `UPDATE messages
+         SET deleted_for_everyone_at = ?, body = '', image_id = NULL, media_upload_id = NULL
+         WHERE id = ?`
+      ).run(deletedAt, messageId);
+      db.prepare('DELETE FROM message_reactions WHERE message_id = ?').run(messageId);
+
+      const updatedRow = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId) as unknown as MessageDbRow;
+      sendToUser(row.receiver_id, {
+        type: 'chat:message_updated',
+        message: buildChatMessageDto(updatedRow, row.receiver_id),
+      });
+      sendToUser(user.id, {
+        type: 'chat:message_updated',
+        message: buildChatMessageDto(updatedRow, user.id),
+      });
+      res.json({ ok: true, scope: 'everyone', message: buildChatMessageDto(updatedRow, user.id) });
+      return;
+    }
+
+    db.prepare(
+      `INSERT OR IGNORE INTO message_hidden (message_id, user_id, hidden_at) VALUES (?, ?, ?)`
+    ).run(messageId, user.id, Date.now());
+    res.json({ ok: true, scope: 'me', messageId });
+  });
+
+  router.post('/messages/:messageId/reaction', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const messageId = req.params.messageId;
+    const row = db
+      .prepare('SELECT * FROM messages WHERE id = ? AND group_id IS NULL')
+      .get(messageId) as unknown as MessageDbRow | undefined;
+    if (!row || (row.sender_id !== user.id && row.receiver_id !== user.id)) {
+      res.status(404).json({ error: 'Message not found.' });
+      return;
+    }
+    if (row.deleted_for_everyone_at) {
+      res.status(400).json({ error: 'Cannot react to a deleted message.' });
+      return;
+    }
+    const peerId = row.sender_id === user.id ? row.receiver_id : row.sender_id;
+    if (isBlockedBetween(user.id, peerId)) {
+      res.status(403).json({ error: 'Cannot react in a blocked chat.' });
+      return;
+    }
+
+    const emoji = typeof req.body?.emoji === 'string' ? req.body.emoji.trim().slice(0, 16) : '';
+    const existing = db
+      .prepare('SELECT emoji FROM message_reactions WHERE message_id = ? AND user_id = ?')
+      .get(messageId, user.id) as { emoji: string } | undefined;
+
+    if (!emoji || (existing && existing.emoji === emoji)) {
+      db.prepare('DELETE FROM message_reactions WHERE message_id = ? AND user_id = ?').run(
+        messageId,
+        user.id
+      );
+    } else {
+      db.prepare(
+        `INSERT INTO message_reactions (message_id, user_id, emoji, created_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(message_id, user_id) DO UPDATE SET emoji = excluded.emoji, created_at = excluded.created_at`
+      ).run(messageId, user.id, emoji, Date.now());
+    }
+
+    sendToUser(peerId, {
+      type: 'chat:message_updated',
+      message: buildChatMessageDto(row, peerId),
+    });
+    sendToUser(user.id, {
+      type: 'chat:message_updated',
+      message: buildChatMessageDto(row, user.id),
+    });
+
+    res.json({ message: buildChatMessageDto(row, user.id) });
+  });
+
+  interface GroupDbRow {
+    id: string;
+    name: string;
+    description: string;
+    avatar_id: string | null;
+    creator_id: string;
+    who_can_send: 'all' | 'admins';
+    who_can_edit_info: 'admins' | 'all';
+    who_can_add_members: 'admins' | 'all';
+    who_can_invite: 'admins' | 'all';
+    who_can_send_media: 'all' | 'admins';
+    invite_token: string | null;
+    invite_revoked_at: number | null;
+    created_at: number;
+    updated_at: number;
+  }
+
+  type GroupRole = 'owner' | 'admin' | 'member';
+  type GroupNotifyMode = 'all' | 'mentions' | 'mute';
+
+  function isGroupAdminRole(role: string | undefined | null): boolean {
+    return role === 'owner' || role === 'admin';
+  }
+
+  function generateGroupInviteToken(): string {
+    return `EC-GRP-${crypto.randomBytes(8).toString('hex').toUpperCase()}`;
+  }
+
+  function getGroupMembership(groupId: string, userId: string) {
+    return db
+      .prepare(
+        `SELECT group_id, user_id, joined_at, role, muted, notify_mode, last_read_at, added_by
+         FROM chat_group_members
+         WHERE group_id = ? AND user_id = ?`
+      )
+      .get(groupId, userId) as
+      | {
+          group_id: string;
+          user_id: string;
+          joined_at: number;
+          role: GroupRole;
+          muted: number;
+          notify_mode: GroupNotifyMode;
+          last_read_at: number;
+          added_by: string | null;
+        }
+      | undefined;
+  }
+
+  function createGroupNotification(params: {
+    userId: string;
+    type: string;
+    title: string;
+    body: string;
+    groupId: string;
+    relatedUserId?: string | null;
+    avatarUrl?: string | null;
+    senderName?: string | null;
+    dedupKey?: string | null;
+    meta?: Record<string, unknown>;
+  }): void {
+    createAppNotification({
+      userId: params.userId,
+      type: params.type,
+      category: 'groups',
+      title: params.title,
+      body: params.body,
+      relatedUserId: params.relatedUserId || null,
+      groupId: params.groupId,
+      avatarUrl: params.avatarUrl || null,
+      senderName: params.senderName || null,
+      dedupKey: params.dedupKey || null,
+      meta: {
+        targetType: params.type === 'group_invite' ? 'group_invites' : 'group',
+        targetId: params.groupId,
+        ...(params.meta || {}),
+      },
+      emitRealtimeEvent: true,
+    });
+  }
+
+  function broadcastToGroupMembers(
+    groupId: string,
+    payloadBuilder: (memberId: string) => Record<string, unknown> | null,
+    excludeUserId?: string
+  ): void {
+    const members = db
+      .prepare('SELECT user_id FROM chat_group_members WHERE group_id = ?')
+      .all(groupId) as Array<{ user_id: string }>;
+    for (const m of members) {
+      if (excludeUserId && m.user_id === excludeUserId) continue;
+      const payload = payloadBuilder(m.user_id);
+      if (payload) {
+        sendToUser(m.user_id, payload);
+      }
+    }
+  }
+
+  function insertGroupSystemMessage(params: {
+    groupId: string;
+    actorId: string;
+    eventKey: string;
+    body: string;
+  }) {
+    const id = crypto.randomUUID();
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO messages (
+         id, sender_id, receiver_id, group_id, body, msg_type, system_event, status, created_at
+       )
+       VALUES (?, ?, ?, ?, ?, 'system', ?, 'delivered', ?)`
+    ).run(id, params.actorId, params.actorId, params.groupId, params.body.slice(0, 400), params.eventKey, now);
+    db.prepare('UPDATE chat_groups SET updated_at = ? WHERE id = ?').run(now, params.groupId);
+
+    const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as unknown as MessageDbRow;
+    broadcastToGroupMembers(params.groupId, (memberId) => {
+      if (memberId !== params.actorId && isBlockedBetween(params.actorId, memberId)) return null;
+      return {
+        type: 'chat:message',
+        message: buildChatMessageDto(row, memberId),
+        groupId: params.groupId,
+        isSystem: true,
+        isMutedByRecipient: true,
+      };
+    });
+    return row;
+  }
+
+  function validateGroupAvatarUpload(avatarIdRaw: unknown, ownerId: string): string | null | undefined {
+    if (avatarIdRaw === null) return null;
+    if (typeof avatarIdRaw !== 'string' || !avatarIdRaw.trim()) return undefined;
+    const candidate = avatarIdRaw.trim();
+    if (!/^[0-9a-f-]{36}$/i.test(candidate)) return undefined;
+    const upload = db
+      .prepare('SELECT id, owner_id, purpose FROM uploads WHERE id = ?')
+      .get(candidate) as { id: string; owner_id: string; purpose: string } | undefined;
+    if (!upload || upload.owner_id !== ownerId) return undefined;
+    if (upload.purpose !== 'group_avatar' && upload.purpose !== 'avatar') return undefined;
+    return upload.id;
+  }
+
+  function getPinnedMessagesForGroup(groupId: string, viewerId: string) {
+    const rows = db
+      .prepare(
+        `SELECT m.*, gp.pinned_by, gp.pinned_at
+         FROM group_pinned_messages gp
+         INNER JOIN messages m ON m.id = gp.message_id
+         LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
+         WHERE gp.group_id = ?
+           AND m.deleted_for_everyone_at IS NULL
+           AND mh.message_id IS NULL
+         ORDER BY gp.pinned_at DESC
+         LIMIT 20`
+      )
+      .all(viewerId, groupId) as unknown as Array<
+      MessageDbRow & { pinned_by: string; pinned_at: number }
+    >;
+
+    return rows
+      .filter((r) => r.sender_id === viewerId || !isBlockedBetween(viewerId, r.sender_id))
+      .map((r) => ({
+        ...buildChatMessageDto(r, viewerId),
+        pinnedBy: r.pinned_by,
+        pinnedAt: r.pinned_at,
+        isPinned: true,
+      }));
+  }
+
+  const buildChatGroupResponse = (groupRow: GroupDbRow, viewerId: string) => {
     const memberRows = db
       .prepare(
-        `SELECT u.*
+        `SELECT u.*, gm.role AS gm_role, gm.joined_at AS gm_joined_at, gm.added_by AS gm_added_by,
+                gm.muted AS gm_muted, gm.notify_mode AS gm_notify_mode, gm.last_read_at AS gm_last_read_at
          FROM chat_group_members gm
          INNER JOIN users u ON u.id = gm.user_id
          WHERE gm.group_id = ?
-         ORDER BY CASE WHEN u.id = ? THEN 0 ELSE 1 END, gm.joined_at ASC`
+         ORDER BY CASE gm.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, gm.joined_at ASC`
       )
-      .all(groupRow.id, groupRow.creator_id) as unknown as UserRow[];
+      .all(groupRow.id) as unknown as Array<
+      UserRow & {
+        gm_role: GroupRole;
+        gm_joined_at: number;
+        gm_added_by: string | null;
+        gm_muted: number;
+        gm_notify_mode: GroupNotifyMode;
+        gm_last_read_at: number;
+      }
+    >;
+
+    const viewerMembership = memberRows.find((m) => m.id === viewerId);
+    const myRole: GroupRole = viewerMembership?.gm_role || 'member';
+    const myMuted = Boolean(viewerMembership?.gm_muted) || viewerMembership?.gm_notify_mode === 'mute';
+    const myNotifyMode: GroupNotifyMode = viewerMembership?.gm_notify_mode || (myMuted ? 'mute' : 'all');
+    const lastReadAt = Number(viewerMembership?.gm_last_read_at || 0);
 
     const members = memberRows
       .filter((m) => m.id === viewerId || !isBlockedBetween(viewerId, m.id))
-      .map((m) => ({
-        ...getPublicUserView(m, m.id === viewerId || areFriends(viewerId, m.id)),
-        lastSeenAt: m.show_online_status ? m.last_seen_at : 0,
-        online: m.show_online_status ? isUserOnline(m.id) : false,
-        showOnlineStatus: Boolean(m.show_online_status),
-      }));
+      .map((m) => {
+        const pub = getPublicUserView(m, m.id === viewerId || areFriends(viewerId, m.id));
+        const masked = applyPrivacyToPublicUser(viewerId, m, pub, isUserOnline);
+        return {
+          ...masked,
+          role: (m.gm_role || 'member') as GroupRole,
+          joinedAt: m.gm_joined_at,
+          addedBy: m.gm_added_by || null,
+        };
+      });
 
     const lastMsgRow = db
       .prepare(
-        `SELECT m.id, m.sender_id, m.body, m.image_id, m.created_at,
+        `SELECT m.id, m.sender_id, m.body, m.image_id, m.msg_type, m.media_name,
+                m.deleted_for_everyone_at, m.system_event, m.created_at,
                 u.display_name AS sender_name, u.phone_e164 AS sender_phone
          FROM messages m
          INNER JOIN users u ON u.id = m.sender_id
-         WHERE m.group_id = ?
+         LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
+         WHERE m.group_id = ? AND mh.message_id IS NULL
          ORDER BY m.created_at DESC
          LIMIT 1`
       )
-      .get(groupRow.id) as
+      .get(viewerId, groupRow.id) as
       | {
           id: string;
           sender_id: string;
           body: string;
           image_id: string | null;
+          msg_type: string;
+          media_name: string | null;
+          deleted_for_everyone_at: number | null;
+          system_event: string | null;
           created_at: number;
           sender_name: string;
           sender_phone: string;
@@ -2122,22 +3871,86 @@ export function createApiRouter(): Router {
       | undefined;
 
     const lastMessage =
-      lastMsgRow && !isBlockedBetween(viewerId, lastMsgRow.sender_id)
+      lastMsgRow && (lastMsgRow.sender_id === viewerId || !isBlockedBetween(viewerId, lastMsgRow.sender_id))
         ? {
             id: lastMsgRow.id,
             senderId: lastMsgRow.sender_id,
             senderName: lastMsgRow.sender_name || lastMsgRow.sender_phone || 'Member',
-            body: lastMsgRow.body,
-            hasImage: Boolean(lastMsgRow.image_id),
+            body: lastMsgRow.deleted_for_everyone_at ? '' : lastMsgRow.body,
+            hasImage:
+              !lastMsgRow.deleted_for_everyone_at &&
+              (Boolean(lastMsgRow.image_id) || lastMsgRow.msg_type === 'image'),
+            msgType: lastMsgRow.deleted_for_everyone_at ? 'text' : lastMsgRow.msg_type || 'text',
+            mediaName: lastMsgRow.deleted_for_everyone_at ? null : lastMsgRow.media_name,
+            deletedForEveryone: Boolean(lastMsgRow.deleted_for_everyone_at),
+            systemEvent: lastMsgRow.system_event || null,
             createdAt: lastMsgRow.created_at,
           }
         : null;
 
+    const unreadRow = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM messages m
+         LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
+         WHERE m.group_id = ?
+           AND m.created_at > ?
+           AND m.sender_id != ?
+           AND m.msg_type != 'system'
+           AND m.deleted_for_everyone_at IS NULL
+           AND mh.message_id IS NULL`
+      )
+      .get(viewerId, groupRow.id, lastReadAt, viewerId) as { cnt: number } | undefined;
+
+    const pinnedCountRow = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM group_pinned_messages gp
+         INNER JOIN messages m ON m.id = gp.message_id
+         LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
+         WHERE gp.group_id = ? AND m.deleted_for_everyone_at IS NULL AND mh.message_id IS NULL`
+      )
+      .get(viewerId, groupRow.id) as { cnt: number } | undefined;
+
+    const canInvite =
+      isGroupAdminRole(myRole) || (groupRow.who_can_invite || 'admins') === 'all';
+    let inviteToken: string | null = null;
+    if (canInvite) {
+      inviteToken = groupRow.invite_token || null;
+      if (!inviteToken && !groupRow.invite_revoked_at) {
+        inviteToken = generateGroupInviteToken();
+        db.prepare('UPDATE chat_groups SET invite_token = ? WHERE id = ?').run(inviteToken, groupRow.id);
+      }
+    }
+
+    const pendingInviteRow = canInvite
+      ? (db
+          .prepare("SELECT COUNT(*) AS cnt FROM group_invitations WHERE group_id = ? AND status = 'pending'")
+          .get(groupRow.id) as { cnt: number } | undefined)
+      : undefined;
+
     return {
       id: groupRow.id,
       name: groupRow.name,
+      description: groupRow.description || '',
+      avatarUrl: groupRow.avatar_id ? `/api/uploads/${groupRow.avatar_id}` : null,
       creatorId: groupRow.creator_id,
+      myRole,
+      myMuted,
+      myNotifyMode,
+      permissions: {
+        whoCanSend: (groupRow.who_can_send === 'admins' ? 'admins' : 'all') as 'all' | 'admins',
+        whoCanEditInfo: (groupRow.who_can_edit_info === 'all' ? 'all' : 'admins') as 'admins' | 'all',
+        whoCanAddMembers: (groupRow.who_can_add_members === 'all' ? 'all' : 'admins') as 'admins' | 'all',
+        whoCanInvite: (groupRow.who_can_invite === 'all' ? 'all' : 'admins') as 'admins' | 'all',
+        whoCanSendMedia: (groupRow.who_can_send_media === 'admins' ? 'admins' : 'all') as 'all' | 'admins',
+      },
+      inviteToken,
+      unreadCount: Number(unreadRow?.cnt || 0),
+      pinnedCount: Number(pinnedCountRow?.cnt || 0),
+      pendingInviteCount: Number(pendingInviteRow?.cnt || 0),
       members,
+      memberCount: memberRows.length,
       lastMessage,
       lastActivityAt: lastMessage ? lastMessage.createdAt : groupRow.updated_at || groupRow.created_at,
       createdAt: groupRow.created_at,
@@ -2154,13 +3967,7 @@ export function createApiRouter(): Router {
          WHERE gm.user_id = ?
          ORDER BY g.updated_at DESC`
       )
-      .all(user.id) as Array<{
-      id: string;
-      name: string;
-      creator_id: string;
-      created_at: number;
-      updated_at: number;
-    }>;
+      .all(user.id) as unknown as GroupDbRow[];
 
     res.json({
       groups: rows.map((g) => buildChatGroupResponse(g, user.id)),
@@ -2175,203 +3982,1876 @@ export function createApiRouter(): Router {
     }
 
     const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 80) : '';
+    const description =
+      typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 300) : '';
     const rawMembers = Array.isArray(req.body?.memberIds) ? req.body.memberIds : [];
     if (!name) {
       res.status(400).json({ error: 'Group name is required.' });
       return;
     }
 
+    let validatedAvatarId: string | null = null;
+    if (req.body?.avatarId !== undefined && req.body?.avatarId !== null) {
+      const checked = validateGroupAvatarUpload(req.body.avatarId, user.id);
+      if (checked === undefined) {
+        res.status(400).json({ error: 'Invalid group profile photo.' });
+        return;
+      }
+      validatedAvatarId = checked;
+    }
+
     const memberIdSet = new Set<string>([user.id]);
+    const skippedPrivacyUserIds: string[] = [];
+    let firstPrivacyReason = '';
     const checkUserStmt = db.prepare('SELECT id FROM users WHERE id = ?');
     for (const candidate of rawMembers) {
       if (typeof candidate !== 'string') continue;
       const cid = candidate.trim();
       if (!cid || cid === user.id || isBlockedBetween(user.id, cid)) continue;
-      if (checkUserStmt.get(cid)) {
-        memberIdSet.add(cid);
+      if (!checkUserStmt.get(cid)) continue;
+      const privCheck = canAddUserToGroupByPrivacy(user.id, cid);
+      if (!privCheck.allowed) {
+        skippedPrivacyUserIds.push(cid);
+        if (!firstPrivacyReason && privCheck.reason) {
+          firstPrivacyReason = privCheck.reason;
+        }
+        continue;
       }
-      if (memberIdSet.size >= 50) break;
+      memberIdSet.add(cid);
+      if (memberIdSet.size >= 100) break;
     }
 
     if (memberIdSet.size < 2) {
+      if (skippedPrivacyUserIds.length > 0) {
+        res.status(403).json({
+          error:
+            firstPrivacyReason ||
+            'Selected contacts do not allow being added to groups directly. Create or share an invite link instead.',
+          skippedPrivacyUserIds,
+        });
+        return;
+      }
       res.status(400).json({ error: 'Select at least one participant to create a group.' });
       return;
     }
 
     const groupId = crypto.randomUUID();
     const now = Date.now();
+    const inviteToken = generateGroupInviteToken();
+
     db.prepare(
-      `INSERT INTO chat_groups (id, name, creator_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?)`
-    ).run(groupId, name, user.id, now, now);
+      `INSERT INTO chat_groups (
+         id, name, description, avatar_id, creator_id, invite_token, created_at, updated_at
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(groupId, name, description, validatedAvatarId, user.id, inviteToken, now, now);
 
     const insertMemberStmt = db.prepare(
-      `INSERT OR IGNORE INTO chat_group_members (group_id, user_id, joined_at) VALUES (?, ?, ?)`
+      `INSERT OR IGNORE INTO chat_group_members (
+         group_id, user_id, joined_at, role, muted, notify_mode, last_read_at, added_by
+       )
+       VALUES (?, ?, ?, ?, 0, 'all', ?, ?)`
     );
     for (const memberId of memberIdSet) {
-      insertMemberStmt.run(groupId, memberId, now);
+      insertMemberStmt.run(
+        groupId,
+        memberId,
+        now,
+        memberId === user.id ? 'owner' : 'member',
+        now,
+        memberId === user.id ? null : user.id
+      );
     }
 
+    const creatorName = user.display_name || user.phone_e164;
+    insertGroupSystemMessage({
+      groupId,
+      actorId: user.id,
+      eventKey: 'created',
+      body: `${creatorName} created the group "${name}"`,
+    });
+
     for (const memberId of memberIdSet) {
+      if (memberId !== user.id) {
+        createGroupNotification({
+          userId: memberId,
+          type: 'group_added',
+          title: `Added to ${name}`,
+          body: `${creatorName} added you to the group "${name}".`,
+          groupId,
+          relatedUserId: user.id,
+        });
+      }
       sendToUser(memberId, { type: 'groups:refresh', groupId });
     }
 
-    const createdRow = db.prepare('SELECT * FROM chat_groups WHERE id = ?').get(groupId) as {
-      id: string;
-      name: string;
-      creator_id: string;
-      created_at: number;
-      updated_at: number;
-    };
-    res.json({ group: buildChatGroupResponse(createdRow, user.id) });
+    const createdRow = db.prepare('SELECT * FROM chat_groups WHERE id = ?').get(groupId) as unknown as GroupDbRow;
+    res.json({
+      group: buildChatGroupResponse(createdRow, user.id),
+      skippedPrivacyUserIds,
+    });
   });
 
-  router.get('/groups/:groupId/messages', requireAuth, (req: AuthedRequest, res) => {
+  router.get('/groups/:groupId', requireAuth, (req: AuthedRequest, res) => {
     const user = req.user!;
     const groupId = req.params.groupId;
-    const isMember = db
-      .prepare('SELECT 1 FROM chat_group_members WHERE group_id = ? AND user_id = ?')
-      .get(groupId, user.id);
-    if (!isMember) {
+    const membership = getGroupMembership(groupId, user.id);
+    if (!membership) {
       res.status(403).json({ error: 'You are not a participant in this group.' });
+      return;
+    }
+    const groupRow = db.prepare('SELECT * FROM chat_groups WHERE id = ?').get(groupId) as unknown as GroupDbRow | undefined;
+    if (!groupRow) {
+      res.status(404).json({ error: 'Group not found.' });
+      return;
+    }
+    res.json({
+      group: buildChatGroupResponse(groupRow, user.id),
+      pinnedMessages: getPinnedMessagesForGroup(groupId, user.id),
+    });
+  });
+
+  router.patch('/groups/:groupId', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const groupId = req.params.groupId;
+    const membership = getGroupMembership(groupId, user.id);
+    if (!membership) {
+      res.status(403).json({ error: 'You are not a participant in this group.' });
+      return;
+    }
+    const groupRow = db.prepare('SELECT * FROM chat_groups WHERE id = ?').get(groupId) as unknown as GroupDbRow | undefined;
+    if (!groupRow) {
+      res.status(404).json({ error: 'Group not found.' });
+      return;
+    }
+
+    const isAdmin = isGroupAdminRole(membership.role);
+    const hasInfoUpdate =
+      req.body?.name !== undefined ||
+      req.body?.description !== undefined ||
+      req.body?.avatarId !== undefined;
+    const hasPermUpdate =
+      req.body?.permissions !== undefined ||
+      req.body?.whoCanSend !== undefined ||
+      req.body?.whoCanEditInfo !== undefined ||
+      req.body?.whoCanAddMembers !== undefined ||
+      req.body?.whoCanInvite !== undefined ||
+      req.body?.whoCanSendMedia !== undefined;
+
+    if (!hasInfoUpdate && !hasPermUpdate) {
+      res.status(400).json({ error: 'No updates supplied.' });
+      return;
+    }
+
+    if (hasPermUpdate && !isAdmin) {
+      res.status(403).json({ error: 'Only the group owner or admins can change group permissions.' });
+      return;
+    }
+
+    if (hasInfoUpdate && groupRow.who_can_edit_info !== 'all' && !isAdmin) {
+      res.status(403).json({ error: 'Only group admins are allowed to edit group info.' });
+      return;
+    }
+
+    let nextName = groupRow.name;
+    if (typeof req.body?.name === 'string') {
+      const trimmed = req.body.name.trim().slice(0, 80);
+      if (!trimmed) {
+        res.status(400).json({ error: 'Group name cannot be empty.' });
+        return;
+      }
+      nextName = trimmed;
+    }
+
+    const nextDesc =
+      typeof req.body?.description === 'string'
+        ? req.body.description.trim().slice(0, 300)
+        : groupRow.description;
+
+    let nextAvatarId = groupRow.avatar_id;
+    if (req.body?.avatarId !== undefined) {
+      const checked = validateGroupAvatarUpload(req.body.avatarId, user.id);
+      if (checked === undefined && req.body.avatarId !== null) {
+        res.status(400).json({ error: 'Invalid group photo upload.' });
+        return;
+      }
+      nextAvatarId = checked ?? null;
+    }
+
+    const permsInput =
+      req.body?.permissions && typeof req.body.permissions === 'object' ? req.body.permissions : req.body;
+    const nextWhoCanSend =
+      permsInput?.whoCanSend === 'admins' || permsInput?.whoCanSend === 'all'
+        ? permsInput.whoCanSend
+        : groupRow.who_can_send;
+    const nextWhoCanEditInfo =
+      permsInput?.whoCanEditInfo === 'admins' || permsInput?.whoCanEditInfo === 'all'
+        ? permsInput.whoCanEditInfo
+        : groupRow.who_can_edit_info;
+    const nextWhoCanAddMembers =
+      permsInput?.whoCanAddMembers === 'admins' || permsInput?.whoCanAddMembers === 'all'
+        ? permsInput.whoCanAddMembers
+        : groupRow.who_can_add_members;
+    const nextWhoCanInvite =
+      permsInput?.whoCanInvite === 'admins' || permsInput?.whoCanInvite === 'all'
+        ? permsInput.whoCanInvite
+        : groupRow.who_can_invite;
+    const nextWhoCanSendMedia =
+      permsInput?.whoCanSendMedia === 'admins' || permsInput?.whoCanSendMedia === 'all'
+        ? permsInput.whoCanSendMedia
+        : groupRow.who_can_send_media;
+
+    const now = Date.now();
+    db.prepare(
+      `UPDATE chat_groups
+       SET name = ?, description = ?, avatar_id = ?,
+           who_can_send = ?, who_can_edit_info = ?, who_can_add_members = ?,
+           who_can_invite = ?, who_can_send_media = ?, updated_at = ?
+       WHERE id = ?`
+    ).run(
+      nextName,
+      nextDesc,
+      nextAvatarId,
+      nextWhoCanSend,
+      nextWhoCanEditInfo,
+      nextWhoCanAddMembers,
+      nextWhoCanInvite,
+      nextWhoCanSendMedia,
+      now,
+      groupId
+    );
+
+    const actorName = user.display_name || user.phone_e164;
+    let infoNoticeText = '';
+    if (nextName !== groupRow.name) {
+      infoNoticeText = `${actorName} changed the group name to "${nextName}"`;
+      insertGroupSystemMessage({
+        groupId,
+        actorId: user.id,
+        eventKey: 'info_updated',
+        body: infoNoticeText,
+      });
+    } else if (hasInfoUpdate) {
+      infoNoticeText = `${actorName} updated the group info`;
+      insertGroupSystemMessage({
+        groupId,
+        actorId: user.id,
+        eventKey: 'info_updated',
+        body: infoNoticeText,
+      });
+    } else if (hasPermUpdate) {
+      infoNoticeText = `${actorName} updated group permissions`;
+      insertGroupSystemMessage({
+        groupId,
+        actorId: user.id,
+        eventKey: 'permissions_updated',
+        body: infoNoticeText,
+      });
+    }
+
+    const updatedRow = db.prepare('SELECT * FROM chat_groups WHERE id = ?').get(groupId) as unknown as GroupDbRow;
+    const grpAvatar = updatedRow.avatar_id ? `/api/uploads/${updatedRow.avatar_id}` : null;
+
+    if (infoNoticeText) {
+      const otherMembers = db
+        .prepare('SELECT user_id, muted, notify_mode FROM chat_group_members WHERE group_id = ? AND user_id != ?')
+        .all(groupId, user.id) as Array<{ user_id: string; muted: number; notify_mode: string }>;
+      for (const om of otherMembers) {
+        if (om.muted || om.notify_mode === 'mute') continue;
+        if (!getNotificationSettings(om.user_id).groupsEnabled) continue;
+        createGroupNotification({
+          userId: om.user_id,
+          type: hasInfoUpdate ? 'group_info_updated' : 'group_permissions_updated',
+          title: updatedRow.name,
+          body: infoNoticeText,
+          groupId,
+          relatedUserId: user.id,
+          avatarUrl: grpAvatar,
+          senderName: actorName,
+          dedupKey: `grp_upd:${groupId}:${om.user_id}:${now}`,
+        });
+      }
+    }
+
+    broadcastToGroupMembers(groupId, (memberId) => ({
+      type: 'group:updated',
+      group: buildChatGroupResponse(updatedRow, memberId),
+    }));
+
+    res.json({ group: buildChatGroupResponse(updatedRow, user.id) });
+  });
+
+  router.patch('/groups/:groupId/preferences', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const groupId = req.params.groupId;
+    const membership = getGroupMembership(groupId, user.id);
+    if (!membership) {
+      res.status(403).json({ error: 'You are not a participant in this group.' });
+      return;
+    }
+
+    let nextMode: GroupNotifyMode = membership.notify_mode || 'all';
+    let nextMuted = membership.muted ? 1 : 0;
+
+    if (
+      req.body?.notifyMode === 'all' ||
+      req.body?.notifyMode === 'mentions' ||
+      req.body?.notifyMode === 'mute'
+    ) {
+      nextMode = req.body.notifyMode;
+      nextMuted = nextMode === 'mute' ? 1 : 0;
+    } else if (typeof req.body?.muted === 'boolean') {
+      nextMuted = req.body.muted ? 1 : 0;
+      nextMode = req.body.muted ? 'mute' : 'all';
+    }
+
+    db.prepare(
+      `UPDATE chat_group_members SET muted = ?, notify_mode = ? WHERE group_id = ? AND user_id = ?`
+    ).run(nextMuted, nextMode, groupId, user.id);
+
+    const groupRow = db.prepare('SELECT * FROM chat_groups WHERE id = ?').get(groupId) as unknown as GroupDbRow;
+    const updatedGroup = buildChatGroupResponse(groupRow, user.id);
+    sendToUser(user.id, { type: 'group:updated', group: updatedGroup });
+    res.json({ group: updatedGroup });
+  });
+
+  router.post('/groups/:groupId/read', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const groupId = req.params.groupId;
+    const membership = getGroupMembership(groupId, user.id);
+    if (!membership) {
+      res.status(403).json({ error: 'You are not a participant in this group.' });
+      return;
+    }
+    const now = Date.now();
+    db.prepare('UPDATE chat_group_members SET last_read_at = ? WHERE group_id = ? AND user_id = ?').run(
+      now,
+      groupId,
+      user.id
+    );
+    const clearedNotifs = db
+      .prepare(
+        `UPDATE notifications SET is_read = 1
+         WHERE user_id = ? AND category = 'groups' AND group_id = ? AND type != 'group_invite' AND is_read = 0`
+      )
+      .run(user.id, groupId);
+    if (Number(clearedNotifs?.changes || 0) > 0) {
+      sendToUser(user.id, { type: 'notifications:refresh' });
+    }
+    res.json({ ok: true, unreadCount: 0, lastReadAt: now });
+  });
+
+  router.post('/groups/:groupId/members', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const groupId = req.params.groupId;
+    const membership = getGroupMembership(groupId, user.id);
+    if (!membership) {
+      res.status(403).json({ error: 'You are not a participant in this group.' });
+      return;
+    }
+    const groupRow = db.prepare('SELECT * FROM chat_groups WHERE id = ?').get(groupId) as unknown as GroupDbRow | undefined;
+    if (!groupRow) {
+      res.status(404).json({ error: 'Group not found.' });
+      return;
+    }
+
+    if (groupRow.who_can_add_members !== 'all' && !isGroupAdminRole(membership.role)) {
+      res.status(403).json({ error: 'Only group admins can add new members.' });
+      return;
+    }
+
+    const rawIds = Array.isArray(req.body?.userIds)
+      ? req.body.userIds
+      : typeof req.body?.userId === 'string'
+      ? [req.body.userId]
+      : [];
+    const now = Date.now();
+    const addedUsers: UserRow[] = [];
+    const skippedPrivacyUserIds: string[] = [];
+    let firstPrivacyReason = '';
+
+    const selectUser = db.prepare('SELECT * FROM users WHERE id = ?');
+    const insertMember = db.prepare(
+      `INSERT OR IGNORE INTO chat_group_members (
+         group_id, user_id, joined_at, role, muted, notify_mode, last_read_at, added_by
+       )
+       VALUES (?, ?, ?, 'member', 0, 'all', ?, ?)`
+    );
+
+    for (const rawId of rawIds) {
+      if (typeof rawId !== 'string') continue;
+      const cid = rawId.trim();
+      if (!cid || cid === user.id || isBlockedBetween(user.id, cid)) continue;
+      if (getGroupMembership(groupId, cid)) continue;
+      const candidate = selectUser.get(cid) as UserRow | undefined;
+      if (!candidate) continue;
+      const privCheck = canAddUserToGroupByPrivacy(user.id, cid);
+      if (!privCheck.allowed) {
+        skippedPrivacyUserIds.push(cid);
+        if (!firstPrivacyReason && privCheck.reason) {
+          firstPrivacyReason = privCheck.reason;
+        }
+        continue;
+      }
+      insertMember.run(groupId, cid, now, now, user.id);
+      db.prepare(
+        `UPDATE group_invitations SET status = 'accepted', responded_at = ?
+         WHERE group_id = ? AND invitee_id = ? AND status = 'pending'`
+      ).run(now, groupId, cid);
+      addedUsers.push(candidate);
+    }
+
+    if (addedUsers.length === 0) {
+      if (skippedPrivacyUserIds.length > 0) {
+        res.status(403).json({
+          error:
+            firstPrivacyReason ||
+            'These users do not allow direct group additions. Send an invite or share an invite link instead.',
+          skippedPrivacyUserIds,
+        });
+        return;
+      }
+      res.status(400).json({ error: 'No eligible new members selected.' });
+      return;
+    }
+
+    const actorName = user.display_name || user.phone_e164;
+    const addedNames = addedUsers.map((u) => u.display_name || u.phone_e164).join(', ');
+    insertGroupSystemMessage({
+      groupId,
+      actorId: user.id,
+      eventKey: 'member_added',
+      body: `${actorName} added ${addedNames}`,
+    });
+
+    for (const added of addedUsers) {
+      if (getNotificationSettings(added.id).groupsEnabled) {
+        createGroupNotification({
+          userId: added.id,
+          type: 'group_added',
+          title: `Added to ${groupRow.name}`,
+          body: `${actorName} added you to "${groupRow.name}".`,
+          groupId,
+          relatedUserId: user.id,
+          avatarUrl: groupRow.avatar_id ? `/api/uploads/${groupRow.avatar_id}` : null,
+          senderName: actorName,
+          dedupKey: `grp_add:${groupId}:${added.id}:${now}`,
+        });
+      }
+    }
+
+    const updatedRow = db.prepare('SELECT * FROM chat_groups WHERE id = ?').get(groupId) as unknown as GroupDbRow;
+    broadcastToGroupMembers(groupId, (memberId) => ({
+      type: 'group:updated',
+      group: buildChatGroupResponse(updatedRow, memberId),
+    }));
+
+    res.json({
+      group: buildChatGroupResponse(updatedRow, user.id),
+      addedCount: addedUsers.length,
+      skippedPrivacyUserIds,
+    });
+  });
+
+  router.patch('/groups/:groupId/members/:memberId/role', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const { groupId, memberId } = req.params;
+    const nextRole = req.body?.role === 'admin' || req.body?.role === 'member' ? req.body.role : null;
+    if (!nextRole) {
+      res.status(400).json({ error: 'Role must be admin or member.' });
+      return;
+    }
+
+    const callerMembership = getGroupMembership(groupId, user.id);
+    if (!callerMembership) {
+      res.status(403).json({ error: 'You are not a participant in this group.' });
+      return;
+    }
+    const targetMembership = getGroupMembership(groupId, memberId);
+    if (!targetMembership) {
+      res.status(404).json({ error: 'Member not found in this group.' });
+      return;
+    }
+    if (targetMembership.role === 'owner') {
+      res.status(403).json({ error: 'The group owner role cannot be modified.' });
+      return;
+    }
+    if (memberId === user.id) {
+      res.status(400).json({ error: 'You cannot change your own role here.' });
+      return;
+    }
+
+    const allowed =
+      callerMembership.role === 'owner' ||
+      (callerMembership.role === 'admin' && targetMembership.role === 'member' && nextRole === 'admin');
+    if (!allowed) {
+      res.status(403).json({ error: 'Only the group owner can change admin privileges.' });
+      return;
+    }
+
+    db.prepare('UPDATE chat_group_members SET role = ? WHERE group_id = ? AND user_id = ?').run(
+      nextRole,
+      groupId,
+      memberId
+    );
+    db.prepare('UPDATE chat_groups SET updated_at = ? WHERE id = ?').run(Date.now(), groupId);
+
+    const targetUser = db.prepare('SELECT * FROM users WHERE id = ?').get(memberId) as UserRow | undefined;
+    const actorName = user.display_name || user.phone_e164;
+    const targetName = targetUser ? targetUser.display_name || targetUser.phone_e164 : 'Member';
+    const groupRow = db.prepare('SELECT * FROM chat_groups WHERE id = ?').get(groupId) as unknown as GroupDbRow;
+
+    insertGroupSystemMessage({
+      groupId,
+      actorId: user.id,
+      eventKey: 'role_changed',
+      body:
+        nextRole === 'admin'
+          ? `${actorName} made ${targetName} a group admin`
+          : `${actorName} removed admin privileges from ${targetName}`,
+    });
+
+    createGroupNotification({
+      userId: memberId,
+      type: 'group_role_changed',
+      title: groupRow.name,
+      body:
+        nextRole === 'admin'
+          ? `You are now an admin in "${groupRow.name}".`
+          : `Your admin role in "${groupRow.name}" was changed to member.`,
+      groupId,
+      relatedUserId: user.id,
+    });
+
+    const updatedRow = db.prepare('SELECT * FROM chat_groups WHERE id = ?').get(groupId) as unknown as GroupDbRow;
+    broadcastToGroupMembers(groupId, (uid) => ({
+      type: 'group:updated',
+      group: buildChatGroupResponse(updatedRow, uid),
+    }));
+
+    res.json({ group: buildChatGroupResponse(updatedRow, user.id) });
+  });
+
+  router.delete('/groups/:groupId/members/:memberId', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const { groupId, memberId } = req.params;
+    const callerMembership = getGroupMembership(groupId, user.id);
+    if (!callerMembership) {
+      res.status(403).json({ error: 'You are not a participant in this group.' });
+      return;
+    }
+    const targetMembership = getGroupMembership(groupId, memberId);
+    if (!targetMembership) {
+      res.status(404).json({ error: 'Member not found in this group.' });
+      return;
+    }
+    const groupRow = db.prepare('SELECT * FROM chat_groups WHERE id = ?').get(groupId) as unknown as GroupDbRow | undefined;
+    if (!groupRow) {
+      res.status(404).json({ error: 'Group not found.' });
+      return;
+    }
+
+    const isSelfLeave = memberId === user.id;
+    if (!isSelfLeave) {
+      if (targetMembership.role === 'owner') {
+        res.status(403).json({ error: 'The group owner cannot be removed.' });
+        return;
+      }
+      if (callerMembership.role === 'member') {
+        res.status(403).json({ error: 'Only group admins or owner can remove members.' });
+        return;
+      }
+      if (callerMembership.role === 'admin' && targetMembership.role === 'admin') {
+        res.status(403).json({ error: 'Only the group owner can remove another admin.' });
+        return;
+      }
+    }
+
+    const targetUser = db.prepare('SELECT * FROM users WHERE id = ?').get(memberId) as UserRow | undefined;
+    const actorName = user.display_name || user.phone_e164;
+    const targetName = targetUser ? targetUser.display_name || targetUser.phone_e164 : 'Member';
+
+    db.prepare('DELETE FROM chat_group_members WHERE group_id = ? AND user_id = ?').run(groupId, memberId);
+
+    const remaining = db
+      .prepare(
+        `SELECT user_id, role FROM chat_group_members
+         WHERE group_id = ?
+         ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, joined_at ASC`
+      )
+      .all(groupId) as Array<{ user_id: string; role: GroupRole }>;
+
+    if (remaining.length === 0) {
+      db.prepare('DELETE FROM messages WHERE group_id = ?').run(groupId);
+      db.prepare('DELETE FROM chat_groups WHERE id = ?').run(groupId);
+      sendToUser(memberId, {
+        type: 'group:member_removed',
+        groupId,
+        reason: isSelfLeave ? 'left' : 'removed',
+      });
+      res.json({ ok: true, deletedGroup: true });
+      return;
+    }
+
+    let transferredToName: string | null = null;
+    if (targetMembership.role === 'owner') {
+      const successor = remaining[0];
+      db.prepare("UPDATE chat_group_members SET role = 'owner' WHERE group_id = ? AND user_id = ?").run(
+        groupId,
+        successor.user_id
+      );
+      db.prepare('UPDATE chat_groups SET creator_id = ? WHERE id = ?').run(successor.user_id, groupId);
+      const succUser = db.prepare('SELECT display_name, phone_e164 FROM users WHERE id = ?').get(successor.user_id) as
+        | { display_name: string; phone_e164: string }
+        | undefined;
+      transferredToName = succUser ? succUser.display_name || succUser.phone_e164 : 'Member';
+      createGroupNotification({
+        userId: successor.user_id,
+        type: 'group_role_changed',
+        title: groupRow.name,
+        body: `You are now the owner of "${groupRow.name}".`,
+        groupId,
+        relatedUserId: user.id,
+      });
+    }
+
+    insertGroupSystemMessage({
+      groupId,
+      actorId: user.id,
+      eventKey: isSelfLeave ? 'member_left' : 'member_removed',
+      body: isSelfLeave
+        ? transferredToName
+          ? `${actorName} left the group. ${transferredToName} is now owner.`
+          : `${actorName} left the group`
+        : `${actorName} removed ${targetName}`,
+    });
+
+    if (!isSelfLeave) {
+      if (getNotificationSettings(memberId).groupsEnabled) {
+        createGroupNotification({
+          userId: memberId,
+          type: 'group_removed',
+          title: groupRow.name,
+          body: `You were removed from "${groupRow.name}".`,
+          groupId,
+          relatedUserId: user.id,
+          avatarUrl: groupRow.avatar_id ? `/api/uploads/${groupRow.avatar_id}` : null,
+          senderName: actorName,
+        });
+      }
+    } else {
+      const adminsToNotify = db
+        .prepare(
+          `SELECT user_id, muted, notify_mode FROM chat_group_members
+           WHERE group_id = ? AND role IN ('owner', 'admin')`
+        )
+        .all(groupId) as Array<{ user_id: string; muted: number; notify_mode: string }>;
+      for (const adm of adminsToNotify) {
+        if (adm.muted || adm.notify_mode === 'mute') continue;
+        if (!getNotificationSettings(adm.user_id).groupsEnabled) continue;
+        createGroupNotification({
+          userId: adm.user_id,
+          type: 'group_member_left',
+          title: groupRow.name,
+          body: `${actorName} left "${groupRow.name}".`,
+          groupId,
+          relatedUserId: user.id,
+          avatarUrl: groupRow.avatar_id ? `/api/uploads/${groupRow.avatar_id}` : null,
+          senderName: actorName,
+          dedupKey: `grp_left:${groupId}:${user.id}:${adm.user_id}:${Date.now()}`,
+        });
+      }
+    }
+
+    sendToUser(memberId, {
+      type: 'group:member_removed',
+      groupId,
+      reason: isSelfLeave ? 'left' : 'removed',
+    });
+
+    const updatedRow = db.prepare('SELECT * FROM chat_groups WHERE id = ?').get(groupId) as unknown as GroupDbRow;
+    broadcastToGroupMembers(groupId, (uid) => ({
+      type: 'group:updated',
+      group: buildChatGroupResponse(updatedRow, uid),
+    }));
+
+    res.json({
+      ok: true,
+      left: isSelfLeave,
+      group: isSelfLeave ? null : buildChatGroupResponse(updatedRow, user.id),
+    });
+  });
+
+  router.post('/groups/:groupId/report', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const groupId = req.params.groupId;
+    if (!checkRateLimit(`report:${user.id}`, 10, 60 * 60_000)) {
+      res.status(429).json({ error: 'Report rate limit reached.' });
+      return;
+    }
+    const membership = getGroupMembership(groupId, user.id);
+    if (!membership) {
+      res.status(403).json({ error: 'You are not a participant in this group.' });
+      return;
+    }
+    const groupRow = db.prepare('SELECT * FROM chat_groups WHERE id = ?').get(groupId) as unknown as GroupDbRow | undefined;
+    if (!groupRow) {
+      res.status(404).json({ error: 'Group not found.' });
+      return;
+    }
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 80) : '';
+    const details = typeof req.body?.details === 'string' ? req.body.details.trim().slice(0, 500) : '';
+    if (!reason) {
+      res.status(400).json({ error: 'Report reason is required.' });
+      return;
+    }
+
+    db.prepare(
+      `INSERT INTO reports (id, reporter_id, reported_id, group_id, reason, details, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(crypto.randomUUID(), user.id, groupRow.creator_id, groupId, reason, details, Date.now());
+
+    res.json({ ok: true });
+  });
+
+  router.get('/group-invitations', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const rows = db
+      .prepare(
+        `SELECT gi.id AS invite_id, gi.group_id, gi.inviter_id, gi.created_at AS invited_at,
+                g.name AS group_name, g.description AS group_description, g.avatar_id AS group_avatar_id,
+                (SELECT COUNT(*) FROM chat_group_members gm WHERE gm.group_id = g.id) AS member_count,
+                u.*
+         FROM group_invitations gi
+         INNER JOIN chat_groups g ON g.id = gi.group_id
+         INNER JOIN users u ON u.id = gi.inviter_id
+         WHERE gi.invitee_id = ? AND gi.status = 'pending'
+         ORDER BY gi.created_at DESC
+         LIMIT 50`
+      )
+      .all(user.id) as unknown as Array<
+      UserRow & {
+        invite_id: string;
+        group_id: string;
+        inviter_id: string;
+        invited_at: number;
+        group_name: string;
+        group_description: string;
+        group_avatar_id: string | null;
+        member_count: number;
+      }
+    >;
+
+    const invitations = rows
+      .filter((r) => !isBlockedBetween(user.id, r.inviter_id))
+      .map((r) => ({
+        id: r.invite_id,
+        groupId: r.group_id,
+        groupName: r.group_name,
+        groupDescription: r.group_description || '',
+        groupAvatarUrl: r.group_avatar_id ? `/api/uploads/${r.group_avatar_id}` : null,
+        memberCount: Number(r.member_count || 0),
+        inviter: getPublicUserView(r, areFriends(user.id, r.inviter_id)),
+        createdAt: r.invited_at,
+      }));
+
+    res.json({ invitations });
+  });
+
+  router.get('/groups/:groupId/invitations', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const groupId = req.params.groupId;
+    const membership = getGroupMembership(groupId, user.id);
+    if (!membership) {
+      res.status(403).json({ error: 'You are not a participant in this group.' });
+      return;
+    }
+    const groupRow = db.prepare('SELECT * FROM chat_groups WHERE id = ?').get(groupId) as unknown as GroupDbRow | undefined;
+    if (!groupRow) {
+      res.status(404).json({ error: 'Group not found.' });
+      return;
+    }
+    if (groupRow.who_can_invite !== 'all' && !isGroupAdminRole(membership.role)) {
+      res.status(403).json({ error: 'Only admins can view pending group invitations.' });
       return;
     }
 
     const rows = db
       .prepare(
-        `SELECT m.*, u.display_name AS sender_name, u.phone_e164 AS sender_phone, u.avatar_id AS sender_avatar
-         FROM messages m
-         INNER JOIN users u ON u.id = m.sender_id
-         WHERE m.group_id = ?
-         ORDER BY m.created_at ASC
-         LIMIT 250`
+        `SELECT gi.id AS invite_id, gi.inviter_id, gi.created_at AS invited_at, u.*
+         FROM group_invitations gi
+         INNER JOIN users u ON u.id = gi.invitee_id
+         WHERE gi.group_id = ? AND gi.status = 'pending'
+         ORDER BY gi.created_at DESC`
       )
-      .all(groupId) as Array<{
-      id: string;
-      sender_id: string;
-      receiver_id: string;
-      group_id: string;
-      body: string;
-      image_id: string | null;
-      status: string;
-      created_at: number;
-      sender_name: string;
-      sender_phone: string;
-      sender_avatar: string | null;
-    }>;
+      .all(groupId) as unknown as Array<UserRow & { invite_id: string; inviter_id: string; invited_at: number }>;
 
     res.json({
-      messages: rows
-        .filter((m) => m.sender_id === user.id || !isBlockedBetween(user.id, m.sender_id))
-        .map((m) => ({
-          id: m.id,
-          senderId: m.sender_id,
-          receiverId: m.receiver_id,
-          groupId: m.group_id,
-          senderName: m.sender_name || m.sender_phone || 'Member',
-          senderAvatarUrl: m.sender_avatar ? `/api/uploads/${m.sender_avatar}` : null,
-          body: m.body,
-          imageUrl: m.image_id ? `/api/uploads/${m.image_id}` : null,
-          status: m.status,
-          createdAt: m.created_at,
-        })),
+      invitations: rows.map((r) => ({
+        id: r.invite_id,
+        inviterId: r.inviter_id,
+        createdAt: r.invited_at,
+        invitee: getPublicUserView(r, areFriends(user.id, r.id)),
+      })),
+    });
+  });
+
+  router.post('/groups/:groupId/invitations', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const groupId = req.params.groupId;
+    const membership = getGroupMembership(groupId, user.id);
+    if (!membership) {
+      res.status(403).json({ error: 'You are not a participant in this group.' });
+      return;
+    }
+    const groupRow = db.prepare('SELECT * FROM chat_groups WHERE id = ?').get(groupId) as unknown as GroupDbRow | undefined;
+    if (!groupRow) {
+      res.status(404).json({ error: 'Group not found.' });
+      return;
+    }
+    if (groupRow.who_can_invite !== 'all' && !isGroupAdminRole(membership.role)) {
+      res.status(403).json({ error: 'Only group admins are allowed to invite members.' });
+      return;
+    }
+
+    const rawIds = Array.isArray(req.body?.userIds)
+      ? req.body.userIds
+      : typeof req.body?.inviteeId === 'string'
+      ? [req.body.inviteeId]
+      : [];
+
+    const now = Date.now();
+    const actorName = user.display_name || user.phone_e164;
+    let sentCount = 0;
+
+    for (const rawId of rawIds) {
+      if (typeof rawId !== 'string') continue;
+      const inviteeId = rawId.trim();
+      if (!inviteeId || inviteeId === user.id || isBlockedBetween(user.id, inviteeId)) continue;
+      const targetUser = db.prepare('SELECT id FROM users WHERE id = ?').get(inviteeId);
+      if (!targetUser) continue;
+      if (getGroupMembership(groupId, inviteeId)) continue;
+
+      const existing = db
+        .prepare(
+          `SELECT id FROM group_invitations
+           WHERE group_id = ? AND invitee_id = ? AND status = 'pending'`
+        )
+        .get(groupId, inviteeId) as { id: string } | undefined;
+      if (existing) continue;
+
+      const inviteId = crypto.randomUUID();
+      db.prepare(
+        `INSERT INTO group_invitations (id, group_id, inviter_id, invitee_id, status, created_at)
+         VALUES (?, ?, ?, ?, 'pending', ?)`
+      ).run(inviteId, groupId, user.id, inviteeId, now);
+
+      createGroupNotification({
+        userId: inviteeId,
+        type: 'group_invite',
+        title: `Group invitation: ${groupRow.name}`,
+        body: `${actorName} invited you to join "${groupRow.name}".`,
+        groupId,
+        relatedUserId: user.id,
+      });
+
+      sendToUser(inviteeId, {
+        type: 'group:invitation',
+        inviteId,
+        groupId,
+        groupName: groupRow.name,
+        inviterId: user.id,
+        inviterName: actorName,
+      });
+      sentCount += 1;
+    }
+
+    if (sentCount === 0) {
+      res.status(400).json({ error: 'No eligible contacts were invited.' });
+      return;
+    }
+
+    const updatedGroup = buildChatGroupResponse(groupRow, user.id);
+    broadcastToGroupMembers(groupId, (uid) => ({
+      type: 'group:updated',
+      group: buildChatGroupResponse(groupRow, uid),
+    }));
+    res.json({ ok: true, sentCount, group: updatedGroup });
+  });
+
+  router.delete('/groups/:groupId/invitations/:inviteId', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const { groupId, inviteId } = req.params;
+    const membership = getGroupMembership(groupId, user.id);
+    if (!membership) {
+      res.status(403).json({ error: 'You are not a participant in this group.' });
+      return;
+    }
+    const inv = db
+      .prepare('SELECT * FROM group_invitations WHERE id = ? AND group_id = ?')
+      .get(inviteId, groupId) as { id: string; inviter_id: string; invitee_id: string; status: string } | undefined;
+    if (!inv || inv.status !== 'pending') {
+      res.status(404).json({ error: 'Pending invitation not found.' });
+      return;
+    }
+    if (!isGroupAdminRole(membership.role) && inv.inviter_id !== user.id) {
+      res.status(403).json({ error: 'Only admins or the inviter can cancel this invitation.' });
+      return;
+    }
+    db.prepare("UPDATE group_invitations SET status = 'cancelled', responded_at = ? WHERE id = ?").run(
+      Date.now(),
+      inviteId
+    );
+    sendToUser(inv.invitee_id, { type: 'group:invitation', groupId, cancelled: true });
+    res.json({ ok: true });
+  });
+
+  router.post('/group-invitations/:inviteId/respond', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const inviteId = req.params.inviteId;
+    const action = req.body?.action === 'accept' ? 'accept' : req.body?.action === 'reject' ? 'reject' : null;
+    if (!action) {
+      res.status(400).json({ error: 'Action must be accept or reject.' });
+      return;
+    }
+
+    const inv = db
+      .prepare('SELECT * FROM group_invitations WHERE id = ? AND invitee_id = ?')
+      .get(inviteId, user.id) as
+      | { id: string; group_id: string; inviter_id: string; invitee_id: string; status: string }
+      | undefined;
+    if (!inv || inv.status !== 'pending') {
+      res.status(404).json({ error: 'Pending group invitation not found.' });
+      return;
+    }
+
+    const now = Date.now();
+    const nextStatus = action === 'accept' ? 'accepted' : 'rejected';
+    db.prepare('UPDATE group_invitations SET status = ?, responded_at = ? WHERE id = ?').run(
+      nextStatus,
+      now,
+      inviteId
+    );
+    db.prepare(
+      `UPDATE notifications SET is_read = 1 WHERE user_id = ? AND group_id = ? AND type = 'group_invite'`
+    ).run(user.id, inv.group_id);
+    sendToUser(user.id, { type: 'notifications:refresh' });
+
+    if (action === 'reject') {
+      res.json({ ok: true, status: 'rejected' });
+      return;
+    }
+
+    const groupRow = db.prepare('SELECT * FROM chat_groups WHERE id = ?').get(inv.group_id) as unknown as GroupDbRow | undefined;
+    if (!groupRow) {
+      res.status(404).json({ error: 'Group no longer exists.' });
+      return;
+    }
+    if (isBlockedBetween(user.id, groupRow.creator_id)) {
+      res.status(403).json({ error: 'Unable to join this group.' });
+      return;
+    }
+
+    db.prepare(
+      `INSERT OR IGNORE INTO chat_group_members (
+         group_id, user_id, joined_at, role, muted, notify_mode, last_read_at, added_by
+       )
+       VALUES (?, ?, ?, 'member', 0, 'all', ?, ?)`
+    ).run(inv.group_id, user.id, now, now, inv.inviter_id);
+
+    const joinerName = user.display_name || user.phone_e164;
+    insertGroupSystemMessage({
+      groupId: inv.group_id,
+      actorId: user.id,
+      eventKey: 'member_joined',
+      body: `${joinerName} joined the group`,
+    });
+
+    const updatedRow = db.prepare('SELECT * FROM chat_groups WHERE id = ?').get(inv.group_id) as unknown as GroupDbRow;
+    if (inv.inviter_id && inv.inviter_id !== user.id && getNotificationSettings(inv.inviter_id).groupsEnabled) {
+      createGroupNotification({
+        userId: inv.inviter_id,
+        type: 'group_invite_accepted',
+        title: groupRow.name,
+        body: `${joinerName} accepted your invitation to join "${groupRow.name}".`,
+        groupId: inv.group_id,
+        relatedUserId: user.id,
+        avatarUrl: groupRow.avatar_id ? `/api/uploads/${groupRow.avatar_id}` : null,
+        senderName: joinerName,
+        dedupKey: `grp_inv_acc:${inv.id}`,
+      });
+    }
+    broadcastToGroupMembers(inv.group_id, (uid) => ({
+      type: 'group:updated',
+      group: buildChatGroupResponse(updatedRow, uid),
+    }));
+    sendToUser(user.id, { type: 'groups:refresh', groupId: inv.group_id });
+
+    res.json({ ok: true, status: 'accepted', group: buildChatGroupResponse(updatedRow, user.id) });
+  });
+
+  router.post('/groups/:groupId/invite-link/revoke', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const groupId = req.params.groupId;
+    const membership = getGroupMembership(groupId, user.id);
+    if (!membership || !isGroupAdminRole(membership.role)) {
+      res.status(403).json({ error: 'Only the group owner or admins can revoke the invite link.' });
+      return;
+    }
+    const nextToken = generateGroupInviteToken();
+    const now = Date.now();
+    db.prepare(
+      'UPDATE chat_groups SET invite_token = ?, invite_revoked_at = ?, updated_at = ? WHERE id = ?'
+    ).run(nextToken, now, now, groupId);
+
+    const updatedRow = db.prepare('SELECT * FROM chat_groups WHERE id = ?').get(groupId) as unknown as GroupDbRow;
+    broadcastToGroupMembers(groupId, (uid) => ({
+      type: 'group:updated',
+      group: buildChatGroupResponse(updatedRow, uid),
+    }));
+    res.json({ inviteToken: nextToken, group: buildChatGroupResponse(updatedRow, user.id) });
+  });
+
+  router.get('/group-invite-preview/:token', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const token = String(req.params.token || '').trim();
+    if (!token || token.length < 8) {
+      res.status(404).json({ error: 'Invalid group invite link.' });
+      return;
+    }
+    const groupRow = db
+      .prepare('SELECT * FROM chat_groups WHERE invite_token = ?')
+      .get(token) as unknown as GroupDbRow | undefined;
+    if (!groupRow) {
+      res.status(404).json({ error: 'This invite link is invalid or has been revoked.' });
+      return;
+    }
+    if (isBlockedBetween(user.id, groupRow.creator_id)) {
+      res.status(403).json({ error: 'You cannot view or join this group.' });
+      return;
+    }
+    const countRow = db
+      .prepare('SELECT COUNT(*) AS cnt FROM chat_group_members WHERE group_id = ?')
+      .get(groupRow.id) as { cnt: number };
+    const alreadyMember = Boolean(getGroupMembership(groupRow.id, user.id));
+
+    res.json({
+      preview: {
+        id: groupRow.id,
+        name: groupRow.name,
+        description: groupRow.description || '',
+        avatarUrl: groupRow.avatar_id ? `/api/uploads/${groupRow.avatar_id}` : null,
+        memberCount: Number(countRow?.cnt || 0),
+        alreadyMember,
+      },
+    });
+  });
+
+  router.post('/group-invite-join/:token', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const token = String(req.params.token || '').trim();
+    if (!token || token.length < 8) {
+      res.status(404).json({ error: 'Invalid group invite link.' });
+      return;
+    }
+    const groupRow = db
+      .prepare('SELECT * FROM chat_groups WHERE invite_token = ?')
+      .get(token) as unknown as GroupDbRow | undefined;
+    if (!groupRow) {
+      res.status(404).json({ error: 'This invite link is invalid or has been revoked.' });
+      return;
+    }
+    if (isBlockedBetween(user.id, groupRow.creator_id)) {
+      res.status(403).json({ error: 'Unable to join this group.' });
+      return;
+    }
+
+    const existing = getGroupMembership(groupRow.id, user.id);
+    if (existing) {
+      res.json({ alreadyMember: true, group: buildChatGroupResponse(groupRow, user.id) });
+      return;
+    }
+
+    const now = Date.now();
+    db.prepare(
+      `INSERT OR IGNORE INTO chat_group_members (
+         group_id, user_id, joined_at, role, muted, notify_mode, last_read_at
+       )
+       VALUES (?, ?, ?, 'member', 0, 'all', ?)`
+    ).run(groupRow.id, user.id, now, now);
+    db.prepare(
+      `UPDATE group_invitations SET status = 'accepted', responded_at = ?
+       WHERE group_id = ? AND invitee_id = ? AND status = 'pending'`
+    ).run(now, groupRow.id, user.id);
+
+    const joinerName = user.display_name || user.phone_e164;
+    insertGroupSystemMessage({
+      groupId: groupRow.id,
+      actorId: user.id,
+      eventKey: 'member_joined',
+      body: `${joinerName} joined using an invite link`,
+    });
+
+    const admins = db
+      .prepare(
+        `SELECT user_id, muted, notify_mode FROM chat_group_members
+         WHERE group_id = ? AND user_id != ? AND role IN ('owner', 'admin')`
+      )
+      .all(groupRow.id, user.id) as Array<{ user_id: string; muted: number; notify_mode: string }>;
+    for (const adm of admins) {
+      if (!adm.muted && adm.notify_mode !== 'mute' && !isBlockedBetween(user.id, adm.user_id)) {
+        createGroupNotification({
+          userId: adm.user_id,
+          type: 'group_member_joined',
+          title: groupRow.name,
+          body: `${joinerName} joined "${groupRow.name}" via invite link.`,
+          groupId: groupRow.id,
+          relatedUserId: user.id,
+        });
+      }
+    }
+
+    const updatedRow = db.prepare('SELECT * FROM chat_groups WHERE id = ?').get(groupRow.id) as unknown as GroupDbRow;
+    broadcastToGroupMembers(groupRow.id, (uid) => ({
+      type: 'group:updated',
+      group: buildChatGroupResponse(updatedRow, uid),
+    }));
+    sendToUser(user.id, { type: 'groups:refresh', groupId: groupRow.id });
+
+    res.json({ alreadyMember: false, group: buildChatGroupResponse(updatedRow, user.id) });
+  });
+
+  router.get('/groups/:groupId/messages', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const groupId = req.params.groupId;
+    const membership = getGroupMembership(groupId, user.id);
+    if (!membership) {
+      res.status(403).json({ error: 'You are not a participant in this group.' });
+      return;
+    }
+
+    const rawLimit = Number(req.query.limit);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(100, Math.floor(rawLimit)) : 40;
+    const rawBefore = Number(req.query.before);
+    const hasBefore = Number.isFinite(rawBefore) && rawBefore > 0;
+    const searchQ = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+    const mediaOnly = req.query.mediaOnly === '1' || req.query.mediaOnly === 'true';
+
+    let rows: MessageDbRow[];
+    let hasMore = false;
+
+    if (mediaOnly) {
+      rows = db
+        .prepare(
+          `SELECT m.* FROM messages m
+           LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
+           WHERE m.group_id = ?
+             AND mh.message_id IS NULL
+             AND m.deleted_for_everyone_at IS NULL
+             AND (m.msg_type IN ('image', 'video', 'audio', 'file') OR m.image_id IS NOT NULL)
+           ORDER BY m.created_at DESC
+           LIMIT 120`
+        )
+        .all(user.id, groupId) as unknown as MessageDbRow[];
+    } else if (searchQ) {
+      const pattern = `%${searchQ}%`;
+      rows = db
+        .prepare(
+          `SELECT m.* FROM messages m
+           LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
+           WHERE m.group_id = ?
+             AND mh.message_id IS NULL
+             AND m.deleted_for_everyone_at IS NULL
+             AND (LOWER(m.body) LIKE ? OR LOWER(COALESCE(m.media_name, '')) LIKE ?)
+           ORDER BY m.created_at ASC
+           LIMIT 100`
+        )
+        .all(user.id, groupId, pattern, pattern) as unknown as MessageDbRow[];
+    } else if (hasBefore) {
+      const descRows = db
+        .prepare(
+          `SELECT m.* FROM messages m
+           LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
+           WHERE m.group_id = ?
+             AND mh.message_id IS NULL
+             AND m.created_at < ?
+           ORDER BY m.created_at DESC
+           LIMIT ?`
+        )
+        .all(user.id, groupId, rawBefore, limit + 1) as unknown as MessageDbRow[];
+      hasMore = descRows.length > limit;
+      rows = (hasMore ? descRows.slice(0, limit) : descRows).reverse();
+    } else {
+      const descRows = db
+        .prepare(
+          `SELECT m.* FROM messages m
+           LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
+           WHERE m.group_id = ?
+             AND mh.message_id IS NULL
+           ORDER BY m.created_at DESC
+           LIMIT ?`
+        )
+        .all(user.id, groupId, limit + 1) as unknown as MessageDbRow[];
+      hasMore = descRows.length > limit;
+      rows = (hasMore ? descRows.slice(0, limit) : descRows).reverse();
+    }
+
+    if (!searchQ && !mediaOnly && !hasBefore) {
+      db.prepare('UPDATE chat_group_members SET last_read_at = ? WHERE group_id = ? AND user_id = ?').run(
+        Date.now(),
+        groupId,
+        user.id
+      );
+    }
+
+    const filteredRows = rows.filter((m) => m.sender_id === user.id || !isBlockedBetween(user.id, m.sender_id));
+    res.json({
+      messages: filteredRows.map((m) => buildChatMessageDto(m, user.id)),
+      hasMore,
+      nextBefore: hasMore && rows.length > 0 ? rows[0].created_at : null,
+      pinnedMessages: searchQ || mediaOnly ? [] : getPinnedMessagesForGroup(groupId, user.id),
     });
   });
 
   router.post('/groups/:groupId/messages', requireAuth, (req: AuthedRequest, res) => {
     const user = req.user!;
     const groupId = req.params.groupId;
-    const isMember = db
-      .prepare('SELECT 1 FROM chat_group_members WHERE group_id = ? AND user_id = ?')
-      .get(groupId, user.id);
-    if (!isMember) {
+    const membership = getGroupMembership(groupId, user.id);
+    if (!membership) {
       res.status(403).json({ error: 'You are not a participant in this group.' });
       return;
     }
+    const groupRow = db.prepare('SELECT * FROM chat_groups WHERE id = ?').get(groupId) as unknown as GroupDbRow | undefined;
+    if (!groupRow) {
+      res.status(404).json({ error: 'Group not found.' });
+      return;
+    }
 
-    const body = typeof req.body?.body === 'string' ? req.body.body.trim().slice(0, 2000) : '';
+    const isAdmin = isGroupAdminRole(membership.role);
+    if (groupRow.who_can_send === 'admins' && !isAdmin) {
+      res.status(403).json({ error: 'Only group admins can send messages in this group.' });
+      return;
+    }
+
+    const clientMsgId =
+      typeof req.body?.clientMsgId === 'string' && /^[A-Za-z0-9_-]{8,80}$/.test(req.body.clientMsgId)
+        ? req.body.clientMsgId
+        : null;
+
+    if (clientMsgId) {
+      const existing = db
+        .prepare('SELECT * FROM messages WHERE sender_id = ? AND client_msg_id = ?')
+        .get(user.id, clientMsgId) as unknown as MessageDbRow | undefined;
+      if (existing) {
+        res.json({ message: buildChatMessageDto(existing, user.id) });
+        return;
+      }
+    }
+
+    const body = typeof req.body?.body === 'string' ? req.body.body.trim().slice(0, 4000) : '';
     const imageId =
       typeof req.body?.imageId === 'string' && /^[0-9a-f-]{36}$/i.test(req.body.imageId)
         ? req.body.imageId
         : null;
+    const rawMediaUploadId =
+      typeof req.body?.mediaUploadId === 'string' && /^[0-9a-f-]{36}$/i.test(req.body.mediaUploadId)
+        ? req.body.mediaUploadId
+        : null;
+    const uploadRefId = rawMediaUploadId || imageId;
 
-    if (!body && !imageId) {
-      res.status(400).json({ error: 'Message text or image is required.' });
+    if (uploadRefId && groupRow.who_can_send_media === 'admins' && !isAdmin) {
+      res.status(403).json({ error: 'Only group admins can send media or files in this group.' });
       return;
     }
 
+    let resolvedUpload:
+      | { id: string; owner_id: string; mime_type: string; size_bytes: number; purpose: string }
+      | undefined;
+
+    if (uploadRefId) {
+      resolvedUpload = db
+        .prepare('SELECT id, owner_id, mime_type, size_bytes, purpose FROM uploads WHERE id = ?')
+        .get(uploadRefId) as
+        | { id: string; owner_id: string; mime_type: string; size_bytes: number; purpose: string }
+        | undefined;
+      if (!resolvedUpload) {
+        res.status(400).json({ error: 'Referenced media upload was not found.' });
+        return;
+      }
+      if (resolvedUpload.owner_id !== user.id) {
+        const accessibleMsg = db
+          .prepare(
+            `SELECT 1 FROM messages
+             WHERE (image_id = ? OR media_upload_id = ?)
+               AND deleted_for_everyone_at IS NULL
+               AND (
+                 sender_id = ?
+                 OR receiver_id = ?
+                 OR (group_id IS NOT NULL AND EXISTS (
+                   SELECT 1 FROM chat_group_members gm WHERE gm.group_id = messages.group_id AND gm.user_id = ?
+                 ))
+               )
+             LIMIT 1`
+          )
+          .get(uploadRefId, uploadRefId, user.id, user.id, user.id);
+        if (!accessibleMsg) {
+          res.status(403).json({ error: 'You cannot attach another user’s private media.' });
+          return;
+        }
+      }
+    }
+
+    if (!body && !uploadRefId) {
+      res.status(400).json({ error: 'Message text or attachment is required.' });
+      return;
+    }
+
+    let msgType: 'text' | 'image' | 'video' | 'audio' | 'file' = 'text';
+    const reqType = typeof req.body?.msgType === 'string' ? req.body.msgType : '';
+    if (reqType === 'image' || reqType === 'video' || reqType === 'audio' || reqType === 'file') {
+      msgType = reqType;
+    } else if (resolvedUpload) {
+      if (resolvedUpload.purpose === 'chat_video') msgType = 'video';
+      else if (resolvedUpload.purpose === 'chat_audio') msgType = 'audio';
+      else if (resolvedUpload.purpose === 'chat_file') msgType = 'file';
+      else msgType = 'image';
+    }
+
+    let replyToId: string | null = null;
+    if (typeof req.body?.replyToId === 'string' && /^[0-9a-f-]{36}$/i.test(req.body.replyToId)) {
+      const replyRow = db
+        .prepare('SELECT id FROM messages WHERE id = ? AND group_id = ?')
+        .get(req.body.replyToId, groupId) as { id: string } | undefined;
+      if (replyRow) {
+        replyToId = replyRow.id;
+      }
+    }
+
+    let forwardedFromId: string | null = null;
+    if (
+      typeof req.body?.forwardedFromId === 'string' &&
+      /^[0-9a-f-]{36}$/i.test(req.body.forwardedFromId)
+    ) {
+      const fwdRow = db
+        .prepare(
+          `SELECT id FROM messages
+           WHERE id = ? AND deleted_for_everyone_at IS NULL
+             AND (
+               sender_id = ?
+               OR receiver_id = ?
+               OR (group_id IS NOT NULL AND EXISTS (
+                 SELECT 1 FROM chat_group_members gm WHERE gm.group_id = messages.group_id AND gm.user_id = ?
+               ))
+             )`
+        )
+        .get(req.body.forwardedFromId, user.id, user.id, user.id) as { id: string } | undefined;
+      if (fwdRow) {
+        forwardedFromId = fwdRow.id;
+      }
+    }
+
+    const mediaName =
+      typeof req.body?.mediaName === 'string' && req.body.mediaName.trim()
+        ? sanitizeUploadFileName(req.body.mediaName)
+        : null;
+    const rawDuration = Number(req.body?.mediaDurationSec);
+    const mediaDurationSec =
+      Number.isFinite(rawDuration) && rawDuration > 0 ? Math.min(3600, Math.round(rawDuration * 10) / 10) : 0;
+
     const id = crypto.randomUUID();
     const now = Date.now();
+    const effectiveImageId = msgType === 'image' ? uploadRefId : null;
+
     db.prepare(
-      `INSERT INTO messages (id, sender_id, receiver_id, group_id, body, image_id, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'sent', ?)`
-    ).run(id, user.id, user.id, groupId, body, imageId, now);
+      `INSERT INTO messages (
+         id, sender_id, receiver_id, group_id, body, image_id, status, created_at,
+         client_msg_id, msg_type, media_upload_id, media_mime, media_name, media_size,
+         media_duration_sec, reply_to_id, forwarded_from_id
+       )
+       VALUES (?, ?, ?, ?, ?, ?, 'delivered', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      id,
+      user.id,
+      user.id,
+      groupId,
+      body,
+      effectiveImageId,
+      now,
+      clientMsgId,
+      msgType,
+      uploadRefId,
+      resolvedUpload?.mime_type || null,
+      mediaName,
+      resolvedUpload?.size_bytes || 0,
+      mediaDurationSec,
+      replyToId,
+      forwardedFromId
+    );
 
     db.prepare('UPDATE chat_groups SET updated_at = ? WHERE id = ?').run(now, groupId);
-
-    const senderName = user.display_name || user.phone_e164;
-    const message = {
-      id,
-      senderId: user.id,
-      receiverId: user.id,
+    db.prepare('UPDATE chat_group_members SET last_read_at = ? WHERE group_id = ? AND user_id = ?').run(
+      now,
       groupId,
-      senderName,
-      senderAvatarUrl: user.avatar_id ? `/api/uploads/${user.avatar_id}` : null,
-      body,
-      imageUrl: imageId ? `/api/uploads/${imageId}` : null,
-      status: 'delivered',
-      createdAt: now,
-    };
+      user.id
+    );
+
+    const savedRow = db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as unknown as MessageDbRow;
+    const senderName = user.display_name || user.phone_e164;
+    const lowerBody = body.toLowerCase();
+    const mentionAll = /(?:^|\s)@(all|everyone)\b/i.test(body);
+
+    let replyToSenderId: string | null = null;
+    if (replyToId) {
+      const replyTarget = db
+        .prepare('SELECT sender_id FROM messages WHERE id = ?')
+        .get(replyToId) as { sender_id: string } | undefined;
+      replyToSenderId = replyTarget?.sender_id || null;
+    }
+
+    const groupAvatarUrl = groupRow.avatar_id
+      ? `/api/uploads/${groupRow.avatar_id}`
+      : user.avatar_id
+        ? `/api/uploads/${user.avatar_id}`
+        : null;
 
     const members = db
-      .prepare('SELECT user_id FROM chat_group_members WHERE group_id = ? AND user_id != ?')
-      .all(groupId, user.id) as Array<{ user_id: string }>;
+      .prepare(
+        `SELECT gm.user_id, gm.muted, gm.notify_mode, u.display_name, u.phone_e164
+         FROM chat_group_members gm
+         INNER JOIN users u ON u.id = gm.user_id
+         WHERE gm.group_id = ? AND gm.user_id != ?`
+      )
+      .all(groupId, user.id) as Array<{
+      user_id: string;
+      muted: number;
+      notify_mode: GroupNotifyMode;
+      display_name: string;
+      phone_e164: string;
+    }>;
 
     for (const m of members) {
-      if (!isBlockedBetween(user.id, m.user_id)) {
-        sendToUser(m.user_id, {
-          type: 'chat:message',
-          message,
-          senderName,
+      if (isBlockedBetween(user.id, m.user_id)) continue;
+      const mName = (m.display_name || m.phone_e164 || '').trim().toLowerCase();
+      const isMentioned =
+        mentionAll ||
+        (mName.length >= 2 &&
+          (lowerBody.includes(`@${mName}`) ||
+            (mName.includes(' ') && lowerBody.includes(`@${mName.split(' ')[0]}`))));
+      const isReplyToMember = Boolean(replyToSenderId && replyToSenderId === m.user_id);
+      const notifyMode: GroupNotifyMode = m.notify_mode || (m.muted ? 'mute' : 'all');
+      const mNotifSettings = getNotificationSettings(m.user_id);
+
+      const shouldSuppressAlert =
+        !mNotifSettings.groupsEnabled ||
+        Boolean(m.muted) ||
+        notifyMode === 'mute' ||
+        ((notifyMode === 'mentions' || mNotifSettings.groupMentionsOnly) &&
+          !isMentioned &&
+          !isReplyToMember);
+
+      const preview = buildSafeMessageNotificationPreview({
+        senderName,
+        senderAvatarUrl: groupAvatarUrl,
+        groupName: groupRow.name,
+        msgType,
+        body,
+        mediaName,
+        mediaDurationSec,
+        previewMode: mNotifSettings.messagePreviewMode,
+        isMention: isMentioned,
+        isReply: isReplyToMember,
+      });
+
+      const dedupKey = `grp:${id}:${m.user_id}`;
+
+      sendToUser(m.user_id, {
+        type: 'chat:message',
+        message: buildChatMessageDto(savedRow, m.user_id),
+        senderName: preview.hideSender ? 'Easy Call' : senderName,
+        senderAvatarUrl: preview.avatarUrl,
+        groupId,
+        groupName: preview.hideSender ? 'Easy Call' : groupRow.name,
+        notificationTitle: preview.title,
+        notificationBody: preview.body,
+        notificationCategory: 'groups',
+        previewMode: mNotifSettings.messagePreviewMode,
+        suppressPreview: preview.suppressPreview,
+        isMentioned,
+        isReplyToRecipient: isReplyToMember,
+        notifyMode,
+        isMutedByRecipient: shouldSuppressAlert,
+        dedupKey,
+        openTargetType: 'group',
+        openTargetId: groupId,
+      });
+
+      if (!shouldSuppressAlert) {
+        const notifType =
+          isMentioned && mNotifSettings.groupMentionAlerts
+            ? 'group_mention'
+            : isReplyToMember
+              ? 'group_reply'
+              : 'group_message';
+        createGroupNotification({
+          userId: m.user_id,
+          type: notifType,
+          title: preview.title,
+          body: preview.body,
           groupId,
+          relatedUserId: user.id,
+          avatarUrl: preview.avatarUrl,
+          senderName: preview.hideSender ? null : senderName,
+          dedupKey,
+          meta: {
+            targetType: 'group',
+            targetId: groupId,
+            messageId: id,
+            msgType,
+            isMentioned,
+            isReply: isReplyToMember,
+            suppressPreview: preview.suppressPreview,
+            previewMode: mNotifSettings.messagePreviewMode,
+          },
         });
       }
     }
 
-    res.json({ message });
+    res.json({ message: buildChatMessageDto(savedRow, user.id) });
+  });
+
+  router.patch('/groups/:groupId/messages/:messageId', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const { groupId, messageId } = req.params;
+    const membership = getGroupMembership(groupId, user.id);
+    if (!membership) {
+      res.status(403).json({ error: 'You are not a participant in this group.' });
+      return;
+    }
+    const row = db
+      .prepare('SELECT * FROM messages WHERE id = ? AND group_id = ?')
+      .get(messageId, groupId) as unknown as MessageDbRow | undefined;
+    if (!row || row.sender_id !== user.id || row.msg_type === 'system') {
+      res.status(403).json({ error: 'You can only edit your own messages.' });
+      return;
+    }
+    if (row.deleted_for_everyone_at) {
+      res.status(400).json({ error: 'Deleted messages cannot be edited.' });
+      return;
+    }
+    if (Date.now() - row.created_at > 24 * 60 * 60_000) {
+      res.status(400).json({ error: 'Messages can only be edited within 24 hours.' });
+      return;
+    }
+    const groupRow = db.prepare('SELECT who_can_send FROM chat_groups WHERE id = ?').get(groupId) as
+      | { who_can_send: string }
+      | undefined;
+    if (groupRow?.who_can_send === 'admins' && !isGroupAdminRole(membership.role)) {
+      res.status(403).json({ error: 'Only admins can edit or send messages right now.' });
+      return;
+    }
+
+    const nextBody = typeof req.body?.body === 'string' ? req.body.body.trim().slice(0, 4000) : '';
+    const hasAttachment = Boolean(row.image_id || row.media_upload_id);
+    if (!nextBody && !hasAttachment) {
+      res.status(400).json({ error: 'Edited message cannot be empty.' });
+      return;
+    }
+
+    const editedAt = Date.now();
+    db.prepare('UPDATE messages SET body = ?, edited_at = ? WHERE id = ?').run(
+      nextBody,
+      editedAt,
+      messageId
+    );
+    const updatedRow = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId) as unknown as MessageDbRow;
+
+    broadcastToGroupMembers(groupId, (memberId) => ({
+      type: 'chat:message_updated',
+      message: buildChatMessageDto(updatedRow, memberId),
+      groupId,
+    }));
+
+    res.json({ message: buildChatMessageDto(updatedRow, user.id) });
+  });
+
+  router.delete('/groups/:groupId/messages/:messageId', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const { groupId, messageId } = req.params;
+    const scope = req.query.scope === 'everyone' ? 'everyone' : 'me';
+    const membership = getGroupMembership(groupId, user.id);
+    if (!membership) {
+      res.status(403).json({ error: 'You are not a participant in this group.' });
+      return;
+    }
+
+    const row = db
+      .prepare('SELECT * FROM messages WHERE id = ? AND group_id = ?')
+      .get(messageId, groupId) as unknown as MessageDbRow | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'Message not found.' });
+      return;
+    }
+
+    if (scope === 'everyone') {
+      if (row.msg_type === 'system') {
+        res.status(403).json({ error: 'System notices cannot be deleted for everyone.' });
+        return;
+      }
+      if (row.sender_id !== user.id && !isGroupAdminRole(membership.role)) {
+        res.status(403).json({ error: 'Only the sender or group admins can delete this message for everyone.' });
+        return;
+      }
+      const deletedAt = Date.now();
+      db.prepare(
+        `UPDATE messages
+         SET deleted_for_everyone_at = ?, body = '', image_id = NULL, media_upload_id = NULL
+         WHERE id = ?`
+      ).run(deletedAt, messageId);
+      db.prepare('DELETE FROM message_reactions WHERE message_id = ?').run(messageId);
+      db.prepare('DELETE FROM group_pinned_messages WHERE group_id = ? AND message_id = ?').run(
+        groupId,
+        messageId
+      );
+
+      const updatedRow = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId) as unknown as MessageDbRow;
+      broadcastToGroupMembers(groupId, (memberId) => ({
+        type: 'chat:message_updated',
+        message: buildChatMessageDto(updatedRow, memberId),
+        groupId,
+      }));
+      res.json({ ok: true, scope: 'everyone', message: buildChatMessageDto(updatedRow, user.id) });
+      return;
+    }
+
+    db.prepare('INSERT OR IGNORE INTO message_hidden (message_id, user_id, hidden_at) VALUES (?, ?, ?)').run(
+      messageId,
+      user.id,
+      Date.now()
+    );
+    res.json({ ok: true, scope: 'me', messageId });
+  });
+
+  router.post('/groups/:groupId/messages/:messageId/reaction', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const { groupId, messageId } = req.params;
+    const membership = getGroupMembership(groupId, user.id);
+    if (!membership) {
+      res.status(403).json({ error: 'You are not a participant in this group.' });
+      return;
+    }
+    const row = db
+      .prepare('SELECT * FROM messages WHERE id = ? AND group_id = ?')
+      .get(messageId, groupId) as unknown as MessageDbRow | undefined;
+    if (!row || row.msg_type === 'system') {
+      res.status(404).json({ error: 'Message not found.' });
+      return;
+    }
+    if (row.deleted_for_everyone_at) {
+      res.status(400).json({ error: 'Cannot react to a deleted message.' });
+      return;
+    }
+
+    const emoji = typeof req.body?.emoji === 'string' ? req.body.emoji.trim().slice(0, 16) : '';
+    const existing = db
+      .prepare('SELECT emoji FROM message_reactions WHERE message_id = ? AND user_id = ?')
+      .get(messageId, user.id) as { emoji: string } | undefined;
+
+    if (!emoji || (existing && existing.emoji === emoji)) {
+      db.prepare('DELETE FROM message_reactions WHERE message_id = ? AND user_id = ?').run(
+        messageId,
+        user.id
+      );
+    } else {
+      db.prepare(
+        `INSERT INTO message_reactions (message_id, user_id, emoji, created_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(message_id, user_id) DO UPDATE SET emoji = excluded.emoji, created_at = excluded.created_at`
+      ).run(messageId, user.id, emoji, Date.now());
+    }
+
+    broadcastToGroupMembers(groupId, (memberId) => ({
+      type: 'chat:message_updated',
+      message: buildChatMessageDto(row, memberId),
+      groupId,
+    }));
+
+    res.json({ message: buildChatMessageDto(row, user.id) });
+  });
+
+  router.post('/groups/:groupId/messages/:messageId/pin', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const { groupId, messageId } = req.params;
+    const membership = getGroupMembership(groupId, user.id);
+    if (!membership || !isGroupAdminRole(membership.role)) {
+      res.status(403).json({ error: 'Only group admins or owner can pin or unpin messages.' });
+      return;
+    }
+    const row = db
+      .prepare('SELECT * FROM messages WHERE id = ? AND group_id = ?')
+      .get(messageId, groupId) as unknown as MessageDbRow | undefined;
+    if (!row || row.msg_type === 'system' || row.deleted_for_everyone_at) {
+      res.status(404).json({ error: 'Message cannot be pinned.' });
+      return;
+    }
+
+    const shouldPin = req.body?.pinned !== false;
+    if (shouldPin) {
+      db.prepare(
+        `INSERT INTO group_pinned_messages (group_id, message_id, pinned_by, pinned_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(group_id, message_id) DO UPDATE SET pinned_by = excluded.pinned_by, pinned_at = excluded.pinned_at`
+      ).run(groupId, messageId, user.id, Date.now());
+      const actorName = user.display_name || user.phone_e164;
+      insertGroupSystemMessage({
+        groupId,
+        actorId: user.id,
+        eventKey: 'msg_pinned',
+        body: `${actorName} pinned a message`,
+      });
+    } else {
+      db.prepare('DELETE FROM group_pinned_messages WHERE group_id = ? AND message_id = ?').run(
+        groupId,
+        messageId
+      );
+    }
+
+    const updatedGroupRow = db.prepare('SELECT * FROM chat_groups WHERE id = ?').get(groupId) as unknown as GroupDbRow;
+    if (shouldPin) {
+      const actorName = user.display_name || user.phone_e164;
+      const pinMembers = db
+        .prepare('SELECT user_id, muted, notify_mode FROM chat_group_members WHERE group_id = ? AND user_id != ?')
+        .all(groupId, user.id) as Array<{ user_id: string; muted: number; notify_mode: string }>;
+      const grpAvatar = updatedGroupRow.avatar_id ? `/api/uploads/${updatedGroupRow.avatar_id}` : null;
+      for (const pm of pinMembers) {
+        if (pm.muted || pm.notify_mode === 'mute') continue;
+        if (!getNotificationSettings(pm.user_id).groupsEnabled) continue;
+        createGroupNotification({
+          userId: pm.user_id,
+          type: 'group_announcement',
+          title: `Pinned in ${updatedGroupRow.name}`,
+          body: `${actorName} pinned: ${row.body ? row.body.slice(0, 120) : `[${row.msg_type || 'message'}]`}`,
+          groupId,
+          relatedUserId: user.id,
+          avatarUrl: grpAvatar,
+          senderName: actorName,
+          dedupKey: `grp_pin:${groupId}:${messageId}:${pm.user_id}`,
+          meta: { targetType: 'group', targetId: groupId, messageId },
+        });
+      }
+    }
+    broadcastToGroupMembers(groupId, (memberId) => ({
+      type: 'chat:message_updated',
+      message: buildChatMessageDto(row, memberId),
+      groupId,
+    }));
+    broadcastToGroupMembers(groupId, (memberId) => ({
+      type: 'group:updated',
+      group: buildChatGroupResponse(updatedGroupRow, memberId),
+    }));
+
+    res.json({
+      message: buildChatMessageDto(row, user.id),
+      pinnedMessages: getPinnedMessagesForGroup(groupId, user.id),
+    });
+  });
+
+  router.get('/notifications/settings', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    res.json({ settings: getNotificationSettings(user.id) });
+  });
+
+  router.patch('/notifications/settings', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const settings = updateNotificationSettings(user.id, body);
+    sendToUser(user.id, { type: 'notifications:settings_updated', settings });
+    res.json({ ok: true, settings });
+  });
+
+  router.post('/notifications/settings/reset', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const settings = resetNotificationSettings(user.id);
+    sendToUser(user.id, { type: 'notifications:settings_updated', settings });
+    res.json({ ok: true, settings });
   });
 
   router.get('/notifications', requireAuth, (req: AuthedRequest, res) => {
     const user = req.user!;
-    const rows = db
-      .prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 50')
-      .all(user.id) as Array<{
-      id: string;
-      type: string;
-      title: string;
-      body: string;
-      related_user_id: string | null;
-      is_read: number;
-      created_at: number;
-    }>;
-
-    res.json({
-      notifications: rows.map((n) => ({
-        id: n.id,
-        type: n.type,
-        title: n.title,
-        body: n.body,
-        relatedUserId: n.related_user_id,
-        isRead: Boolean(n.is_read),
-        createdAt: n.created_at,
-      })),
-    });
+    const category = typeof req.query.category === 'string' ? req.query.category : null;
+    const q = typeof req.query.q === 'string' ? req.query.q : null;
+    const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 120;
+    res.json(listNotificationsForUser(user.id, { category, q, limit }));
   });
 
   router.post('/notifications/read-all', requireAuth, (req: AuthedRequest, res) => {
     const user = req.user!;
-    db.prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ?').run(user.id);
+    const rawCat =
+      typeof req.body?.category === 'string'
+        ? req.body.category.trim()
+        : typeof req.query.category === 'string'
+          ? req.query.category.trim()
+          : '';
+    if (rawCat && rawCat !== 'all') {
+      db.prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ? AND category = ?').run(
+        user.id,
+        rawCat
+      );
+      if (rawCat === 'family_guard') {
+        markFamilyAlertsRead(user.id);
+      }
+    } else {
+      db.prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ?').run(user.id);
+      markFamilyAlertsRead(user.id);
+    }
+    sendToUser(user.id, { type: 'notifications:refresh' });
     res.json({ ok: true });
+  });
+
+  router.post('/notifications/:id/read', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const notifId = String(req.params.id || '').trim();
+    if (notifId) {
+      const info = db
+        .prepare('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?')
+        .run(notifId, user.id);
+      if (Number(info?.changes || 0) > 0) {
+        sendToUser(user.id, { type: 'notifications:refresh' });
+      }
+    }
+    res.json({ ok: true });
+  });
+
+  router.delete('/notifications/:id', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const notifId = String(req.params.id || '').trim();
+    if (!notifId) {
+      res.status(400).json({ error: 'Notification ID is required.' });
+      return;
+    }
+    const info = db
+      .prepare('DELETE FROM notifications WHERE id = ? AND user_id = ?')
+      .run(notifId, user.id);
+    if (Number(info?.changes || 0) === 0) {
+      res.status(404).json({ error: 'Notification not found.' });
+      return;
+    }
+    sendToUser(user.id, { type: 'notifications:refresh' });
+    res.json({ ok: true });
+  });
+
+  router.delete('/notifications', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const rawCat = typeof req.query.category === 'string' ? req.query.category.trim() : '';
+    let info: { changes?: number | bigint };
+    if (rawCat && rawCat !== 'all') {
+      info = db
+        .prepare('DELETE FROM notifications WHERE user_id = ? AND category = ?')
+        .run(user.id, rawCat);
+    } else {
+      info = db.prepare('DELETE FROM notifications WHERE user_id = ?').run(user.id);
+    }
+    sendToUser(user.id, { type: 'notifications:refresh' });
+    res.json({ ok: true, deletedCount: Number(info?.changes || 0) });
   });
 
   router.post('/devices/token', requireAuth, (req: AuthedRequest, res) => {
@@ -2379,16 +5859,67 @@ export function createApiRouter(): Router {
     const platform =
       req.body?.platform === 'android' || req.body?.platform === 'ios' ? req.body.platform : 'web';
     const token = typeof req.body?.token === 'string' ? req.body.token.trim().slice(0, 512) : '';
+    const previousToken =
+      typeof req.body?.previousToken === 'string' ? req.body.previousToken.trim().slice(0, 512) : '';
     if (!token) {
       res.status(400).json({ error: 'Token is required.' });
       return;
     }
 
-    db.prepare(
-      `INSERT OR IGNORE INTO device_tokens (id, user_id, platform, token, created_at)
-       VALUES (?, ?, ?, ?, ?)`
-    ).run(crypto.randomUUID(), user.id, platform, token, Date.now());
+    const now = Date.now();
+    // Clean up stale copies of the same device token bound to other users on shared devices
+    db.prepare('UPDATE device_tokens SET active = 0, updated_at = ? WHERE token = ? AND user_id != ?').run(
+      now,
+      token,
+      user.id
+    );
+    if (previousToken && previousToken !== token) {
+      db.prepare('UPDATE device_tokens SET active = 0, updated_at = ? WHERE token = ? AND user_id = ?').run(
+        now,
+        previousToken,
+        user.id
+      );
+    }
 
+    db.prepare(
+      `INSERT INTO device_tokens (id, user_id, platform, token, created_at, updated_at, active, last_error)
+       VALUES (?, ?, ?, ?, ?, ?, 1, NULL)
+       ON CONFLICT(user_id, token) DO UPDATE SET
+         platform = excluded.platform,
+         updated_at = excluded.updated_at,
+         active = 1,
+         last_error = NULL`
+    ).run(crypto.randomUUID(), user.id, platform, token, now, now);
+
+    res.json({ ok: true });
+  });
+
+  router.delete('/devices/token', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const token =
+      typeof req.body?.token === 'string'
+        ? req.body.token.trim().slice(0, 512)
+        : typeof req.query.token === 'string'
+          ? req.query.token.trim().slice(0, 512)
+          : '';
+    const now = Date.now();
+    if (req.body?.all === true) {
+      db.prepare('UPDATE device_tokens SET active = 0, updated_at = ? WHERE user_id = ?').run(
+        now,
+        user.id
+      );
+      res.json({ ok: true });
+      return;
+    }
+    if (!token) {
+      res.status(400).json({ error: 'Token is required.' });
+      return;
+    }
+    db.prepare('UPDATE device_tokens SET active = 0, updated_at = ? WHERE user_id = ? AND token = ?').run(
+      now,
+      user.id,
+      token
+    );
     res.json({ ok: true });
   });
 
@@ -2402,8 +5933,8 @@ export function createApiRouter(): Router {
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
-    registerBackgroundStream(user.id, res);
-    res.write(`data: ${JSON.stringify({ type: 'sse:ready', userId: user.id })}\n\n`);
+    registerBackgroundStream(user.id, res, req.sessionId || '');
+    res.write(`data: ${JSON.stringify({ type: 'sse:ready', userId: user.id, sessionId: req.sessionId || null })}\n\n`);
 
     const cutoff = Date.now() - 48_000;
     const ringing = db
@@ -2419,15 +5950,47 @@ export function createApiRouter(): Router {
         | UserRow
         | undefined;
       if (caller && !isBlockedBetween(user.id, caller.id)) {
+        const calleePrivacy = getPrivacySettings(user.id);
+        const callerView = applySavedNameView(user.id, caller, true);
         res.write(
           `data: ${JSON.stringify({
             type: 'call:incoming',
             callId: ringing.id,
             callType: ringing.call_type,
-            caller: getPublicUserView(caller, true),
+            caller: callerView,
+            callNotificationPrivacy: calleePrivacy.callNotificationPrivacy,
           })}\n\n`
         );
         notifyCallerRinging(ringing.id, ringing.caller_id);
+      }
+    }
+
+    // Replay recent unread missed-call alerts created while SSE stream was reconnecting
+    const notifSettings = getNotificationSettings(user.id);
+    if (notifSettings.missedCallNotifications) {
+      const recentCutoff = Date.now() - 10 * 60_000;
+      const missedRows = db
+        .prepare(
+          `SELECT * FROM notifications
+           WHERE user_id = ? AND category = 'missed_calls' AND is_read = 0 AND created_at > ?
+           ORDER BY created_at DESC LIMIT 5`
+        )
+        .all(user.id, recentCutoff) as Array<Record<string, unknown>>;
+      for (const mr of missedRows.reverse()) {
+        const dto = mapNotificationRowToDto(
+          mr as unknown as Parameters<typeof mapNotificationRowToDto>[0]
+        );
+        const dedupKey =
+          typeof mr.dedup_key === 'string' && mr.dedup_key ? mr.dedup_key : `notif:${dto.id}`;
+        res.write(
+          `data: ${JSON.stringify({
+            type: 'notification:new',
+            notification: dto,
+            dedupKey,
+            openTargetType: dto.targetType,
+            openTargetId: dto.targetId,
+          })}\n\n`
+        );
       }
     }
 
@@ -2478,12 +6041,14 @@ export function createApiRouter(): Router {
     }
 
     notifyCallerRinging(ringing.id, ringing.caller_id);
+    const calleePrivacy = getPrivacySettings(user.id);
     res.json({
       incoming: {
         callId: ringing.id,
         callType: ringing.call_type,
         startedAt: ringing.started_at,
         caller: getPublicUserView(caller, true),
+        callNotificationPrivacy: calleePrivacy.callNotificationPrivacy,
       },
     });
   });
@@ -2702,13 +6267,9 @@ export function createApiRouter(): Router {
       } else {
         let grp = groupMap.get(r.author_id);
         if (!grp) {
+          const authorBase = applySavedNameView(user.id, r, isDirect, authorNameMaps);
           grp = {
-            author: {
-              ...applySavedNameView(user.id, r, isDirect, authorNameMaps),
-              lastSeenAt: r.show_online_status ? r.last_seen_at : 0,
-              online: r.show_online_status ? isUserOnline(r.author_id) : false,
-              showOnlineStatus: Boolean(r.show_online_status),
-            },
+            author: applyPrivacyToPublicUser(user.id, r, authorBase, isUserOnline),
             relation: isDirect ? 'friend' : 'friend_of_friend',
             hasUnviewed: false,
             latestCreatedAt: r.story_created_at,
@@ -2823,10 +6384,6 @@ export function createApiRouter(): Router {
       }
     }
 
-    const insertStoryNotifStmt = db.prepare(
-      `INSERT INTO notifications (id, user_id, type, title, body, related_user_id, created_at)
-       VALUES (?, ?, 'story_new', 'New Story', ?, ?, ?)`
-    );
     const defaultAuthorName = user.display_name || user.phone_e164;
 
     for (const targetId of directIds) {
@@ -2835,15 +6392,20 @@ export function createApiRouter(): Router {
         friendNameMap.byUserId.get(user.id) ||
         friendNameMap.byPhone.get(user.phone_e164) ||
         defaultAuthorName;
-      insertStoryNotifStmt.run(
-        crypto.randomUUID(),
-        targetId,
-        `${visibleName} posted a new story.`,
-        user.id,
-        now
-      );
+      createAppNotification({
+        userId: targetId,
+        type: 'story_new',
+        category: 'account',
+        title: 'New Story',
+        body: `${visibleName} posted a new story.`,
+        relatedUserId: user.id,
+        avatarUrl: user.avatar_id ? `/api/uploads/${user.avatar_id}` : null,
+        senderName: visibleName,
+        dedupKey: `story:${storyId}:${targetId}`,
+        meta: { targetType: 'stories', targetId: user.id, storyId },
+        createdAt: now,
+      });
       sendToUser(targetId, { type: 'stories:refresh' });
-      sendToUser(targetId, { type: 'notifications:refresh' });
       sendToUser(targetId, {
         type: 'story:new',
         storyId,
@@ -3474,6 +7036,1706 @@ export function createApiRouter(): Router {
       sendToUser(targetId, { type: 'stories:refresh' });
     }
 
+    res.json({ ok: true });
+  });
+
+  // =========================================================================
+  // PHASE 4: DEVICE MANAGEMENT & ADVANCED ACCOUNT SECURITY
+  // =========================================================================
+
+  router.get('/security/overview', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    res.json({
+      overview: buildSecurityOverview(user.id, req.sessionId || null),
+    });
+  });
+
+  router.patch('/security/settings', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const current = ensureSecuritySettingsRow(user.id);
+    const body = req.body || {};
+
+    let autoLockSeconds = current.auto_lock_seconds;
+    if (body.autoLockSeconds !== undefined) {
+      const candidate = Number(body.autoLockSeconds);
+      if (!ALLOWED_AUTO_LOCK_SECONDS.has(candidate)) {
+        res.status(400).json({ error: 'Invalid auto-lock duration option.' });
+        return;
+      }
+      autoLockSeconds = candidate;
+    }
+
+    const lockOnMinimize =
+      typeof body.lockOnMinimize === 'boolean'
+        ? body.lockOnMinimize
+          ? 1
+          : 0
+        : current.lock_on_minimize;
+    const lockOnScreenOff =
+      typeof body.lockOnScreenOff === 'boolean'
+        ? body.lockOnScreenOff
+          ? 1
+          : 0
+        : current.lock_on_screen_off;
+    const newDeviceAlerts =
+      typeof body.newDeviceAlerts === 'boolean'
+        ? body.newDeviceAlerts
+          ? 1
+          : 0
+        : current.new_device_alerts;
+
+    db.prepare(
+      `UPDATE user_security_settings
+       SET auto_lock_seconds = ?, lock_on_minimize = ?, lock_on_screen_off = ?,
+           new_device_alerts = ?, updated_at = ?
+       WHERE user_id = ?`
+    ).run(autoLockSeconds, lockOnMinimize, lockOnScreenOff, newDeviceAlerts, Date.now(), user.id);
+
+    res.json({
+      overview: buildSecurityOverview(user.id, req.sessionId || null),
+    });
+    sendToUser(user.id, {
+      type: 'notifications:settings_updated',
+      settings: getNotificationSettings(user.id),
+    });
+  });
+
+  router.get('/security/devices', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    recordMemberSecurityReview(user.id);
+    res.json(listDevicesForUser(user.id, req.sessionId || null));
+  });
+
+  router.post('/security/devices/logout-others', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const { count, revokedSessionIds } = revokeOtherSessionsForUser(
+      user.id,
+      req.sessionId || null
+    );
+    if (revokedSessionIds.length > 0) {
+      disconnectRevokedSessions(user.id, revokedSessionIds, 'remote_logout');
+      if (getNotificationSettings(user.id).accountSecurityAlerts) {
+        createAppNotification({
+          userId: user.id,
+          type: 'security_session_revoked',
+          category: 'security',
+          title: 'Other devices logged out',
+          body: `${count} other active ${count === 1 ? 'session was' : 'sessions were'} signed out remotely.`,
+          sessionId: req.sessionId || null,
+          dedupKey: `sec_logout_others:${user.id}:${Math.floor(Date.now() / 5000)}`,
+          meta: { targetType: 'security', subView: 'devices' },
+        });
+      }
+    }
+    sendToUser(user.id, { type: 'security:sessions_updated' });
+    res.json({
+      ok: true,
+      revokedCount: count,
+      ...listDevicesForUser(user.id, req.sessionId || null),
+    });
+  });
+
+  router.post('/security/devices/:sessionId/logout', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const targetSessionId = String(req.params.sessionId || '').trim();
+    if (!targetSessionId) {
+      res.status(400).json({ error: 'Device session ID is required.' });
+      return;
+    }
+    if (req.sessionId && targetSessionId === req.sessionId) {
+      res.status(400).json({
+        error: 'Cannot remotely log out your active current device from here. Use Sign Out instead.',
+      });
+      return;
+    }
+
+    const result = revokeSessionByIdForUser(user.id, targetSessionId);
+    if (!result.found) {
+      res.status(404).json({ error: 'Device session not found.' });
+      return;
+    }
+
+    disconnectRevokedSessions(user.id, [targetSessionId], 'remote_logout');
+    if (getNotificationSettings(user.id).accountSecurityAlerts) {
+      createAppNotification({
+        userId: user.id,
+        type: 'security_session_revoked',
+        category: 'security',
+        title: 'Device signed out',
+        body: 'A logged-in device session was removed from your account.',
+        sessionId: targetSessionId,
+        dedupKey: `sec_logout:${targetSessionId}`,
+        meta: { targetType: 'security', subView: 'devices', sessionId: targetSessionId },
+      });
+    }
+    sendToUser(user.id, { type: 'security:sessions_updated' });
+    res.json({
+      ok: true,
+      revokedSessionId: targetSessionId,
+      ...listDevicesForUser(user.id, req.sessionId || null),
+    });
+  });
+
+  router.post('/security/passcode/setup', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+    const currentPasscode =
+      typeof req.body?.currentPasscode === 'string' ? req.body.currentPasscode.trim() : '';
+
+    if (!/^\d{4}$|^\d{6}$/.test(passcode)) {
+      res.status(400).json({ error: 'App passcode must be exactly 4 or 6 digits.' });
+      return;
+    }
+
+    const settings = ensureSecuritySettingsRow(user.id);
+    if (settings.app_passcode_hash) {
+      const check = verifyUserPasscodeWithLockout(user.id, currentPasscode, getClientIp(req));
+      if (!check.ok) {
+        res.status(check.status).json(check);
+        return;
+      }
+    }
+
+    const hashed = hashPin(passcode);
+    db.prepare(
+      `UPDATE user_security_settings
+       SET app_passcode_hash = ?, app_passcode_length = ?,
+           passcode_failed_attempts = 0, passcode_locked_until = 0, updated_at = ?
+       WHERE user_id = ?`
+    ).run(hashed, passcode.length, Date.now(), user.id);
+
+    res.json({
+      ok: true,
+      overview: buildSecurityOverview(user.id, req.sessionId || null),
+    });
+    if (getNotificationSettings(user.id).accountSecurityAlerts) {
+      createAppNotification({
+        userId: user.id,
+        type: 'security_passcode',
+        category: 'security',
+        title: 'App Passcode enabled',
+        body: 'App Passcode Lock is now active on your account.',
+        sessionId: req.sessionId || null,
+        dedupKey: `sec_passcode_on:${user.id}:${Math.floor(Date.now() / 5000)}`,
+        meta: { targetType: 'security', subView: 'passcode' },
+      });
+    }
+    emitConsentedFamilySecurityEvent({
+      userId: user.id,
+      eventType: 'security_change',
+      title: 'App Passcode enabled',
+      body: 'App Passcode Lock was configured on the account.',
+      dedupSuffix: 'passcode_setup',
+    });
+  });
+
+  router.post('/security/passcode/verify', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+    const result = verifyUserPasscodeWithLockout(user.id, passcode, getClientIp(req));
+    if (!result.ok) {
+      res.status(result.status).json(result);
+      return;
+    }
+    res.json({
+      ok: true,
+      verified: true,
+      overview: buildSecurityOverview(user.id, req.sessionId || null),
+    });
+  });
+
+  router.post('/security/passcode/change', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const currentPasscode =
+      typeof req.body?.currentPasscode === 'string' ? req.body.currentPasscode.trim() : '';
+    const newPasscode =
+      typeof req.body?.newPasscode === 'string' ? req.body.newPasscode.trim() : '';
+
+    if (!/^\d{4}$|^\d{6}$/.test(newPasscode)) {
+      res.status(400).json({ error: 'New app passcode must be exactly 4 or 6 digits.' });
+      return;
+    }
+
+    const check = verifyUserPasscodeWithLockout(user.id, currentPasscode, getClientIp(req));
+    if (!check.ok) {
+      res.status(check.status).json(check);
+      return;
+    }
+
+    const hashed = hashPin(newPasscode);
+    db.prepare(
+      `UPDATE user_security_settings
+       SET app_passcode_hash = ?, app_passcode_length = ?,
+           passcode_failed_attempts = 0, passcode_locked_until = 0, updated_at = ?
+       WHERE user_id = ?`
+    ).run(hashed, newPasscode.length, Date.now(), user.id);
+
+    res.json({
+      ok: true,
+      overview: buildSecurityOverview(user.id, req.sessionId || null),
+    });
+    if (getNotificationSettings(user.id).accountSecurityAlerts) {
+      createAppNotification({
+        userId: user.id,
+        type: 'security_passcode',
+        category: 'security',
+        title: 'App Passcode changed',
+        body: 'Your App Passcode Lock PIN was changed.',
+        sessionId: req.sessionId || null,
+        dedupKey: `sec_passcode_chg:${user.id}:${Math.floor(Date.now() / 5000)}`,
+        meta: { targetType: 'security', subView: 'passcode' },
+      });
+    }
+    emitConsentedFamilySecurityEvent({
+      userId: user.id,
+      eventType: 'security_change',
+      title: 'App Passcode changed',
+      body: 'App Passcode Lock was changed on the account.',
+      dedupSuffix: 'passcode_change',
+    });
+  });
+
+  router.post('/security/passcode/disable', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+    const check = verifyUserPasscodeWithLockout(user.id, passcode, getClientIp(req));
+    if (!check.ok) {
+      res.status(check.status).json(check);
+      return;
+    }
+
+    db.prepare(
+      `UPDATE user_security_settings
+       SET app_passcode_hash = NULL, biometric_enabled = 0,
+           passcode_failed_attempts = 0, passcode_locked_until = 0, updated_at = ?
+       WHERE user_id = ?`
+    ).run(Date.now(), user.id);
+    db.prepare('DELETE FROM biometric_credentials WHERE user_id = ?').run(user.id);
+    revokeHiddenChatUnlocksForUser(user.id);
+
+    res.json({
+      ok: true,
+      overview: buildSecurityOverview(user.id, req.sessionId || null),
+    });
+    if (getNotificationSettings(user.id).accountSecurityAlerts) {
+      createAppNotification({
+        userId: user.id,
+        type: 'security_passcode',
+        category: 'security',
+        title: 'App Passcode disabled',
+        body: 'App Passcode Lock was turned off on your account.',
+        sessionId: req.sessionId || null,
+        dedupKey: `sec_passcode_off:${user.id}:${Math.floor(Date.now() / 5000)}`,
+        meta: { targetType: 'security', subView: 'passcode' },
+      });
+    }
+    emitConsentedFamilySecurityEvent({
+      userId: user.id,
+      eventType: 'security_change',
+      title: 'App Passcode disabled',
+      body: 'App Passcode Lock was turned off on the account.',
+      dedupSuffix: 'passcode_disable',
+    });
+  });
+
+  router.post('/security/biometric/challenge', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const purpose = req.body?.purpose === 'verify' ? 'verify' : 'register';
+    const settings = ensureSecuritySettingsRow(user.id);
+
+    if (purpose === 'register' && !settings.app_passcode_hash) {
+      res.status(400).json({
+        error: 'Enable App Passcode Lock first so you always have a fallback unlock method.',
+      });
+      return;
+    }
+
+    const credRows = db
+      .prepare('SELECT id FROM biometric_credentials WHERE user_id = ?')
+      .all(user.id) as Array<{ id: string }>;
+
+    if (purpose === 'verify' && (!settings.biometric_enabled || credRows.length === 0)) {
+      res.status(400).json({ error: 'Biometric unlock is not configured on this account.' });
+      return;
+    }
+
+    const now = Date.now();
+    db.prepare('DELETE FROM webauthn_challenges WHERE user_id = ? AND expires_at <= ?').run(
+      user.id,
+      now
+    );
+
+    const challengeId = crypto.randomUUID();
+    const challenge = crypto.randomBytes(32).toString('base64url');
+    const expiresAt = now + 2 * 60_000;
+
+    db.prepare(
+      `INSERT INTO webauthn_challenges (id, user_id, challenge, purpose, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    ).run(challengeId, user.id, challenge, purpose, expiresAt, now);
+
+    const { rpId } = getRequestOriginContext(req);
+    const userHandleB64Url = Buffer.from(user.id, 'utf8').toString('base64url');
+
+    res.json({
+      challengeId,
+      challenge,
+      rpId,
+      purpose,
+      userHandleB64Url,
+      allowCredentialIds: credRows.map((c) => c.id),
+      expiresInSec: 120,
+    });
+  });
+
+  router.post('/security/biometric/register', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const settings = ensureSecuritySettingsRow(user.id);
+    if (!settings.app_passcode_hash) {
+      res.status(400).json({ error: 'App Passcode Lock must be enabled before registering biometrics.' });
+      return;
+    }
+
+    const challengeId =
+      typeof req.body?.challengeId === 'string' ? req.body.challengeId.trim() : '';
+    const credentialId =
+      typeof req.body?.credentialId === 'string' ? req.body.credentialId.trim() : '';
+    const publicKeySpki =
+      typeof req.body?.publicKeySpki === 'string' ? req.body.publicKeySpki.trim() : '';
+    const alg = Number(req.body?.alg ?? -7);
+    const clientDataJSON =
+      typeof req.body?.clientDataJSON === 'string' ? req.body.clientDataJSON.trim() : '';
+    const authenticatorData =
+      typeof req.body?.authenticatorData === 'string' ? req.body.authenticatorData.trim() : '';
+
+    if (
+      !challengeId ||
+      !credentialId ||
+      credentialId.length > 512 ||
+      !publicKeySpki ||
+      publicKeySpki.length > 4096 ||
+      !clientDataJSON ||
+      (alg !== -7 && alg !== -257)
+    ) {
+      res.status(400).json({ error: 'Invalid biometric enrollment payload.' });
+      return;
+    }
+
+    const now = Date.now();
+    const challengeRow = db
+      .prepare(
+        `SELECT id, challenge, expires_at
+         FROM webauthn_challenges
+         WHERE id = ? AND user_id = ? AND purpose = 'register'`
+      )
+      .get(challengeId, user.id) as
+      | { id: string; challenge: string; expires_at: number }
+      | undefined;
+
+    if (!challengeRow || challengeRow.expires_at <= now) {
+      res.status(400).json({ error: 'Biometric registration challenge expired or not found.' });
+      return;
+    }
+    // Consume challenge atomically so it cannot be replayed
+    db.prepare('DELETE FROM webauthn_challenges WHERE id = ?').run(challengeRow.id);
+
+    const { allowedOrigins } = getRequestOriginContext(req);
+    const clientCheck = verifyWebAuthnRegistrationClientData({
+      expectedChallenge: challengeRow.challenge,
+      allowedOrigins,
+      clientDataJSONB64Url: clientDataJSON,
+      authenticatorDataB64Url: authenticatorData || undefined,
+    });
+    if (!clientCheck.ok) {
+      res.status(400).json({ error: clientCheck.error });
+      return;
+    }
+
+    try {
+      const spkiDer = Buffer.from(publicKeySpki, 'base64');
+      crypto.createPublicKey({ key: spkiDer, format: 'der', type: 'spki' });
+    } catch {
+      res.status(400).json({ error: 'Invalid biometric public key format.' });
+      return;
+    }
+
+    const meta = extractDeviceMetadata(req, req.body?.deviceHint);
+    db.prepare(
+      `INSERT OR REPLACE INTO biometric_credentials (
+         id, user_id, public_key_spki, alg, device_label, sign_count, created_at, last_used_at
+       ) VALUES (?, ?, ?, ?, ?, 0, ?, ?)`
+    ).run(credentialId, user.id, publicKeySpki, alg, meta.deviceName.slice(0, 90), now, now);
+
+    db.prepare(
+      `UPDATE user_security_settings
+       SET biometric_enabled = 1, updated_at = ?
+       WHERE user_id = ?`
+    ).run(now, user.id);
+
+    res.json({
+      ok: true,
+      overview: buildSecurityOverview(user.id, req.sessionId || null),
+    });
+    emitConsentedFamilySecurityEvent({
+      userId: user.id,
+      eventType: 'security_change',
+      title: 'Biometric unlock enabled',
+      body: `Biometric unlock was enrolled on ${meta.deviceName}.`,
+      dedupSuffix: 'biometric_on',
+    });
+  });
+
+  router.post('/security/biometric/verify', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const ip = getClientIp(req);
+    if (!checkRateLimit(`biometric-verify:${user.id}:${ip}`, 20, 5 * 60_000)) {
+      res.status(429).json({ error: 'Too many biometric verification attempts.' });
+      return;
+    }
+
+    const challengeId =
+      typeof req.body?.challengeId === 'string' ? req.body.challengeId.trim() : '';
+    const credentialId =
+      typeof req.body?.credentialId === 'string' ? req.body.credentialId.trim() : '';
+    const clientDataJSON =
+      typeof req.body?.clientDataJSON === 'string' ? req.body.clientDataJSON.trim() : '';
+    const authenticatorData =
+      typeof req.body?.authenticatorData === 'string' ? req.body.authenticatorData.trim() : '';
+    const signature =
+      typeof req.body?.signature === 'string' ? req.body.signature.trim() : '';
+
+    if (!challengeId || !credentialId || !clientDataJSON || !authenticatorData || !signature) {
+      res.status(400).json({ error: 'Incomplete biometric assertion.' });
+      return;
+    }
+
+    const now = Date.now();
+    const challengeRow = db
+      .prepare(
+        `SELECT id, challenge, expires_at
+         FROM webauthn_challenges
+         WHERE id = ? AND user_id = ? AND purpose = 'verify'`
+      )
+      .get(challengeId, user.id) as
+      | { id: string; challenge: string; expires_at: number }
+      | undefined;
+
+    if (!challengeRow || challengeRow.expires_at <= now) {
+      res.status(400).json({ error: 'Biometric verification challenge expired or already used.' });
+      return;
+    }
+    // Single-use challenge consumption
+    db.prepare('DELETE FROM webauthn_challenges WHERE id = ?').run(challengeRow.id);
+
+    const credRow = db
+      .prepare(
+        `SELECT id, public_key_spki, alg, sign_count
+         FROM biometric_credentials
+         WHERE id = ? AND user_id = ?`
+      )
+      .get(credentialId, user.id) as
+      | { id: string; public_key_spki: string; alg: number; sign_count: number }
+      | undefined;
+
+    if (!credRow) {
+      res.status(401).json({ error: 'Biometric credential not recognized for this account.' });
+      return;
+    }
+
+    const { allowedOrigins } = getRequestOriginContext(req);
+    const verified = verifyWebAuthnAssertionSignature({
+      publicKeySpkiBase64: credRow.public_key_spki,
+      alg: credRow.alg,
+      expectedChallenge: challengeRow.challenge,
+      allowedOrigins,
+      clientDataJSONB64Url: clientDataJSON,
+      authenticatorDataB64Url: authenticatorData,
+      signatureB64Url: signature,
+    });
+
+    if (!verified.ok) {
+      res.status(401).json({ error: verified.error });
+      return;
+    }
+
+    db.prepare(
+      `UPDATE biometric_credentials
+       SET sign_count = ?, last_used_at = ?
+       WHERE id = ? AND user_id = ?`
+    ).run(Math.max(credRow.sign_count, verified.nextSignCount), now, credRow.id, user.id);
+
+    db.prepare(
+      `UPDATE user_security_settings
+       SET passcode_failed_attempts = 0, passcode_locked_until = 0, updated_at = ?
+       WHERE user_id = ?`
+    ).run(now, user.id);
+
+    res.json({
+      ok: true,
+      verified: true,
+      overview: buildSecurityOverview(user.id, req.sessionId || null),
+    });
+  });
+
+  router.post('/security/biometric/disable', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    db.prepare(
+      `UPDATE user_security_settings
+       SET biometric_enabled = 0, updated_at = ?
+       WHERE user_id = ?`
+    ).run(Date.now(), user.id);
+    db.prepare('DELETE FROM biometric_credentials WHERE user_id = ?').run(user.id);
+
+    res.json({
+      ok: true,
+      overview: buildSecurityOverview(user.id, req.sessionId || null),
+    });
+    emitConsentedFamilySecurityEvent({
+      userId: user.id,
+      eventType: 'security_change',
+      title: 'Biometric unlock disabled',
+      body: 'Biometric unlock was turned off on the account.',
+      dedupSuffix: 'biometric_off',
+    });
+  });
+
+  // =========================================================================
+  // PHASE 5: FAMILY GUARD & FAMILY SAFETY SYSTEM
+  // =========================================================================
+
+  router.get('/family/overview', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    res.json(getFamilyGuardOverview(user.id));
+  });
+
+  router.post('/family/create', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const name = typeof req.body?.name === 'string' ? req.body.name : '';
+    const result = createFamilyGroupForUser(user, name);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.status(201).json({
+      ok: true,
+      familyId: result.familyId,
+      overview: getFamilyGuardOverview(user.id),
+    });
+  });
+
+  router.patch('/family/name', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const name = typeof req.body?.name === 'string' ? req.body.name : '';
+    const result = renameFamilyGroupForOwner(user.id, name);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      overview: getFamilyGuardOverview(user.id),
+    });
+  });
+
+  router.post('/family/invitations', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const ip = getClientIp(req);
+    if (!checkRateLimit(`family-invite:${user.id}:${ip}`, 25, 10 * 60_000)) {
+      res.status(429).json({ error: 'Too many family invitations sent. Please wait a moment.' });
+      return;
+    }
+    const targetUserId =
+      typeof req.body?.targetUserId === 'string' ? req.body.targetUserId.trim() : undefined;
+    const targetIdentifier =
+      typeof req.body?.targetIdentifier === 'string'
+        ? req.body.targetIdentifier.trim()
+        : undefined;
+    const proposedRole = req.body?.proposedRole === 'guardian' ? 'guardian' : 'member';
+    const message = typeof req.body?.message === 'string' ? req.body.message : '';
+
+    if (!targetUserId && !targetIdentifier) {
+      res.status(400).json({ error: 'Select a contact or enter an Easy ID / phone number.' });
+      return;
+    }
+
+    const result = sendFamilyInvitation({
+      inviter: user,
+      targetUserId,
+      targetIdentifier,
+      proposedRole,
+      message,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.status(201).json({
+      ok: true,
+      invitationId: result.invitationId,
+      overview: getFamilyGuardOverview(user.id),
+    });
+  });
+
+  router.post('/family/invitations/:id/respond', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const invitationId = String(req.params.id || '').trim();
+    const rawAction = req.body?.action;
+    if (rawAction !== 'accept' && rawAction !== 'reject' && rawAction !== 'report') {
+      res.status(400).json({ error: 'Action must be accept, reject, or report.' });
+      return;
+    }
+
+    const result = respondToFamilyInvitation({
+      user,
+      invitationId,
+      action: rawAction,
+      alsoBlock: req.body?.alsoBlock !== false,
+      reportReason: typeof req.body?.reportReason === 'string' ? req.body.reportReason : undefined,
+      consent:
+        req.body?.consent && typeof req.body.consent === 'object' ? req.body.consent : undefined,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      overview: getFamilyGuardOverview(user.id),
+    });
+  });
+
+  router.delete('/family/invitations/:id', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const invitationId = String(req.params.id || '').trim();
+    const result = cancelFamilyInvitation(user.id, invitationId);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      overview: getFamilyGuardOverview(user.id),
+    });
+  });
+
+  router.patch('/family/consent', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const patch = req.body && typeof req.body === 'object' ? req.body : {};
+    const result = updateMyFamilyConsent(user, patch);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      consent: result.consent,
+      overview: getFamilyGuardOverview(user.id),
+    });
+  });
+
+  router.patch('/family/members/:memberId/role', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const memberId = String(req.params.memberId || '').trim();
+    const role = req.body?.role;
+    if (role !== 'guardian' && role !== 'member') {
+      res.status(400).json({ error: 'Role must be guardian or member.' });
+      return;
+    }
+    const result = updateMemberRoleAsOwner(user, memberId, role);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      overview: getFamilyGuardOverview(user.id),
+    });
+  });
+
+  router.post('/family/ownership/transfer', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const targetUserId =
+      typeof req.body?.targetUserId === 'string' ? req.body.targetUserId.trim() : '';
+    if (!targetUserId) {
+      res.status(400).json({ error: 'Target member ID is required.' });
+      return;
+    }
+    const result = transferFamilyOwnership(user, targetUserId);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      overview: getFamilyGuardOverview(user.id),
+    });
+  });
+
+  router.delete('/family/members/:memberId', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const memberId = String(req.params.memberId || '').trim();
+    const result = removeFamilyMemberAsOwner(user, memberId);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      overview: getFamilyGuardOverview(user.id),
+    });
+  });
+
+  router.post('/family/leave', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const result = leaveFamilyGroup(user);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      overview: getFamilyGuardOverview(user.id),
+    });
+  });
+
+  router.delete('/family', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const result = unlinkWholeFamilyAsOwner(user);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      overview: getFamilyGuardOverview(user.id),
+    });
+  });
+
+  router.post('/family/reminders', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const targetUserId =
+      typeof req.body?.targetUserId === 'string' ? req.body.targetUserId.trim() : '';
+    const kind = req.body?.kind === 'recovery_guidance' ? 'recovery_guidance' : 'security_reminder';
+    if (!targetUserId) {
+      res.status(400).json({ error: 'Target member ID is required.' });
+      return;
+    }
+    const result = sendConsentedSafetyReminder({
+      actor: user,
+      targetUserId,
+      kind,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      overview: getFamilyGuardOverview(user.id),
+    });
+  });
+
+  router.post('/family/security-review', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    recordMemberSecurityReview(user.id);
+    res.json({
+      ok: true,
+      overview: getFamilyGuardOverview(user.id),
+    });
+  });
+
+  router.patch('/family/notification-prefs', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const patch = req.body && typeof req.body === 'object' ? req.body : {};
+    const notificationPrefs = updateFamilyNotifPrefs(user.id, patch);
+    sendToUser(user.id, {
+      type: 'notifications:settings_updated',
+      settings: getNotificationSettings(user.id),
+    });
+    res.json({
+      ok: true,
+      notificationPrefs,
+      overview: getFamilyGuardOverview(user.id),
+    });
+  });
+
+  router.post('/family/alerts/read', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const alertId = typeof req.body?.alertId === 'string' ? req.body.alertId.trim() : undefined;
+    markFamilyAlertsRead(user.id, alertId || undefined);
+    const cleared = alertId
+      ? db
+          .prepare(`UPDATE notifications SET is_read = 1 WHERE user_id = ? AND dedup_key = ?`)
+          .run(user.id, `fg:${alertId}`)
+      : db
+          .prepare(`UPDATE notifications SET is_read = 1 WHERE user_id = ? AND category = 'family_guard' AND is_read = 0`)
+          .run(user.id);
+    if (Number(cleared?.changes || 0) > 0) {
+      sendToUser(user.id, { type: 'notifications:refresh' });
+    }
+    res.json({
+      ok: true,
+      overview: getFamilyGuardOverview(user.id),
+    });
+  });
+
+  // =========================================================================
+  // PHASE 6: COMPLETE PRIVACY & ADVANCED SECURITY SYSTEM
+  // =========================================================================
+
+  function buildPrivacyOverviewPayload(userId: string) {
+    const settings = getPrivacySettings(userId);
+    const exceptions = getPrivacyExceptionsByOwner(userId);
+    const hiddenPeers = getHiddenPeerIdSet(userId);
+    const secRow = ensureSecuritySettingsRow(userId);
+    const credCount = db
+      .prepare('SELECT COUNT(*) AS cnt FROM biometric_credentials WHERE user_id = ?')
+      .get(userId) as { cnt: number } | undefined;
+
+    return {
+      settings,
+      exceptions,
+      hiddenChatsCount: hiddenPeers.size,
+      passcodeEnabled: Boolean(secRow.app_passcode_hash),
+      biometricEnabled: Boolean(secRow.biometric_enabled && Number(credCount?.cnt || 0) > 0),
+    };
+  }
+
+  router.get('/privacy/overview', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    res.json({ overview: buildPrivacyOverviewPayload(user.id) });
+  });
+
+  router.patch('/privacy/settings', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const patch = req.body && typeof req.body === 'object' ? req.body : {};
+    const { settings, changedLabels } = updatePrivacySettings(user.id, patch);
+
+    if (changedLabels.length > 0) {
+      const alerted = createPrivacySecurityAlertNotification(user.id, changedLabels);
+      if (alerted) {
+        sendToUser(user.id, { type: 'notifications:refresh' });
+      }
+      broadcastPresenceToFriends(user.id, isUserOnline(user.id));
+    }
+
+    sendToUser(user.id, { type: 'privacy:updated', settings });
+    sendToUser(user.id, {
+      type: 'notifications:settings_updated',
+      settings: getNotificationSettings(user.id),
+    });
+    res.json({
+      ok: true,
+      overview: buildPrivacyOverviewPayload(user.id),
+    });
+  });
+
+  router.put('/privacy/exceptions/:category', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const category = String(req.params.category || '').trim() as PrivacyCategory;
+    if (!PRIVACY_CATEGORIES.includes(category)) {
+      res.status(400).json({ error: 'Invalid privacy exception category.' });
+      return;
+    }
+
+    const neverShareIds = Array.isArray(req.body?.neverShareIds) ? req.body.neverShareIds : [];
+    const alwaysAllowIds = Array.isArray(req.body?.alwaysAllowIds) ? req.body.alwaysAllowIds : [];
+    const updatedCategory = setCategoryPrivacyExceptions(
+      user.id,
+      category,
+      neverShareIds,
+      alwaysAllowIds
+    );
+
+    if (category === 'last_seen' || category === 'online_status') {
+      broadcastPresenceToFriends(user.id, isUserOnline(user.id));
+    }
+    sendToUser(user.id, { type: 'privacy:updated' });
+
+    res.json({
+      ok: true,
+      category,
+      exceptions: updatedCategory,
+      overview: buildPrivacyOverviewPayload(user.id),
+    });
+  });
+
+  router.post('/privacy/hidden-chats/unlock', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const secSettings = ensureSecuritySettingsRow(user.id);
+    if (!secSettings.app_passcode_hash) {
+      res.status(400).json({
+        error: 'App Passcode Lock must be enabled in Settings > Security to unlock Hidden Chats.',
+        passcodeRequired: true,
+      });
+      return;
+    }
+
+    // Mode 1: Biometric WebAuthn assertion verification
+    if (req.body?.mode === 'biometric') {
+      const ip = getClientIp(req);
+      if (!checkRateLimit(`hidden-bio:${user.id}:${ip}`, 20, 5 * 60_000)) {
+        res.status(429).json({ error: 'Too many biometric unlock attempts.' });
+        return;
+      }
+      const challengeId =
+        typeof req.body?.challengeId === 'string' ? req.body.challengeId.trim() : '';
+      const credentialId =
+        typeof req.body?.credentialId === 'string' ? req.body.credentialId.trim() : '';
+      const clientDataJSON =
+        typeof req.body?.clientDataJSON === 'string' ? req.body.clientDataJSON.trim() : '';
+      const authenticatorData =
+        typeof req.body?.authenticatorData === 'string' ? req.body.authenticatorData.trim() : '';
+      const signature =
+        typeof req.body?.signature === 'string' ? req.body.signature.trim() : '';
+
+      if (!challengeId || !credentialId || !clientDataJSON || !authenticatorData || !signature) {
+        res.status(400).json({ error: 'Incomplete biometric assertion.' });
+        return;
+      }
+
+      const now = Date.now();
+      const challengeRow = db
+        .prepare(
+          `SELECT id, challenge, expires_at
+           FROM webauthn_challenges
+           WHERE id = ? AND user_id = ? AND purpose = 'verify'`
+        )
+        .get(challengeId, user.id) as
+        | { id: string; challenge: string; expires_at: number }
+        | undefined;
+      if (!challengeRow || challengeRow.expires_at <= now) {
+        res.status(400).json({ error: 'Biometric verification challenge expired.' });
+        return;
+      }
+      db.prepare('DELETE FROM webauthn_challenges WHERE id = ?').run(challengeRow.id);
+
+      const credRow = db
+        .prepare(
+          `SELECT id, public_key_spki, alg, sign_count
+           FROM biometric_credentials
+           WHERE id = ? AND user_id = ?`
+        )
+        .get(credentialId, user.id) as
+        | { id: string; public_key_spki: string; alg: number; sign_count: number }
+        | undefined;
+      if (!credRow) {
+        res.status(401).json({ error: 'Biometric credential not recognized.' });
+        return;
+      }
+
+      const { allowedOrigins } = getRequestOriginContext(req);
+      const verified = verifyWebAuthnAssertionSignature({
+        publicKeySpkiBase64: credRow.public_key_spki,
+        alg: credRow.alg,
+        expectedChallenge: challengeRow.challenge,
+        allowedOrigins,
+        clientDataJSONB64Url: clientDataJSON,
+        authenticatorDataB64Url: authenticatorData,
+        signatureB64Url: signature,
+      });
+      if (!verified.ok) {
+        res.status(401).json({ error: verified.error });
+        return;
+      }
+      db.prepare(
+        `UPDATE biometric_credentials SET sign_count = ?, last_used_at = ? WHERE id = ? AND user_id = ?`
+      ).run(Math.max(credRow.sign_count, verified.nextSignCount), now, credRow.id, user.id);
+
+      const issued = issueHiddenChatUnlockToken(user.id, req.sessionId || null);
+      res.json({ ok: true, ...issued });
+      return;
+    }
+
+    // Mode 2: Existing Phase 4 App Passcode verification with lockout protection
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+    const check = verifyUserPasscodeWithLockout(user.id, passcode, getClientIp(req));
+    if (!check.ok) {
+      res.status(check.status).json(check);
+      return;
+    }
+
+    const issued = issueHiddenChatUnlockToken(user.id, req.sessionId || null);
+    res.json({ ok: true, ...issued });
+  });
+
+  router.post('/privacy/hidden-chats/lock', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    revokeHiddenChatUnlocksForUser(user.id);
+    res.json({ ok: true });
+  });
+
+  router.get('/privacy/hidden-chats', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const unlockTok =
+      typeof req.headers['x-hidden-chat-unlock'] === 'string'
+        ? req.headers['x-hidden-chat-unlock']
+        : '';
+    if (!verifyHiddenChatUnlockToken(user.id, req.sessionId || null, unlockTok)) {
+      res.status(423).json({
+        error: 'Hidden Chats are locked. Unlock with your App Passcode or Biometrics.',
+        hiddenChatLocked: true,
+      });
+      return;
+    }
+
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+    const prefRows = db
+      .prepare(
+        `SELECT peer_id, is_pinned, is_archived, is_muted, hidden_at, hide_previews, screenshot_protection, last_read_at
+         FROM chat_preferences
+         WHERE owner_id = ? AND is_hidden = 1
+         ORDER BY hidden_at DESC, updated_at DESC`
+      )
+      .all(user.id) as Array<{
+      peer_id: string;
+      is_pinned: number;
+      is_archived: number;
+      is_muted: number;
+      hidden_at: number;
+      hide_previews: number;
+      screenshot_protection: number;
+      last_read_at: number;
+    }>;
+
+    const userStmt = db.prepare('SELECT * FROM users WHERE id = ?');
+    const nameMaps = getSavedContactNamesByOwner(user.id);
+    const items: Array<Record<string, unknown>> = [];
+
+    for (const pref of prefRows) {
+      if (isBlockedBetween(user.id, pref.peer_id)) continue;
+      const peerRow = userStmt.get(pref.peer_id) as UserRow | undefined;
+      if (!peerRow) continue;
+
+      const savedBase = applySavedNameView(user.id, peerRow, true, nameMaps);
+      const maskedPeer = applyPrivacyToPublicUser(user.id, peerRow, savedBase, isUserOnline);
+
+      const lastMsg = db
+        .prepare(
+          `SELECT m.id, m.sender_id, m.body, m.image_id, m.msg_type, m.media_name,
+                  m.media_duration_sec, m.status, m.deleted_for_everyone_at, m.created_at
+           FROM messages m
+           LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
+           WHERE m.group_id IS NULL
+             AND mh.message_id IS NULL
+             AND ((m.sender_id = ? AND m.receiver_id = ?) OR (m.sender_id = ? AND m.receiver_id = ?))
+           ORDER BY m.created_at DESC
+           LIMIT 1`
+        )
+        .get(user.id, user.id, pref.peer_id, pref.peer_id, user.id) as
+        | {
+            id: string;
+            sender_id: string;
+            body: string;
+            image_id: string | null;
+            msg_type: string;
+            media_name: string | null;
+            media_duration_sec: number;
+            status: string;
+            deleted_for_everyone_at: number | null;
+            created_at: number;
+          }
+        | undefined;
+
+      const unreadRow = db
+        .prepare(
+          `SELECT COUNT(*) AS cnt
+           FROM messages m
+           LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
+           WHERE m.group_id IS NULL
+             AND mh.message_id IS NULL
+             AND m.sender_id = ?
+             AND m.receiver_id = ?
+             AND m.status != 'read'
+             AND m.created_at > ?
+             AND m.deleted_for_everyone_at IS NULL`
+        )
+        .get(user.id, pref.peer_id, user.id, Number(pref.last_read_at || 0)) as
+        | { cnt: number }
+        | undefined;
+
+      if (q) {
+        const hay = `${maskedPeer.displayName || ''} ${maskedPeer.phoneE164 || ''} ${lastMsg?.body || ''}`.toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+
+      const isDeleted = Boolean(lastMsg?.deleted_for_everyone_at);
+      items.push({
+        peer: maskedPeer,
+        lastActivityAt: lastMsg ? lastMsg.created_at : pref.hidden_at || Date.now(),
+        hiddenAt: Number(pref.hidden_at || 0),
+        lastMessage: lastMsg
+          ? {
+              id: lastMsg.id,
+              senderId: lastMsg.sender_id,
+              body: isDeleted ? '' : lastMsg.body,
+              hasImage: !isDeleted && (Boolean(lastMsg.image_id) || lastMsg.msg_type === 'image'),
+              msgType: isDeleted ? 'text' : lastMsg.msg_type || 'text',
+              mediaName: isDeleted ? null : lastMsg.media_name,
+              mediaDurationSec: isDeleted ? 0 : Number(lastMsg.media_duration_sec || 0),
+              status:
+                lastMsg.status === 'read' &&
+                lastMsg.sender_id === user.id &&
+                !shouldExchangeReadReceipts(user.id, pref.peer_id)
+                  ? 'delivered'
+                  : lastMsg.status,
+              deletedForEveryone: isDeleted,
+              createdAt: lastMsg.created_at,
+            }
+          : null,
+        unreadCount: Number(unreadRow?.cnt || 0),
+        pinned: Boolean(pref.is_pinned),
+        archived: Boolean(pref.is_archived),
+        muted: Boolean(pref.is_muted),
+        hidePreviews: Boolean(pref.hide_previews),
+        screenshotProtection: Boolean(pref.screenshot_protection),
+      });
+    }
+
+    res.json({ items });
+  });
+
+  // =========================================================================
+  // PHASE 8: PROFILE, ACCOUNT SETTINGS & PERSONALIZATION
+  // =========================================================================
+
+  router.get('/users/username/available', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    if (!checkRateLimit(`username-check:${user.id}`, 60, 60_000)) {
+      res.status(429).json({ error: 'Too many username checks. Please wait a moment.' });
+      return;
+    }
+    const raw = typeof req.query.username === 'string' ? req.query.username : '';
+    const check = validateAndCheckUsername(raw, user.id);
+    res.json(check);
+  });
+
+  router.get('/users/by-username/:username', requireAuth, (req: AuthedRequest, res) => {
+    const viewer = req.user!;
+    const rawUsername = String(req.params.username || '').trim();
+    if (!rawUsername) {
+      res.status(400).json({ error: 'Username is required.' });
+      return;
+    }
+    const profile = resolveContactProfileByUsernameForViewer(viewer.id, rawUsername);
+    if (!profile) {
+      res.status(404).json({ error: 'Profile not found for this username.' });
+      return;
+    }
+    res.json({ user: profile });
+  });
+
+  router.get('/personalization', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    res.json({ personalization: getPersonalizationSettings(user.id) });
+  });
+
+  router.patch('/personalization', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const patch = req.body && typeof req.body === 'object' ? req.body : {};
+    const result = updatePersonalizationSettings(user.id, patch);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    sendToUser(user.id, {
+      type: 'personalization:updated',
+      personalization: result.settings,
+    });
+    res.json({ ok: true, personalization: result.settings });
+  });
+
+  router.post('/account/email/request-code', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    if (!checkRateLimit(`email-code:${user.id}`, 6, 10 * 60_000)) {
+      res.status(429).json({ error: 'Too many verification code requests. Please wait a moment.' });
+      return;
+    }
+    const rawEmail = typeof req.body?.email === 'string' ? req.body.email : '';
+    const email = normalizeEmailInput(rawEmail);
+    if (!isValidEmailAddress(email)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+
+    const challenge = createAccountChallenge({
+      userId: user.id,
+      purpose: 'verify_email',
+      target: email,
+    });
+
+    // Email SMTP gateway is not configured in standalone environment; deliver preview code honestly like SMS preview
+    res.json({
+      ok: true,
+      email,
+      deliveryMode: 'preview',
+      previewCode: challenge.code,
+      expiresInSec: 600,
+    });
+  });
+
+  router.post('/account/email/verify', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const email = normalizeEmailInput(typeof req.body?.email === 'string' ? req.body.email : '');
+    const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+    if (!isValidEmailAddress(email)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    const verified = verifyAccountChallenge({
+      userId: user.id,
+      purpose: 'verify_email',
+      target: email,
+      code,
+    });
+    if (!verified.ok) {
+      res.status(verified.status).json({ error: verified.error });
+      return;
+    }
+
+    db.prepare('UPDATE users SET email = ?, email_verified = 1 WHERE id = ?').run(email, user.id);
+    const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id) as unknown as UserRow;
+    res.json({ ok: true, user: buildSelfUserPayload(updated) });
+  });
+
+  router.delete('/account/email', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    db.prepare('UPDATE users SET email = NULL, email_verified = 0 WHERE id = ?').run(user.id);
+    const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id) as unknown as UserRow;
+    res.json({ ok: true, user: buildSelfUserPayload(updated) });
+  });
+
+  router.post('/account/phone/request-otp', requireAuth, async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    if (!checkRateLimit(`phone-change:${user.id}`, 5, 10 * 60_000)) {
+      res.status(429).json({ error: 'Too many phone change OTP requests. Please wait a moment.' });
+      return;
+    }
+    const rawPhone = typeof req.body?.newPhoneE164 === 'string' ? req.body.newPhoneE164 : '';
+    const normalized = normalizePhoneE164(rawPhone);
+    if (!normalized) {
+      res.status(400).json({ error: 'Please enter a valid international E.164 phone number.' });
+      return;
+    }
+    if (normalized === user.phone_e164) {
+      res.status(400).json({ error: 'This is already your registered phone number.' });
+      return;
+    }
+    const clash = db
+      .prepare('SELECT id FROM users WHERE phone_e164 = ? AND id != ? LIMIT 1')
+      .get(normalized, user.id);
+    if (clash) {
+      res.status(409).json({ error: 'This phone number is already registered with another account.' });
+      return;
+    }
+
+    const challenge = createAccountChallenge({
+      userId: user.id,
+      purpose: 'change_phone',
+      target: normalized,
+    });
+
+    try {
+      const mode = await deliverSmsOtp(normalized, challenge.code);
+      res.json({
+        ok: true,
+        newPhoneE164: normalized,
+        smsDeliveryMode: mode,
+        previewCode: mode === 'preview' ? challenge.code : undefined,
+        expiresInSec: 600,
+      });
+    } catch (err) {
+      console.error('Phone change OTP delivery failed:', err);
+      res.status(502).json({ error: 'Unable to send SMS verification code to the new number.' });
+    }
+  });
+
+  router.post('/account/phone/confirm', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const rawPhone = typeof req.body?.newPhoneE164 === 'string' ? req.body.newPhoneE164 : '';
+    const normalized = normalizePhoneE164(rawPhone);
+    const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+    const countryIso = typeof req.body?.countryIso === 'string' ? req.body.countryIso : user.country_iso;
+    const countryCode =
+      typeof req.body?.countryCode === 'string' ? req.body.countryCode : user.country_code;
+
+    if (!normalized) {
+      res.status(400).json({ error: 'Please enter a valid international E.164 phone number.' });
+      return;
+    }
+    const verified = verifyAccountChallenge({
+      userId: user.id,
+      purpose: 'change_phone',
+      target: normalized,
+      code,
+    });
+    if (!verified.ok) {
+      res.status(verified.status).json({ error: verified.error });
+      return;
+    }
+
+    const result = applyVerifiedPhoneNumberChange({
+      user,
+      newPhoneE164: normalized,
+      countryIso,
+      countryCode,
+      sessionId: req.sessionId || null,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+
+    const nextToken = result.rotatedToken || req.refreshedToken || req.authToken;
+    if (result.rotatedToken) {
+      setSessionCookie(req, res, result.rotatedToken, COOKIE_MAX_AGE_MS);
+    }
+    emitConsentedFamilySecurityEvent({
+      userId: user.id,
+      eventType: 'security_change',
+      title: 'Phone number changed',
+      body: 'Registered account phone number was updated after OTP verification.',
+      dedupSuffix: 'phone_change',
+    });
+    res.json({
+      ok: true,
+      user: buildSelfUserPayload(result.updatedUser),
+      token: nextToken,
+    });
+  });
+
+  router.post('/account/delete/request-otp', requireAuth, async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    if (!checkRateLimit(`delete-otp:${user.id}`, 5, 10 * 60_000)) {
+      res.status(429).json({ error: 'Too many account deletion code requests. Please wait a moment.' });
+      return;
+    }
+    const challenge = createAccountChallenge({
+      userId: user.id,
+      purpose: 'delete_account',
+      target: user.phone_e164,
+    });
+
+    try {
+      const mode = await deliverSmsOtp(user.phone_e164, challenge.code);
+      res.json({
+        ok: true,
+        phoneE164: user.phone_e164,
+        smsDeliveryMode: mode,
+        previewCode: mode === 'preview' ? challenge.code : undefined,
+        expiresInSec: 600,
+      });
+    } catch (err) {
+      console.error('Account delete OTP delivery failed:', err);
+      res.status(502).json({ error: 'Unable to send verification code.' });
+    }
+  });
+
+  router.post('/account/delete', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const confirmPhrase =
+      typeof req.body?.confirmPhrase === 'string' ? req.body.confirmPhrase.trim().toUpperCase() : '';
+    const method = typeof req.body?.method === 'string' ? req.body.method.trim() : '';
+
+    if (confirmPhrase !== 'DELETE') {
+      res.status(400).json({ error: 'Type DELETE to confirm permanent account deletion.' });
+      return;
+    }
+
+    const reauth = verifyReauthForAccountDeletion({
+      user,
+      method,
+      otpCode: typeof req.body?.code === 'string' ? req.body.code : undefined,
+      pin: typeof req.body?.pin === 'string' ? req.body.pin : undefined,
+    });
+    if (!reauth.ok) {
+      res.status(reauth.status).json({ error: reauth.error });
+      return;
+    }
+
+    const { revokedSids, affectedFamilyMemberIds } = deleteUserAccountSafely(user.id);
+    disconnectRevokedSessions(user.id, revokedSids, 'account_deleted');
+    for (const memberId of affectedFamilyMemberIds) {
+      sendToUser(memberId, { type: 'family:updated' });
+    }
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
+  });
+
+  // =====================================================================
+  // PHASE 9: MEDIA GALLERY, STORAGE, DOWNLOADS, DATA USAGE & BACKUPS
+  // =====================================================================
+
+  router.get('/media/gallery', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const rawCat = typeof req.query.category === 'string' ? req.query.category.trim().toLowerCase() : 'all';
+    const category =
+      rawCat === 'photos' || rawCat === 'videos' || rawCat === 'documents' || rawCat === 'voice'
+        ? rawCat
+        : 'all';
+    const rawConvType =
+      req.query.conversationType === 'direct' || req.query.conversationType === 'group'
+        ? req.query.conversationType
+        : undefined;
+    const conversationId =
+      typeof req.query.conversationId === 'string' && req.query.conversationId.trim()
+        ? req.query.conversationId.trim()
+        : undefined;
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const sort = req.query.sort === 'size_desc' ? 'size_desc' : 'date_desc';
+    const minSizeBytes = Math.max(0, Number(req.query.minSizeBytes || 0) || 0);
+    const limit = Math.max(1, Math.min(250, Number(req.query.limit || 120) || 120));
+    const offset = Math.max(0, Number(req.query.offset || 0) || 0);
+
+    const headerTok =
+      typeof req.headers['x-hidden-chat-unlock'] === 'string'
+        ? req.headers['x-hidden-chat-unlock']
+        : '';
+    const hiddenUnlocked = verifyHiddenChatUnlockToken(user.id, req.sessionId || null, headerTok);
+    const includeHiddenChats = req.query.includeHidden === '1' && hiddenUnlocked;
+
+    const result = listAuthorizedMediaForUser(user.id, {
+      category,
+      conversationType: rawConvType,
+      conversationId,
+      q,
+      sort,
+      minSizeBytes,
+      includeHiddenChats,
+      hiddenUnlocked,
+      limit,
+      offset,
+    });
+
+    if (result.locked) {
+      res.status(423).json({
+        error: 'Hidden chat is locked. Unlock Hidden Chats vault first.',
+        hiddenChatLocked: true,
+      });
+      return;
+    }
+
+    res.json(result);
+  });
+
+  router.get('/chats/:peerId/media', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const peerId = String(req.params.peerId || '').trim();
+    if (!peerId) {
+      res.status(400).json({ error: 'Invalid chat contact ID.' });
+      return;
+    }
+    const rawCat = typeof req.query.category === 'string' ? req.query.category.trim().toLowerCase() : 'all';
+    const category =
+      rawCat === 'photos' || rawCat === 'videos' || rawCat === 'documents' || rawCat === 'voice'
+        ? rawCat
+        : 'all';
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const sort = req.query.sort === 'size_desc' ? 'size_desc' : 'date_desc';
+    const headerTok =
+      typeof req.headers['x-hidden-chat-unlock'] === 'string'
+        ? req.headers['x-hidden-chat-unlock']
+        : '';
+    const hiddenUnlocked = verifyHiddenChatUnlockToken(user.id, req.sessionId || null, headerTok);
+
+    const result = listAuthorizedMediaForUser(user.id, {
+      category,
+      conversationType: 'direct',
+      conversationId: peerId,
+      q,
+      sort,
+      hiddenUnlocked,
+    });
+    if (result.locked) {
+      res.status(423).json({
+        error: 'Hidden chat is locked. Unlock Hidden Chats vault first.',
+        hiddenChatLocked: true,
+      });
+      return;
+    }
+    res.json(result);
+  });
+
+  router.get('/groups/:groupId/media', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const groupId = String(req.params.groupId || '').trim();
+    const member = db
+      .prepare('SELECT 1 FROM chat_group_members WHERE group_id = ? AND user_id = ?')
+      .get(groupId, user.id);
+    if (!member) {
+      res.status(403).json({ error: 'You are not a member of this group.' });
+      return;
+    }
+    const rawCat = typeof req.query.category === 'string' ? req.query.category.trim().toLowerCase() : 'all';
+    const category =
+      rawCat === 'photos' || rawCat === 'videos' || rawCat === 'documents' || rawCat === 'voice'
+        ? rawCat
+        : 'all';
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const sort = req.query.sort === 'size_desc' ? 'size_desc' : 'date_desc';
+
+    const result = listAuthorizedMediaForUser(user.id, {
+      category,
+      conversationType: 'group',
+      conversationId: groupId,
+      q,
+      sort,
+    });
+    res.json(result);
+  });
+
+  router.get('/storage/summary', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const headerTok =
+      typeof req.headers['x-hidden-chat-unlock'] === 'string'
+        ? req.headers['x-hidden-chat-unlock']
+        : '';
+    const hiddenUnlocked = verifyHiddenChatUnlockToken(user.id, req.sessionId || null, headerTok);
+    const summary = getServerStorageSummary(user.id, hiddenUnlocked);
+    res.json(summary);
+  });
+
+  router.get('/storage/settings', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    res.json({ settings: getStorageAndDataSettings(user.id) });
+  });
+
+  router.patch('/storage/settings', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const body = req.body || {};
+    const updated = updateStorageAndDataSettings(user.id, {
+      autoPhotos: body.autoPhotos,
+      autoVideos: body.autoVideos,
+      autoDocuments: body.autoDocuments,
+      autoVoice: body.autoVoice,
+      lowDataMode: typeof body.lowDataMode === 'boolean' ? body.lowDataMode : undefined,
+      uploadQuality: body.uploadQuality,
+    });
+    sendToUser(user.id, {
+      type: 'storage:settings_updated',
+      settings: updated,
+    });
+    res.json({ settings: updated });
+  });
+
+  router.get('/data-usage', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    res.json({ usage: getDataUsageSummary(user.id) });
+  });
+
+  router.post('/data-usage/record', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const bytes = Number(req.body?.bytes || 0);
+    const rawCat = req.body?.category;
+    const category: 'media_upload' | 'media_download' | 'other' =
+      rawCat === 'media_upload' || rawCat === 'media_download' ? rawCat : 'other';
+    const rawNet = req.body?.networkType;
+    const networkType: 'wifi' | 'mobile' | 'unknown' =
+      rawNet === 'wifi' || rawNet === 'mobile' ? rawNet : 'unknown';
+
+    if (!Number.isFinite(bytes) || bytes < 0) {
+      res.status(400).json({ error: 'Invalid byte count.' });
+      return;
+    }
+
+    const usage = recordDataUsageBytes(user.id, { bytes, category, networkType });
+    res.json({ usage });
+  });
+
+  router.post('/data-usage/reset', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const usage = resetDataUsageStats(user.id);
+    res.json({ usage });
+  });
+
+  router.get('/backups', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    res.json({ backups: listUserBackups(user.id) });
+  });
+
+  router.post('/backups/create', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    if (!checkRateLimit(`backup-create:${user.id}`, 8, 10 * 60_000)) {
+      res.status(429).json({ error: 'Backup limit reached. Please wait a few minutes before creating another.' });
+      return;
+    }
+    const headerTok =
+      typeof req.headers['x-hidden-chat-unlock'] === 'string'
+        ? req.headers['x-hidden-chat-unlock']
+        : '';
+    const hiddenUnlocked = verifyHiddenChatUnlockToken(user.id, req.sessionId || null, headerTok);
+
+    try {
+      const backup = createChatBackupForUser(user.id, {
+        includeText: req.body?.includeText !== false,
+        includePhotos: req.body?.includePhotos !== false,
+        includeVideos: Boolean(req.body?.includeVideos),
+        includeDocuments: req.body?.includeDocuments !== false,
+        includeVoice: req.body?.includeVoice !== false,
+        includeHiddenChats: Boolean(req.body?.includeHiddenChats) && hiddenUnlocked,
+        hiddenUnlocked,
+      });
+      sendToUser(user.id, { type: 'backup:updated', backup });
+      res.json({ backup });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to create chat backup.',
+      });
+    }
+  });
+
+  router.get('/backups/:id/download', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const backupId = String(req.params.id || '').trim();
+    const info = getOwnedBackupDownloadInfo(user.id, backupId);
+    if (!info) {
+      res.status(404).json({ error: 'Backup not found or you do not have access.' });
+      return;
+    }
+    const stat = fs.statSync(info.filePath);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${sanitizeUploadFileName(info.backup.fileName || 'easycall-backup.ecbak')}"`
+    );
+    res.setHeader('Content-Length', String(stat.size));
+    recordDataUsageBytes(user.id, {
+      bytes: stat.size,
+      category: 'other',
+      networkType: 'unknown',
+    });
+    fs.createReadStream(info.filePath).pipe(res);
+  });
+
+  router.post('/backups/:id/restore', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    if (req.body?.confirmRestore !== true) {
+      res.status(400).json({ error: 'Explicit confirmation is required before restoring a backup.' });
+      return;
+    }
+    const backupId = String(req.params.id || '').trim();
+    try {
+      const result = restoreChatBackupForUser(user.id, backupId);
+      sendToUser(user.id, { type: 'backup:updated', backup: result.backup });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to restore backup.',
+      });
+    }
+  });
+
+  router.delete('/backups/:id', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const backupId = String(req.params.id || '').trim();
+    const deleted = deleteUserBackup(user.id, backupId);
+    if (!deleted) {
+      res.status(404).json({ error: 'Backup not found.' });
+      return;
+    }
+    sendToUser(user.id, { type: 'backup:updated' });
     res.json({ ok: true });
   });
 

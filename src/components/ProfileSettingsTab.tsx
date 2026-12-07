@@ -98,6 +98,15 @@ export const ProfileSettingsTab: React.FC<ProfileSettingsTabProps> = ({
   const [discoverName, setDiscoverName] = useState(selfUser.discoverableByName);
   const [showOnline, setShowOnline] = useState(selfUser.showOnlineStatus);
   const [dataSaver, setDataSaver] = useState(selfUser.dataSaver);
+  const [autoContactSync, setAutoContactSync] = useState(selfUser.autoContactSync !== false);
+  const [notifyContactJoined, setNotifyContactJoined] = useState(
+    selfUser.notifyContactJoined !== false
+  );
+  const [notifyFriendLogin, setNotifyFriendLogin] = useState(
+    selfUser.notifyFriendLogin !== false
+  );
+  const [clearingSynced, setClearingSynced] = useState(false);
+  const [clearedSyncedNotice, setClearedSyncedNotice] = useState<string | null>(null);
   const [recoveryPin, setRecoveryPin] = useState('');
 
   const [blockedUsers, setBlockedUsers] = useState<PublicUser[]>([]);
@@ -129,6 +138,9 @@ export const ProfileSettingsTab: React.FC<ProfileSettingsTabProps> = ({
     setDiscoverName(selfUser.discoverableByName);
     setShowOnline(selfUser.showOnlineStatus);
     setDataSaver(selfUser.dataSaver);
+    setAutoContactSync(selfUser.autoContactSync !== false);
+    setNotifyContactJoined(selfUser.notifyContactJoined !== false);
+    setNotifyFriendLogin(selfUser.notifyFriendLogin !== false);
   }, [selfUser]);
 
   const fetchBlockedUsers = async () => {
@@ -269,14 +281,7 @@ export const ProfileSettingsTab: React.FC<ProfileSettingsTabProps> = ({
   };
 
   const handleDeleteAccount = async () => {
-    setSaving(true);
-    try {
-      await apiFetch('/api/users/me', { method: 'DELETE' });
-      (onAccountDeleted || onLoggedOut)();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to delete account.');
-      setSaving(false);
-    }
+    setError('For your security, delete your account from Settings > Account Settings with OTP or PIN verification.');
   };
 
   const handleShareApp = async () => {
@@ -759,6 +764,98 @@ export const ProfileSettingsTab: React.FC<ProfileSettingsTabProps> = ({
                       className="h-5 w-5 accent-[#1D8BF1]"
                     />
                   </label>
+
+                  <label className="flex cursor-pointer items-center justify-between gap-4 py-3">
+                    <div>
+                      <span className="block text-sm font-medium text-slate-800 dark:text-slate-200">
+                        Automatic contact sync &amp; discovery
+                      </span>
+                      <span className="block text-xs text-slate-500 dark:text-slate-400">
+                        Match saved phone numbers with Easy Call accounts automatically
+                      </span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={autoContactSync}
+                      onChange={(e) => {
+                        const next = e.target.checked;
+                        setAutoContactSync(next);
+                        void saveChanges({ autoContactSync: next });
+                      }}
+                      className="h-5 w-5 shrink-0 accent-[#1D8BF1]"
+                    />
+                  </label>
+
+                  <label className="flex cursor-pointer items-center justify-between gap-4 py-3">
+                    <div>
+                      <span className="block text-sm font-medium text-slate-800 dark:text-slate-200">
+                        Notify when contacts join Easy Call
+                      </span>
+                      <span className="block text-xs text-slate-500 dark:text-slate-400">
+                        Alert you when someone from your synced contacts registers
+                      </span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={notifyContactJoined}
+                      onChange={(e) => {
+                        const next = e.target.checked;
+                        setNotifyContactJoined(next);
+                        void saveChanges({ notifyContactJoined: next });
+                      }}
+                      className="h-5 w-5 shrink-0 accent-[#1D8BF1]"
+                    />
+                  </label>
+
+                  <label className="flex cursor-pointer items-center justify-between gap-4 py-3">
+                    <div>
+                      <span className="block text-sm font-medium text-slate-800 dark:text-slate-200">
+                        Notify when friends log in
+                      </span>
+                      <span className="block text-xs text-slate-500 dark:text-slate-400">
+                        Receive an alert when an existing friend logs back in
+                      </span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={notifyFriendLogin}
+                      onChange={(e) => {
+                        const next = e.target.checked;
+                        setNotifyFriendLogin(next);
+                        void saveChanges({ notifyFriendLogin: next });
+                      }}
+                      className="h-5 w-5 shrink-0 accent-[#1D8BF1]"
+                    />
+                  </label>
+                </div>
+
+                <div className="pt-2 space-y-2">
+                  <button
+                    type="button"
+                    disabled={clearingSynced}
+                    onClick={async () => {
+                      setClearingSynced(true);
+                      setClearedSyncedNotice(null);
+                      try {
+                        await apiFetch('/api/contacts/clear-synced', { method: 'POST' });
+                        setClearedSyncedNotice('Synced phonebook contacts cleared.');
+                      } catch (err) {
+                        setError(
+                          err instanceof Error ? err.message : 'Could not clear synced contacts.'
+                        );
+                      } finally {
+                        setClearingSynced(false);
+                      }
+                    }}
+                    className="flex min-h-[42px] w-full items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 px-4 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    {clearingSynced ? 'Clearing synced contacts...' : 'Clear synced phonebook data'}
+                  </button>
+                  {clearedSyncedNotice && (
+                    <p className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                      {clearedSyncedNotice}
+                    </p>
+                  )}
                 </div>
 
                 {/* Recovery PIN */}
