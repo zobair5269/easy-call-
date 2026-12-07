@@ -1971,6 +1971,32 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       ws.onopen = () => {
         lastPongAtRef.current = Date.now();
         if (!disposed) setWsConnected(true);
+        const queuedIce = pendingOutIceRef.current.splice(0, pendingOutIceRef.current.length);
+        for (const item of queuedIce) {
+          try {
+            ws.send(
+              JSON.stringify({
+                type: 'webrtc:ice-candidate',
+                callId: item.callId,
+                targetUserId: item.targetUserId,
+                candidate: item.candidate,
+              })
+            );
+          } catch {
+            // Ignore transient send error
+          }
+        }
+        const activeCall = callSessionRef.current;
+        if (activeCall && activeCall.callId !== 'pending') {
+          if (activeCall.direction === 'incoming' && activeCall.phase === 'connecting') {
+            try {
+              ws.send(JSON.stringify({ type: 'call:accept', callId: activeCall.callId }));
+              ws.send(JSON.stringify({ type: 'call:sync', callId: activeCall.callId }));
+            } catch {
+              // Ignore transient send error
+            }
+          }
+        }
       };
 
       ws.onmessage = async (event) => {
@@ -2577,9 +2603,12 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
                         ? `@Mention in ${matchedGroup.name}`
                         : matchedGroup?.name || senderLabel;
 
-                if (!callSessionRef.current) {
+                const isPageHidden =
+                  typeof document !== 'undefined' && document.visibilityState === 'hidden';
+                const nativeHandlesBg = hasNativeAndroidBridge() && isPageHidden;
+                if (!callSessionRef.current && !nativeHandlesBg) {
                   playNotificationCue(
-                    notifCfg?.groupSound || 'soft_chime',
+                    notifCfg?.groupSound || 'default',
                     notifCfg?.groupVibration !== false
                   );
                 }
@@ -2613,28 +2642,43 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
                   }, 5000);
 
                   if (
-                    typeof document !== 'undefined' &&
-                    document.visibilityState === 'hidden' &&
+                    isPageHidden &&
+                    !hasNativeAndroidBridge() &&
                     typeof Notification !== 'undefined' &&
                     Notification.permission === 'granted' &&
                     !callSessionRef.current
                   ) {
-                    try {
-                      const notif = new Notification(notifTitleText, {
-                        body: previewText,
-                        icon: hideSenderDetails
-                          ? '/easycall-logo.png'
-                          : matchedGroup.avatarUrl || '/easycall-logo.png',
-                        tag: `ec-grp-msg-${m.id}`,
-                      });
-                      notif.onclick = () => {
-                        window.focus();
-                        notif.close();
-                        openGroupChatRef.current(matchedGroup);
-                      };
-                    } catch {
-                      // Ignore web Notification restrictions
-                    }
+                    const notifIcon = hideSenderDetails
+                      ? '/easycall-logo.png'
+                      : matchedGroup.avatarUrl || '/easycall-logo.png';
+                    const postGroupWebNotif = async () => {
+                      try {
+                        if ('serviceWorker' in navigator) {
+                          const reg = await navigator.serviceWorker.getRegistration();
+                          if (reg?.active) {
+                            await reg.showNotification(notifTitleText, {
+                              body: previewText,
+                              icon: notifIcon,
+                              tag: `ec-grp-msg-${m.id}`,
+                            });
+                            return;
+                          }
+                        }
+                        const notif = new Notification(notifTitleText, {
+                          body: previewText,
+                          icon: notifIcon,
+                          tag: `ec-grp-msg-${m.id}`,
+                        });
+                        notif.onclick = () => {
+                          window.focus();
+                          notif.close();
+                          openGroupChatRef.current(matchedGroup);
+                        };
+                      } catch {
+                        // Ignore web Notification restrictions
+                      }
+                    };
+                    void postGroupWebNotif();
                   }
                 }
               }
@@ -2731,7 +2775,10 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
                       ? 'Easy Call'
                       : matchedFriend.displayName || matchedFriend.phoneE164 || 'Easy Call';
 
-                if (!callSessionRef.current) {
+                const isPageHidden =
+                  typeof document !== 'undefined' && document.visibilityState === 'hidden';
+                const nativeHandlesBg = hasNativeAndroidBridge() && isPageHidden;
+                if (!callSessionRef.current && !nativeHandlesBg) {
                   playNotificationCue(
                     notifCfg?.messageSound || 'default',
                     notifCfg?.messageVibration !== false
@@ -2763,35 +2810,50 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
                 }, 5000);
 
                 if (
-                  typeof document !== 'undefined' &&
-                  document.visibilityState === 'hidden' &&
+                  isPageHidden &&
+                  !hasNativeAndroidBridge() &&
                   typeof Notification !== 'undefined' &&
                   Notification.permission === 'granted' &&
                   !callSessionRef.current
                 ) {
-                  try {
-                    const notif = new Notification(maskedTitle, {
-                      body: previewText,
-                      icon: maskSender
-                        ? '/easycall-logo.png'
-                        : matchedFriend.avatarUrl || '/easycall-logo.png',
-                      tag: `ec-msg-${m.id}`,
-                    });
-                    notif.onclick = () => {
-                      window.focus();
-                      notif.close();
-                      if (isHiddenRecipient) {
-                        setSubPage(null);
-                        setActiveTab('settings');
-                        setSettingsSectionTarget('privacy');
-                        setPrivacyDeepLink('hiddenChats');
-                      } else {
-                        openChatWithPeerRef.current(matchedFriend);
+                  const notifIcon = maskSender
+                    ? '/easycall-logo.png'
+                    : matchedFriend.avatarUrl || '/easycall-logo.png';
+                  const postDmWebNotif = async () => {
+                    try {
+                      if ('serviceWorker' in navigator) {
+                        const reg = await navigator.serviceWorker.getRegistration();
+                        if (reg?.active) {
+                          await reg.showNotification(maskedTitle, {
+                            body: previewText,
+                            icon: notifIcon,
+                            tag: `ec-msg-${m.id}`,
+                          });
+                          return;
+                        }
                       }
-                    };
-                  } catch {
-                    // Ignore web Notification restrictions
-                  }
+                      const notif = new Notification(maskedTitle, {
+                        body: previewText,
+                        icon: notifIcon,
+                        tag: `ec-msg-${m.id}`,
+                      });
+                      notif.onclick = () => {
+                        window.focus();
+                        notif.close();
+                        if (isHiddenRecipient) {
+                          setSubPage(null);
+                          setActiveTab('settings');
+                          setSettingsSectionTarget('privacy');
+                          setPrivacyDeepLink('hiddenChats');
+                        } else {
+                          openChatWithPeerRef.current(matchedFriend);
+                        }
+                      };
+                    } catch {
+                      // Ignore web Notification restrictions
+                    }
+                  };
+                  void postDmWebNotif();
                 }
               }
             }
@@ -3079,6 +3141,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       window.setTimeout(() => setCallNotice(null), 4000);
       return;
     }
+    void markMissedCallsSeen(peer.id);
 
     setCallNotice(null);
     if ('Notification' in window && Notification.permission === 'default') {
@@ -3468,19 +3531,70 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     [refreshAllData, refreshPrivacyOverview, user?.phoneE164]
   );
 
+  const clearMissedFeedBadgesLocally = useCallback(
+    (peerId?: string, clearUnreadToo = false) => {
+      setHomeFeed((prev) => {
+        let changed = false;
+        const next = prev.map((item) => {
+          if (peerId && item.peer.id !== peerId) return item;
+          const nextMissed = 0;
+          const nextUnread = clearUnreadToo && peerId ? 0 : item.unreadCount;
+          if ((item.missedCount || 0) === nextMissed && item.unreadCount === nextUnread) {
+            return item;
+          }
+          changed = true;
+          return { ...item, missedCount: nextMissed, unreadCount: nextUnread };
+        });
+        return changed ? next : prev;
+      });
+      setNotifications((prev) =>
+        prev.map((n) => {
+          const isMissed = n.category === 'missed_calls' || n.type === 'missed_call';
+          if (!isMissed || n.isRead) return n;
+          if (peerId && n.relatedUserId && n.relatedUserId !== peerId) return n;
+          return { ...n, isRead: true };
+        })
+      );
+      if (user?.phoneE164) {
+        const snap = loadLocalHistory(user.phoneE164);
+        snap.homeFeed = snap.homeFeed.map((item) => {
+          if (peerId && item.peer.id !== peerId) return item;
+          return {
+            ...item,
+            missedCount: 0,
+            unreadCount: clearUnreadToo && peerId ? 0 : item.unreadCount,
+          };
+        });
+        saveLocalHistory(snap);
+      }
+    },
+    [user?.phoneE164]
+  );
+
+  const markMissedCallsSeen = useCallback(
+    async (peerId?: string, clearUnreadToo = false) => {
+      clearMissedFeedBadgesLocally(peerId, clearUnreadToo);
+      try {
+        await apiFetch('/api/calls/mark-seen', {
+          method: 'POST',
+          body: JSON.stringify(peerId ? { peerId } : {}),
+        });
+        void refreshAllData();
+      } catch {
+        // Keep optimistic UI state; next refresh will sync
+      }
+    },
+    [clearMissedFeedBadgesLocally, refreshAllData]
+  );
+
   const openChatWithPeer = useCallback(
     (peer: PublicUser) => {
       setActiveChatGroup(null);
       setActiveChatFriend(peer);
       setIncomingMsgToast((curr) => (curr && !curr.group && curr.sender.id === peer.id ? null : curr));
-      apiFetch('/api/calls/mark-seen', {
-        method: 'POST',
-        body: JSON.stringify({ peerId: peer.id }),
-      })
-        .then(() => refreshAllData())
-        .catch(() => {});
+      void markMissedCallsSeen(peer.id, true);
     },
-    [refreshAllData]
+    [markMissedCallsSeen]
   );
 
   useEffect(() => {
@@ -3528,27 +3642,42 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
   const openCallHistoryView = useCallback(() => {
     setSubPage(null);
     setActiveTab('calls');
-    apiFetch('/api/calls/mark-seen', {
-      method: 'POST',
-      body: JSON.stringify({}),
-    })
-      .then(() => refreshAllData())
-      .catch(() => {});
-  }, [refreshAllData]);
+    void markMissedCallsSeen();
+  }, [markMissedCallsSeen]);
 
-  const markNotificationReadLocal = useCallback(async (notificationId?: string | null) => {
-    if (!notificationId) return;
-    setNotifications((prev) =>
-      prev.map((n) => (n.id === notificationId ? { ...n, isRead: true } : n))
-    );
-    await apiFetch(`/api/notifications/${encodeURIComponent(notificationId)}/read`, {
-      method: 'POST',
-    }).catch(() => {});
-  }, []);
+  useEffect(() => {
+    if (!user?.id) return;
+    if (activeTab === 'calls' || subPage === 'calls') {
+      void markMissedCallsSeen();
+    }
+  }, [user?.id, activeTab, subPage, markMissedCallsSeen]);
+
+  const markNotificationReadLocal = useCallback(
+    async (notificationId?: string | null) => {
+      if (!notificationId) return;
+      const target = notifications.find((n) => n.id === notificationId);
+      setNotifications((prev) =>
+        prev.map((n) => (n.id === notificationId ? { ...n, isRead: true } : n))
+      );
+      if (target && (target.category === 'missed_calls' || target.type === 'missed_call')) {
+        clearMissedFeedBadgesLocally(target.relatedUserId || undefined);
+      }
+      await apiFetch(`/api/notifications/${encodeURIComponent(notificationId)}/read`, {
+        method: 'POST',
+      }).catch(() => {});
+      if (target && (target.category === 'missed_calls' || target.type === 'missed_call')) {
+        void refreshAllData();
+      }
+    },
+    [notifications, clearMissedFeedBadgesLocally, refreshAllData]
+  );
 
   const handleMarkAllNotificationsRead = useCallback(
     async (category?: 'all' | NotificationCategory) => {
       const catQuery = category && category !== 'all' ? `?category=${encodeURIComponent(category)}` : '';
+      if (!category || category === 'all' || category === 'missed_calls') {
+        clearMissedFeedBadgesLocally();
+      }
       await apiFetch(`/api/notifications/read-all${catQuery}`, {
         method: 'POST',
         body: JSON.stringify(category && category !== 'all' ? { category } : {}),
@@ -3560,7 +3689,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       );
       void refreshAllData();
     },
-    [refreshAllData]
+    [clearMissedFeedBadgesLocally, refreshAllData]
   );
 
   const handleDeleteNotification = useCallback(

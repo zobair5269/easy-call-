@@ -22,7 +22,9 @@ async function startServer() {
     const origin = req.headers.origin;
     if (
       origin === 'https://easycall.app' ||
+      origin === 'http://easycall.app' ||
       origin === 'http://localhost' ||
+      origin === 'https://localhost' ||
       origin === 'capacitor://localhost'
     ) {
       res.setHeader('Access-Control-Allow-Origin', origin);
@@ -30,7 +32,7 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type, Authorization, X-Requested-With, X-User-Token, X-Hidden-Chat-Unlock, Range'
+        'Content-Type, Authorization, X-Requested-With, X-User-Token, X-Hidden-Chat-Unlock, X-EasyCall-Device-Type, Range'
       );
       res.setHeader(
         'Access-Control-Expose-Headers',

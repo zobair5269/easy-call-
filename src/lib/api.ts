@@ -1,4 +1,8 @@
-import { getNativeSessionAuth, hasNativeAndroidBridge } from './nativeBridge';
+import {
+  getNativeSessionAuth,
+  hasNativeAndroidBridge,
+  syncNativeSessionAuth,
+} from './nativeBridge';
 
 const AUTH_TOKEN_STORAGE_KEY = 'easycall_auth_token_v1';
 const LEGACY_APK_TOKEN_STORAGE_KEY = 'easycall_apk_token';
@@ -318,6 +322,12 @@ export function setAuthToken(token: string | null) {
   inMemoryToken = cleaned;
   writeStoredTokenSync(cleaned);
   syncTokenToIdb(cleaned);
+  if (cleaned && hasNativeAndroidBridge()) {
+    const apiBase = resolveApiUrl('');
+    if (/^https?:\/\//i.test(apiBase)) {
+      syncNativeSessionAuth(apiBase, cleaned, '');
+    }
+  }
 }
 
 export function getAuthToken(): string | null {

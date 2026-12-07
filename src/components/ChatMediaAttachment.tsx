@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Download, Eye, EyeOff, FileText, Play } from 'lucide-react';
+import { Check, Download, Eye, EyeOff, FileText, Mic, Play } from 'lucide-react';
 import { resolveApiUrl } from '../lib/api';
 import {
   getLocalDownloadForMedia,
@@ -51,9 +51,38 @@ export const ChatMediaAttachment: React.FC<ChatMediaAttachmentProps> = ({
   useEffect(() => subscribeDownloads(setDownloadsVersion), []);
 
   const effectiveUrl = message.mediaUrl || message.imageUrl;
-  if (!effectiveUrl || message.deletedForEveryone) return null;
-
   const msgType = message.msgType || (message.imageUrl ? 'image' : 'text');
+  if (message.deletedForEveryone) return null;
+  if (!effectiveUrl) {
+    if (msgType === 'audio') {
+      const sec = Math.max(0, Math.round(Number(message.mediaDurationSec || 0)));
+      const mins = Math.floor(sec / 60);
+      const rem = sec % 60;
+      const durLabel = sec > 0 ? `${mins}:${rem.toString().padStart(2, '0')}` : '0:01';
+      return (
+        <div
+          className={`mb-1 flex items-center gap-2.5 rounded-xl px-2.5 py-2 min-w-[180px] ${
+            mine ? 'bg-white/15 text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100'
+          }`}
+        >
+          <span
+            className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full ${
+              mine ? 'bg-white/25 text-white' : 'bg-[#0088FF] text-white'
+            }`}
+          >
+            <Mic className="h-4 w-4" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="text-xs font-semibold truncate">Voice message</p>
+            <p className={`text-[11px] tabular-nums ${mine ? 'text-sky-100' : 'text-slate-500 dark:text-slate-400'}`}>
+              {durLabel}
+            </p>
+          </div>
+        </div>
+      );
+    }
+    return null;
+  }
   const category: MediaGalleryCategory =
     msgType === 'image'
       ? 'photos'

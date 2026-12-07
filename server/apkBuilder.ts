@@ -279,6 +279,10 @@ export async function compileDirectAndroidApk(
     if (fs.existsSync(customRingtoneWav)) {
       fs.copyFileSync(customRingtoneWav, path.join(rawResDir, 'easycall_ringtone.wav'));
     }
+    const customTungWav = path.join(rootDir, 'public', 'easycall-tung.wav');
+    if (fs.existsSync(customTungWav)) {
+      fs.copyFileSync(customTungWav, path.join(rawResDir, 'easycall_tung.wav'));
+    }
     const ringtoneVariants = [
       'imo_velvet',
       'sunset_kalimba',
@@ -407,6 +411,8 @@ export async function compileDirectAndroidApk(
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
@@ -422,6 +428,7 @@ export async function compileDirectAndroidApk(
       servicePath,
       `package ${cfg.applicationId};
 
+import android.app.ActivityOptions;
 import android.app.AlarmManager;
 import android.app.KeyguardManager;
 import android.app.Notification;
@@ -430,11 +437,17 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Person;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.media.AudioAttributes;
 import android.media.MediaPlayer;
 import android.media.Ringtone;
@@ -451,9 +464,15 @@ import android.os.PowerManager;
 import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
+import android.provider.Settings;
 import android.telecom.PhoneAccount;
 import android.telecom.PhoneAccountHandle;
 import android.telecom.TelecomManager;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
@@ -468,12 +487,13 @@ public class EasyCallService extends Service {
     public static final String ACTION_START = "app.easycall.action.START";
     public static final String ACTION_STOP_RING = "app.easycall.action.STOP_RING";
     public static final String ACTION_DECLINE_CALL = "app.easycall.action.DECLINE_CALL";
+    public static final String ACTION_WATCHDOG_PING = "app.easycall.action.WATCHDOG_PING";
     public static final String EXTRA_CALL_ID = "call_id";
 
     private static final String CHANNEL_BG = "easycall_bg_sync";
-    private static final String CHANNEL_MSG = "easycall_messages";
-    private static final String CHANNEL_MSG_ALERTS = "easycall_msg_alerts_v2";
-    private static final String CHANNEL_GROUP_ALERTS = "easycall_group_alerts_v1";
+    private static final String CHANNEL_MSG = "easycall_messages_v2";
+    private static final String CHANNEL_MSG_ALERTS = "easycall_msg_alerts_v3";
+    private static final String CHANNEL_GROUP_ALERTS = "easycall_group_alerts_v2";
     private static final String CHANNEL_SECURITY_ALERTS = "easycall_security_alerts_v1";
     private static final String CHANNEL_ACCOUNT_ALERTS = "easycall_account_alerts_v1";
     private static final String CHANNEL_MISSED_CALLS = "easycall_missed_calls_v2";
@@ -491,13 +511,19 @@ public class EasyCallService extends Service {
     private static volatile Vibrator activeVibrator = null;
     private static volatile String activeRingingCallId = null;
     private static volatile String presentedCallId = null;
+    private static volatile View activeCallOverlayView = null;
+    private static volatile String activeOverlayCallId = null;
     private static final Set<String> handledCallIds = Collections.synchronizedSet(new LinkedHashSet<String>());
     private static final Set<String> handledNotifKeys = Collections.synchronizedSet(new LinkedHashSet<String>());
 
     private volatile boolean running = false;
     private volatile HttpURLConnection activeConn = null;
+    private volatile String lastAuthSignature = "";
+    private volatile long lastSseActivityAt = 0L;
+    private volatile long lastActiveCallPollAt = 0L;
     private Thread workerThread = null;
     private ConnectivityManager.NetworkCallback netCallback = null;
+    private BroadcastReceiver wakeReceiver = null;
     private int msgNotifSeq = 300;
 
     public static void markCallHandled(String callId) {
@@ -550,6 +576,7 @@ public class EasyCallService extends Service {
         ensureChannels();
         ensurePhoneAccount(this);
         registerNetworkWatcher();
+        registerWakeReceiver();
     }
 
     @Override
@@ -572,11 +599,27 @@ public class EasyCallService extends Service {
         }
 
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        String serverUrl = prefs.getString("serverUrl", "").replaceAll("/+$", "");
         String token = prefs.getString("authToken", "");
         if (token == null || token.trim().isEmpty()) {
             running = false;
+            cancelWatchdogAlarm();
             stopSelf();
             return START_NOT_STICKY;
+        }
+
+        String authSig = serverUrl + "|" + token.trim();
+        boolean authChanged = running && !lastAuthSignature.isEmpty() && !authSig.equals(lastAuthSignature);
+        lastAuthSignature = authSig;
+
+        if (ACTION_WATCHDOG_PING.equals(action)) {
+            acquireBriefWakeLock("easycall:watchdog", 5000);
+            if (SystemClock.elapsedRealtime() - lastSseActivityAt > 15000) {
+                disconnectActiveConnAsync();
+            }
+            checkActiveIncomingCallOnceAsync();
+        } else if (authChanged) {
+            disconnectActiveConnAsync();
         }
 
         if (!running || workerThread == null || !workerThread.isAlive()) {
@@ -590,6 +633,7 @@ public class EasyCallService extends Service {
             workerThread.start();
         }
 
+        scheduleWatchdogAlarm();
         return START_STICKY;
     }
 
@@ -623,6 +667,8 @@ public class EasyCallService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        cancelWatchdogAlarm();
+        unregisterWakeReceiver();
         unregisterNetworkWatcher();
         stopRingingStatic(this);
         if (activeConn != null) {
@@ -644,6 +690,100 @@ public class EasyCallService extends Service {
         return null;
     }
 
+    private void acquireBriefWakeLock(String tag, long durationMs) {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                PowerManager.WakeLock wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, tag);
+                wl.acquire(durationMs);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void disconnectActiveConnAsync() {
+        final HttpURLConnection c = activeConn;
+        if (c != null) {
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        c.disconnect();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }).start();
+        }
+    }
+
+    private void scheduleWatchdogAlarm() {
+        try {
+            Intent ping = new Intent(getApplicationContext(), EasyCallService.class);
+            ping.setAction(ACTION_WATCHDOG_PING);
+            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
+            PendingIntent pi = Build.VERSION.SDK_INT >= 26
+                ? PendingIntent.getForegroundService(getApplicationContext(), 78, ping, piFlags)
+                : PendingIntent.getService(getApplicationContext(), 78, ping, piFlags);
+            AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+            if (am != null) {
+                long triggerAt = SystemClock.elapsedRealtime() + 45000;
+                if (Build.VERSION.SDK_INT >= 23) {
+                    am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                } else {
+                    am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void cancelWatchdogAlarm() {
+        try {
+            Intent ping = new Intent(getApplicationContext(), EasyCallService.class);
+            ping.setAction(ACTION_WATCHDOG_PING);
+            int piFlags = PendingIntent.FLAG_NO_CREATE | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
+            PendingIntent pi = Build.VERSION.SDK_INT >= 26
+                ? PendingIntent.getForegroundService(getApplicationContext(), 78, ping, piFlags)
+                : PendingIntent.getService(getApplicationContext(), 78, ping, piFlags);
+            if (pi != null) {
+                AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+                if (am != null) am.cancel(pi);
+                pi.cancel();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void registerWakeReceiver() {
+        try {
+            wakeReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (!running) return;
+                    acquireBriefWakeLock("easycall:screen_event", 5000);
+                    if (SystemClock.elapsedRealtime() - lastSseActivityAt > 14000) {
+                        disconnectActiveConnAsync();
+                    }
+                    checkActiveIncomingCallOnceAsync();
+                }
+            };
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(Intent.ACTION_SCREEN_ON);
+            filter.addAction(Intent.ACTION_USER_PRESENT);
+            registerReceiver(wakeReceiver, filter);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void unregisterWakeReceiver() {
+        if (wakeReceiver == null) return;
+        try {
+            unregisterReceiver(wakeReceiver);
+        } catch (Throwable ignored) {
+        }
+        wakeReceiver = null;
+    }
+
     private void registerNetworkWatcher() {
         if (Build.VERSION.SDK_INT < 24) return;
         try {
@@ -652,19 +792,13 @@ public class EasyCallService extends Service {
             netCallback = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(Network network) {
-                    // Force immediate reconnect if stream was idling on stale interface
-                    final HttpURLConnection c = activeConn;
-                    if (c != null) {
-                        new Thread(new Runnable() {
-                            @Override
-                            public void run() {
-                                try {
-                                    c.disconnect();
-                                } catch (Throwable ignored) {
-                                }
-                            }
-                        }).start();
-                    }
+                    disconnectActiveConnAsync();
+                    checkActiveIncomingCallOnceAsync();
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    disconnectActiveConnAsync();
                 }
             };
             cm.registerDefaultNetworkCallback(netCallback);
@@ -700,17 +834,21 @@ public class EasyCallService extends Service {
           .setOngoing(true)
           .setContentIntent(pi);
 
-        if (Build.VERSION.SDK_INT >= 34) {
+        if (Build.VERSION.SDK_INT >= 29) {
             try {
-                startForeground(FG_NOTIF_ID, nb.build(), 0x00000004 | ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+                startForeground(FG_NOTIF_ID, nb.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
                 return;
             } catch (Throwable ignored) {
             }
         }
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(FG_NOTIF_ID, nb.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-        } else {
-            startForeground(FG_NOTIF_ID, nb.build());
+        startForeground(FG_NOTIF_ID, nb.build());
+    }
+
+    private Uri getTungSoundUri() {
+        try {
+            return Uri.parse("android.resource://" + getPackageName() + "/" + R.raw.easycall_tung);
+        } catch (Throwable ignored) {
+            return RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
         }
     }
 
@@ -719,23 +857,46 @@ public class EasyCallService extends Service {
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm == null) return;
 
+        try {
+            nm.deleteNotificationChannel("easycall_messages");
+            nm.deleteNotificationChannel("easycall_msg_alerts_v2");
+            nm.deleteNotificationChannel("easycall_group_alerts_v1");
+        } catch (Throwable ignored) {
+        }
+
+        Uri tungUri = getTungSoundUri();
+        AudioAttributes notifSoundAttrs = new AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build();
+
         NotificationChannel bg = new NotificationChannel(CHANNEL_BG, "Background Connection", NotificationManager.IMPORTANCE_LOW);
         bg.setSound(null, null);
         bg.enableVibration(false);
         nm.createNotificationChannel(bg);
 
         NotificationChannel msg = new NotificationChannel(CHANNEL_MSG, "Messages & Alerts", NotificationManager.IMPORTANCE_HIGH);
+        msg.setSound(tungUri, notifSoundAttrs);
         msg.enableVibration(true);
+        msg.setVibrationPattern(new long[]{0, 110, 70, 110});
+        msg.enableLights(true);
+        msg.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
         nm.createNotificationChannel(msg);
 
         NotificationChannel msgAlerts = new NotificationChannel(CHANNEL_MSG_ALERTS, "Direct Messages & Voice Notes", NotificationManager.IMPORTANCE_HIGH);
+        msgAlerts.setSound(tungUri, notifSoundAttrs);
         msgAlerts.enableVibration(true);
-        msgAlerts.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
+        msgAlerts.setVibrationPattern(new long[]{0, 110, 70, 110});
+        msgAlerts.enableLights(true);
+        msgAlerts.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
         nm.createNotificationChannel(msgAlerts);
 
         NotificationChannel groupAlerts = new NotificationChannel(CHANNEL_GROUP_ALERTS, "Group Messages & Mentions", NotificationManager.IMPORTANCE_HIGH);
+        groupAlerts.setSound(tungUri, notifSoundAttrs);
         groupAlerts.enableVibration(true);
-        groupAlerts.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
+        groupAlerts.setVibrationPattern(new long[]{0, 110, 70, 110});
+        groupAlerts.enableLights(true);
+        groupAlerts.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
         nm.createNotificationChannel(groupAlerts);
 
         NotificationChannel securityAlerts = new NotificationChannel(CHANNEL_SECURITY_ALERTS, "Security & Family Guard Alerts", NotificationManager.IMPORTANCE_HIGH);
@@ -745,10 +906,12 @@ public class EasyCallService extends Service {
         nm.createNotificationChannel(securityAlerts);
 
         NotificationChannel accountAlerts = new NotificationChannel(CHANNEL_ACCOUNT_ALERTS, "Contacts, Stories & Account Updates", NotificationManager.IMPORTANCE_DEFAULT);
+        accountAlerts.setSound(tungUri, notifSoundAttrs);
         accountAlerts.enableVibration(true);
         nm.createNotificationChannel(accountAlerts);
 
         NotificationChannel missedCallAlerts = new NotificationChannel(CHANNEL_MISSED_CALLS, "Missed Calls", NotificationManager.IMPORTANCE_HIGH);
+        missedCallAlerts.setSound(tungUri, notifSoundAttrs);
         missedCallAlerts.enableVibration(true);
         missedCallAlerts.enableLights(true);
         missedCallAlerts.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
@@ -790,8 +953,9 @@ public class EasyCallService extends Service {
                 conn.setRequestProperty("Authorization", "Bearer " + token);
                 conn.setRequestProperty("Accept", "text/event-stream");
                 conn.setRequestProperty("X-Requested-With", "EasyCallClient");
+                conn.setRequestProperty("X-EasyCall-Device-Type", "android_app");
                 conn.setConnectTimeout(10000);
-                conn.setReadTimeout(25000);
+                conn.setReadTimeout(14000);
 
                 int code = conn.getResponseCode();
                 if (code == 401) {
@@ -802,17 +966,26 @@ public class EasyCallService extends Service {
                         stopSelf();
                         return;
                     }
-                    Thread.sleep(15000);
+                    Thread.sleep(5000);
                     continue;
                 }
                 if (code != 200) {
                     throw new RuntimeException("HTTP " + code);
                 }
 
+                String refreshed = conn.getHeaderField("X-EasyCall-Refreshed-Token");
+                if (refreshed != null && !refreshed.trim().isEmpty()) {
+                    String nextTok = refreshed.trim();
+                    prefs.edit().putString("authToken", nextTok).commit();
+                    lastAuthSignature = serverUrl + "|" + nextTok;
+                }
+
                 backoffMs = 500;
+                lastSseActivityAt = SystemClock.elapsedRealtime();
                 BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"));
                 String line;
                 while (running && (line = reader.readLine()) != null) {
+                    lastSseActivityAt = SystemClock.elapsedRealtime();
                     if (line.startsWith("data:")) {
                         String json = line.substring(5).trim();
                         if (!json.isEmpty()) {
@@ -843,6 +1016,61 @@ public class EasyCallService extends Service {
         }
     }
 
+    private void checkActiveIncomingCallOnceAsync() {
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastActiveCallPollAt < 3000) return;
+        lastActiveCallPollAt = now;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                HttpURLConnection conn = null;
+                try {
+                    SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+                    String serverUrl = prefs.getString("serverUrl", "").replaceAll("/+$", "");
+                    String token = prefs.getString("authToken", "");
+                    if (serverUrl.isEmpty() || token.isEmpty()) return;
+
+                    URL url = new URL(serverUrl + "/api/calls/active-incoming");
+                    conn = (HttpURLConnection) url.openConnection();
+                    conn.setRequestMethod("GET");
+                    conn.setRequestProperty("Authorization", "Bearer " + token);
+                    conn.setRequestProperty("X-Requested-With", "EasyCallClient");
+                    conn.setRequestProperty("X-EasyCall-Device-Type", "android_app");
+                    conn.setConnectTimeout(6000);
+                    conn.setReadTimeout(6000);
+                    if (conn.getResponseCode() != 200) return;
+
+                    String refreshed = conn.getHeaderField("X-EasyCall-Refreshed-Token");
+                    if (refreshed != null && !refreshed.trim().isEmpty()) {
+                        String nextTok = refreshed.trim();
+                        prefs.edit().putString("authToken", nextTok).commit();
+                        lastAuthSignature = serverUrl + "|" + nextTok;
+                    }
+
+                    BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"));
+                    StringBuilder sb = new StringBuilder();
+                    String ln;
+                    while ((ln = reader.readLine()) != null) {
+                        sb.append(ln);
+                    }
+                    JSONObject root = new JSONObject(sb.toString());
+                    JSONObject inc = root.optJSONObject("incoming");
+                    if (inc == null) return;
+                    inc.put("type", "call:incoming");
+                    handleIncomingCallPayload(inc);
+                } catch (Throwable ignored) {
+                } finally {
+                    if (conn != null) {
+                        try {
+                            conn.disconnect();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
+        }, "EasyCallActivePoll").start();
+    }
+
     private boolean isDeviceLockedOrScreenOff() {
         try {
             PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
@@ -867,29 +1095,33 @@ public class EasyCallService extends Service {
         return false;
     }
 
+    private void handleIncomingCallPayload(JSONObject obj) {
+        String callId = obj.optString("callId", "");
+        String callType = obj.optString("callType", "audio");
+        String callPrivacy = obj.optString("callNotificationPrivacy", "full");
+        JSONObject caller = obj.optJSONObject("caller");
+        String callerName = caller != null ? caller.optString("displayName", "") : "";
+        String callerPhone = caller != null ? caller.optString("phoneE164", "") : "";
+        if ("hide_caller".equals(callPrivacy)) {
+            callerName = "Incoming Call";
+            callerPhone = "";
+        } else if ("minimal".equals(callPrivacy)) {
+            if (callerName.isEmpty()) callerName = "Incoming Call";
+            callerPhone = "";
+        } else if (callerName.isEmpty()) {
+            callerName = !callerPhone.isEmpty() ? callerPhone : "Incoming Call";
+        }
+        if ((!isAppForeground || isDeviceLockedOrScreenOff()) && !callId.isEmpty() && !callId.equals(activeRingingCallId) && !isCallHandled(callId)) {
+            showIncomingCallAlert(callId, callerName, callerPhone, "video".equals(callType));
+        }
+    }
+
     private void handleSseEvent(String json) {
         try {
             JSONObject obj = new JSONObject(json);
             String type = obj.optString("type", "");
             if ("call:incoming".equals(type)) {
-                String callId = obj.optString("callId", "");
-                String callType = obj.optString("callType", "audio");
-                String callPrivacy = obj.optString("callNotificationPrivacy", "full");
-                JSONObject caller = obj.optJSONObject("caller");
-                String callerName = caller != null ? caller.optString("displayName", "") : "";
-                String callerPhone = caller != null ? caller.optString("phoneE164", "") : "";
-                if ("hide_caller".equals(callPrivacy)) {
-                    callerName = "Incoming Call";
-                    callerPhone = "";
-                } else if ("minimal".equals(callPrivacy)) {
-                    if (callerName.isEmpty()) callerName = "Incoming Call";
-                    callerPhone = "";
-                } else if (callerName.isEmpty()) {
-                    callerName = !callerPhone.isEmpty() ? callerPhone : "Incoming Call";
-                }
-                if ((!isAppForeground || isDeviceLockedOrScreenOff()) && !callId.isEmpty() && !callId.equals(activeRingingCallId) && !isCallHandled(callId)) {
-                    showIncomingCallAlert(callId, callerName, callerPhone, "video".equals(callType));
-                }
+                handleIncomingCallPayload(obj);
             } else if ("call:ended".equals(type) || "call:rejected".equals(type)) {
                 String callId = obj.optString("callId", "");
                 markCallHandled(callId);
@@ -938,7 +1170,14 @@ public class EasyCallService extends Service {
                     if (body.isEmpty()) {
                         JSONObject msg = obj.optJSONObject("message");
                         body = msg != null ? msg.optString("body", "") : "";
-                        if (body.isEmpty()) body = "New message";
+                        String msgType = msg != null ? msg.optString("msgType", "text") : "text";
+                        if (body.isEmpty()) {
+                            if ("audio".equals(msgType)) body = "Voice message";
+                            else if ("image".equals(msgType)) body = "Sent a photo";
+                            else if ("video".equals(msgType)) body = "Sent a video";
+                            else if ("file".equals(msgType)) body = "Sent a file";
+                            else body = "New message";
+                        }
                     }
                     boolean suppressPreview = obj.optBoolean("suppressPreview", false);
                     String targetType = obj.optString("openTargetType", isGroup ? "group" : "chat");
@@ -1090,12 +1329,12 @@ public class EasyCallService extends Service {
         }
         presentedCallId = callId;
 
-        NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
-        if (nm == null) return;
+        final Context appCtx = ctx.getApplicationContext();
+        NotificationManager nm = (NotificationManager) appCtx.getSystemService(Context.NOTIFICATION_SERVICE);
 
         int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
 
-        Intent fullScreenIntent = new Intent(ctx, IncomingCallActivity.class);
+        Intent fullScreenIntent = new Intent(appCtx, IncomingCallActivity.class);
         fullScreenIntent.setFlags(
             Intent.FLAG_ACTIVITY_NEW_TASK
                 | Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -1106,60 +1345,342 @@ public class EasyCallService extends Service {
         fullScreenIntent.putExtra("callerName", callerName);
         fullScreenIntent.putExtra("callerPhone", callerPhone);
         fullScreenIntent.putExtra("isVideo", isVideo);
-        PendingIntent fullScreenPi = PendingIntent.getActivity(ctx, 21, fullScreenIntent, piFlags);
+        PendingIntent fullScreenPi = PendingIntent.getActivity(appCtx, 21, fullScreenIntent, piFlags);
 
-        Intent answerIntent = new Intent(ctx, MainActivity.class);
+        Intent answerIntent = new Intent(appCtx, MainActivity.class);
         answerIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         answerIntent.putExtra("incomingCallId", callId);
         answerIntent.putExtra("autoAcceptCallId", callId);
-        PendingIntent answerPi = PendingIntent.getActivity(ctx, 23, answerIntent, piFlags);
+        PendingIntent answerPi = PendingIntent.getActivity(appCtx, 23, answerIntent, piFlags);
 
-        Intent declineIntent = new Intent(ctx, EasyCallService.class);
+        Intent declineIntent = new Intent(appCtx, EasyCallService.class);
         declineIntent.setAction(ACTION_DECLINE_CALL);
         declineIntent.putExtra(EXTRA_CALL_ID, callId);
-        PendingIntent declinePi = PendingIntent.getService(ctx, 22, declineIntent, piFlags);
+        PendingIntent declinePi = PendingIntent.getService(appCtx, 22, declineIntent, piFlags);
 
-        Notification.Builder nb = Build.VERSION.SDK_INT >= 26
-            ? new Notification.Builder(ctx, CHANNEL_CALL)
-            : new Notification.Builder(ctx);
-
-        nb.setSmallIcon(R.mipmap.ic_launcher)
-          .setContentTitle(callerName)
-          .setContentText(isVideo ? "Incoming video call" : "Incoming audio call")
-          .setPriority(Notification.PRIORITY_MAX)
-          .setCategory(Notification.CATEGORY_CALL)
-          .setVisibility(Notification.VISIBILITY_PUBLIC)
-          .setColor(0xFF0F766E)
-          .setOngoing(true)
-          .setAutoCancel(false)
-          .setContentIntent(fullScreenPi)
-          .setFullScreenIntent(fullScreenPi, true);
-
-        if (Build.VERSION.SDK_INT >= 31) {
-            try {
-                Person callerPerson = new Person.Builder()
-                    .setName(callerName)
-                    .setImportant(true)
-                    .build();
-                Notification.CallStyle callStyle = Notification.CallStyle
-                    .forIncomingCall(callerPerson, declinePi, answerPi)
-                    .setIsVideo(isVideo);
-                nb.setStyle(callStyle);
-            } catch (Throwable ignored) {
-                nb.addAction(0, "Decline", declinePi)
-                  .addAction(0, "Answer", answerPi);
+        if (nm != null) {
+            boolean notified = false;
+            if (Build.VERSION.SDK_INT >= 31) {
+                try {
+                    Notification.Builder callStyleNb = new Notification.Builder(appCtx, CHANNEL_CALL)
+                        .setSmallIcon(R.mipmap.ic_launcher)
+                        .setContentTitle(callerName)
+                        .setContentText(isVideo ? "Incoming video call" : "Incoming audio call")
+                        .setPriority(Notification.PRIORITY_MAX)
+                        .setCategory(Notification.CATEGORY_CALL)
+                        .setVisibility(Notification.VISIBILITY_PUBLIC)
+                        .setColor(0xFF0F766E)
+                        .setOngoing(true)
+                        .setAutoCancel(false)
+                        .setContentIntent(fullScreenPi)
+                        .setFullScreenIntent(fullScreenPi, true);
+                    Person callerPerson = new Person.Builder()
+                        .setName(callerName)
+                        .setImportant(true)
+                        .build();
+                    Notification.CallStyle callStyle = Notification.CallStyle
+                        .forIncomingCall(callerPerson, declinePi, answerPi)
+                        .setIsVideo(isVideo);
+                    callStyleNb.setStyle(callStyle);
+                    nm.notify(CALL_NOTIF_ID, callStyleNb.build());
+                    notified = true;
+                } catch (Throwable ignored) {
+                }
             }
-        } else {
-            nb.addAction(0, "Decline", declinePi)
-              .addAction(0, "Answer", answerPi);
+            if (!notified) {
+                try {
+                    Notification.Builder fallbackNb = Build.VERSION.SDK_INT >= 26
+                        ? new Notification.Builder(appCtx, CHANNEL_CALL)
+                        : new Notification.Builder(appCtx);
+                    fallbackNb.setSmallIcon(R.mipmap.ic_launcher)
+                        .setContentTitle(callerName)
+                        .setContentText(isVideo ? "Incoming video call" : "Incoming audio call")
+                        .setPriority(Notification.PRIORITY_MAX)
+                        .setCategory(Notification.CATEGORY_CALL)
+                        .setVisibility(Notification.VISIBILITY_PUBLIC)
+                        .setColor(0xFF0F766E)
+                        .setOngoing(true)
+                        .setAutoCancel(false)
+                        .setContentIntent(fullScreenPi)
+                        .setFullScreenIntent(fullScreenPi, true)
+                        .addAction(0, "Decline", declinePi)
+                        .addAction(0, "Answer", answerPi);
+                    nm.notify(CALL_NOTIF_ID, fallbackNb.build());
+                } catch (Throwable ignored) {
+                }
+            }
         }
 
-        nm.notify(CALL_NOTIF_ID, nb.build());
+        // Show native WindowManager overlay immediately when "Appear on top" is allowed
+        // so calls pop up over other apps and lock screens even when background activity starts are throttled
+        if (Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(appCtx)) {
+            showCallOverlayOnMainThread(appCtx, callId, callerName, callerPhone, isVideo, fullScreenIntent);
+        }
 
+        launchActivityBgSafe(appCtx, fullScreenPi, fullScreenIntent);
+    }
+
+    private static Bundle createBgLaunchOptionsBundle() {
+        if (Build.VERSION.SDK_INT >= 34) {
+            try {
+                ActivityOptions opts = ActivityOptions.makeBasic();
+                ActivityOptions.class
+                    .getMethod("setPendingIntentBackgroundActivityStartMode", int.class)
+                    .invoke(opts, 1);
+                return opts.toBundle();
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static void launchActivityBgSafe(Context ctx, PendingIntent pi, Intent fallbackIntent) {
         try {
-            ctx.startActivity(fullScreenIntent);
+            Bundle optsBundle = createBgLaunchOptionsBundle();
+            if (pi != null && optsBundle != null && Build.VERSION.SDK_INT >= 23) {
+                pi.send(ctx, 0, null, null, null, null, optsBundle);
+                return;
+            }
         } catch (Throwable ignored) {
         }
+        try {
+            if (fallbackIntent != null) {
+                ctx.startActivity(fallbackIntent);
+            }
+        } catch (Throwable ignored) {
+            try {
+                if (pi != null) {
+                    pi.send();
+                }
+            } catch (Throwable ignored2) {
+            }
+        }
+    }
+
+    private static void showCallOverlayOnMainThread(
+        final Context ctx,
+        final String callId,
+        final String callerName,
+        final String callerPhone,
+        final boolean isVideo,
+        final Intent fullScreenIntent
+    ) {
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @SuppressWarnings("deprecation")
+            @Override
+            public void run() {
+                try {
+                    if (!callId.equals(activeRingingCallId) || isCallHandled(callId)) return;
+                    if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(ctx)) return;
+                    final WindowManager wm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
+                    if (wm == null) return;
+
+                    dismissCallOverlayLocked(ctx);
+
+                    float dp = ctx.getResources().getDisplayMetrics().density;
+
+                    LinearLayout outer = new LinearLayout(ctx);
+                    outer.setOrientation(LinearLayout.VERTICAL);
+                    int outerPadH = (int) (12 * dp);
+                    int outerPadTop = (int) (36 * dp);
+                    outer.setPadding(outerPadH, outerPadTop, outerPadH, (int) (8 * dp));
+
+                    LinearLayout card = new LinearLayout(ctx);
+                    card.setOrientation(LinearLayout.VERTICAL);
+                    card.setPadding((int) (16 * dp), (int) (16 * dp), (int) (16 * dp), (int) (16 * dp));
+                    GradientDrawable cardBg = new GradientDrawable();
+                    cardBg.setColor(Color.parseColor("#0B1E24"));
+                    cardBg.setCornerRadius(22 * dp);
+                    cardBg.setStroke((int) (1.5f * dp), Color.parseColor("#2DD4BF"));
+                    card.setBackground(cardBg);
+                    if (Build.VERSION.SDK_INT >= 21) {
+                        card.setElevation(14 * dp);
+                    }
+
+                    card.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            dismissCallOverlayStatic(ctx);
+                            launchActivityBgSafe(ctx, null, fullScreenIntent);
+                        }
+                    });
+
+                    LinearLayout topRow = new LinearLayout(ctx);
+                    topRow.setOrientation(LinearLayout.HORIZONTAL);
+                    topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+                    TextView avatar = new TextView(ctx);
+                    String initial = (callerName != null && !callerName.trim().isEmpty())
+                        ? callerName.trim().substring(0, 1).toUpperCase()
+                        : "?";
+                    avatar.setText(initial);
+                    avatar.setTextColor(Color.WHITE);
+                    avatar.setTextSize(22f);
+                    avatar.setTypeface(Typeface.DEFAULT_BOLD);
+                    avatar.setGravity(Gravity.CENTER);
+                    GradientDrawable avBg = new GradientDrawable();
+                    avBg.setShape(GradientDrawable.OVAL);
+                    avBg.setColor(Color.parseColor("#0F766E"));
+                    avBg.setStroke((int) (2 * dp), Color.parseColor("#5EEAD4"));
+                    avatar.setBackground(avBg);
+                    int avSize = (int) (52 * dp);
+                    LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(avSize, avSize);
+                    avLp.rightMargin = (int) (14 * dp);
+                    avatar.setLayoutParams(avLp);
+                    topRow.addView(avatar);
+
+                    LinearLayout infoCol = new LinearLayout(ctx);
+                    infoCol.setOrientation(LinearLayout.VERTICAL);
+                    infoCol.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+                    TextView labelTv = new TextView(ctx);
+                    labelTv.setText(isVideo ? "EASY CALL · INCOMING VIDEO CALL" : "EASY CALL · INCOMING AUDIO CALL");
+                    labelTv.setTextColor(Color.parseColor("#5EEAD4"));
+                    labelTv.setTextSize(11f);
+                    labelTv.setTypeface(Typeface.DEFAULT_BOLD);
+                    infoCol.addView(labelTv);
+
+                    TextView nameTv = new TextView(ctx);
+                    nameTv.setText(callerName != null ? callerName : "Incoming Call");
+                    nameTv.setTextColor(Color.WHITE);
+                    nameTv.setTextSize(19f);
+                    nameTv.setTypeface(Typeface.DEFAULT_BOLD);
+                    nameTv.setSingleLine(true);
+                    infoCol.addView(nameTv);
+
+                    if (callerPhone != null && !callerPhone.isEmpty() && !callerPhone.equals(callerName)) {
+                        TextView phoneTv = new TextView(ctx);
+                        phoneTv.setText(callerPhone);
+                        phoneTv.setTextColor(Color.parseColor("#94A3B8"));
+                        phoneTv.setTextSize(12f);
+                        phoneTv.setSingleLine(true);
+                        infoCol.addView(phoneTv);
+                    }
+                    topRow.addView(infoCol);
+                    card.addView(topRow);
+
+                    LinearLayout btnRow = new LinearLayout(ctx);
+                    btnRow.setOrientation(LinearLayout.HORIZONTAL);
+                    LinearLayout.LayoutParams btnRowLp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    );
+                    btnRowLp.topMargin = (int) (14 * dp);
+                    btnRow.setLayoutParams(btnRowLp);
+
+                    TextView declineBtn = new TextView(ctx);
+                    declineBtn.setText("✕  Decline");
+                    declineBtn.setTextColor(Color.WHITE);
+                    declineBtn.setTextSize(14f);
+                    declineBtn.setTypeface(Typeface.DEFAULT_BOLD);
+                    declineBtn.setGravity(Gravity.CENTER);
+                    declineBtn.setPadding(0, (int) (12 * dp), 0, (int) (12 * dp));
+                    GradientDrawable decBg = new GradientDrawable();
+                    decBg.setColor(Color.parseColor("#E11D48"));
+                    decBg.setCornerRadius(14 * dp);
+                    declineBtn.setBackground(decBg);
+                    LinearLayout.LayoutParams decLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+                    decLp.rightMargin = (int) (8 * dp);
+                    declineBtn.setLayoutParams(decLp);
+                    declineBtn.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            markCallHandled(callId);
+                            stopRingingStatic(ctx);
+                            IncomingCallActivity.dismissIfCallMatches(callId);
+                            EasyCallConnectionService.endTelecomCall(callId);
+                            declineCallStatic(ctx, callId);
+                        }
+                    });
+                    btnRow.addView(declineBtn);
+
+                    TextView answerBtn = new TextView(ctx);
+                    answerBtn.setText("✓  Answer");
+                    answerBtn.setTextColor(Color.WHITE);
+                    answerBtn.setTextSize(14f);
+                    answerBtn.setTypeface(Typeface.DEFAULT_BOLD);
+                    answerBtn.setGravity(Gravity.CENTER);
+                    answerBtn.setPadding(0, (int) (12 * dp), 0, (int) (12 * dp));
+                    GradientDrawable ansBg = new GradientDrawable();
+                    ansBg.setColor(Color.parseColor("#059669"));
+                    ansBg.setCornerRadius(14 * dp);
+                    answerBtn.setBackground(ansBg);
+                    LinearLayout.LayoutParams ansLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+                    ansLp.leftMargin = (int) (8 * dp);
+                    answerBtn.setLayoutParams(ansLp);
+                    answerBtn.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            markCallHandled(callId);
+                            stopRingingStatic(ctx);
+                            IncomingCallActivity.dismissIfCallMatches(callId);
+                            EasyCallConnectionService.setTelecomCallActive(callId);
+                            Intent main = new Intent(ctx, MainActivity.class);
+                            main.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                            main.putExtra("incomingCallId", callId);
+                            main.putExtra("autoAcceptCallId", callId);
+                            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
+                            PendingIntent pi = PendingIntent.getActivity(ctx, 24, main, piFlags);
+                            launchActivityBgSafe(ctx, pi, main);
+                        }
+                    });
+                    btnRow.addView(answerBtn);
+
+                    card.addView(btnRow);
+                    outer.addView(card);
+
+                    int overlayType = Build.VERSION.SDK_INT >= 26
+                        ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                        : WindowManager.LayoutParams.TYPE_PHONE;
+                    int overlayFlags =
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                            | WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+                            | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                            | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
+
+                    WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+                        WindowManager.LayoutParams.MATCH_PARENT,
+                        WindowManager.LayoutParams.WRAP_CONTENT,
+                        overlayType,
+                        overlayFlags,
+                        PixelFormat.TRANSLUCENT
+                    );
+                    params.gravity = Gravity.TOP | Gravity.FILL_HORIZONTAL;
+
+                    wm.addView(outer, params);
+                    activeCallOverlayView = outer;
+                    activeOverlayCallId = callId;
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+    }
+
+    private static void dismissCallOverlayLocked(Context ctx) {
+        final View view = activeCallOverlayView;
+        activeCallOverlayView = null;
+        activeOverlayCallId = null;
+        if (view != null && ctx != null) {
+            try {
+                WindowManager wm = (WindowManager) ctx.getApplicationContext().getSystemService(Context.WINDOW_SERVICE);
+                if (wm != null) {
+                    wm.removeViewImmediate(view);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    public static void dismissCallOverlayStatic(final Context ctx) {
+        if (activeCallOverlayView == null || ctx == null) return;
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override
+            public void run() {
+                dismissCallOverlayLocked(ctx);
+            }
+        });
     }
 
     private void showCategorizedNotification(
@@ -1198,19 +1719,28 @@ public class EasyCallService extends Service {
         nb.setSmallIcon(R.mipmap.ic_launcher)
           .setContentTitle(title)
           .setContentText(text)
+          .setStyle(new Notification.BigTextStyle().bigText(text))
           .setVisibility(maskLockscreen ? Notification.VISIBILITY_PRIVATE : Notification.VISIBILITY_PUBLIC)
+          .setShowWhen(true)
           .setColor(0xFF0F766E)
           .setAutoCancel(true)
           .setContentIntent(openPi);
+
+        if (Build.VERSION.SDK_INT >= 21 && (CHANNEL_MSG_ALERTS.equals(resolvedChannel) || CHANNEL_GROUP_ALERTS.equals(resolvedChannel) || CHANNEL_MSG.equals(resolvedChannel))) {
+            nb.setCategory(Notification.CATEGORY_MESSAGE);
+        }
 
         if (CHANNEL_SILENT_ALERTS.equals(resolvedChannel)) {
             nb.setPriority(Notification.PRIORITY_LOW);
         } else {
             nb.setPriority(Notification.PRIORITY_HIGH);
-            if (!vibrate && Build.VERSION.SDK_INT < 26) {
-                nb.setDefaults(Notification.DEFAULT_SOUND | Notification.DEFAULT_LIGHTS);
-            } else if (vibrate && Build.VERSION.SDK_INT < 26) {
-                nb.setDefaults(Notification.DEFAULT_ALL);
+            if (Build.VERSION.SDK_INT < 26) {
+                nb.setSound(getTungSoundUri());
+                if (vibrate) {
+                    nb.setDefaults(Notification.DEFAULT_VIBRATE | Notification.DEFAULT_LIGHTS);
+                } else {
+                    nb.setDefaults(Notification.DEFAULT_LIGHTS);
+                }
             }
         }
 
@@ -1370,6 +1900,7 @@ public class EasyCallService extends Service {
             presentedCallId = null;
             stopPlayersLocked();
         }
+        dismissCallOverlayStatic(ctx);
         try {
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null) {
@@ -1395,6 +1926,7 @@ public class EasyCallService extends Service {
                     conn.setRequestMethod("POST");
                     conn.setRequestProperty("Authorization", "Bearer " + token);
                     conn.setRequestProperty("X-Requested-With", "EasyCallClient");
+                    conn.setRequestProperty("X-EasyCall-Device-Type", "android_app");
                     conn.setDoOutput(true);
                     conn.getOutputStream().write(new byte[0]);
                     conn.getResponseCode();
@@ -1817,6 +2349,12 @@ public class IncomingCallActivity extends Activity {
         root.addView(btnRow);
         setContentView(root);
         applyCallIntent(getIntent());
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        EasyCallService.dismissCallOverlayStatic(this);
     }
 
     @Override

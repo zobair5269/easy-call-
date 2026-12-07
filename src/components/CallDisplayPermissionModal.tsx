@@ -114,8 +114,8 @@ export const CallDisplayPermissionModal: React.FC<CallDisplayPermissionModalProp
               </h2>
               <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
                 {allGranted
-                  ? 'All permissions are enabled. Incoming calls will now appear right on your screen.'
-                  : 'Turn on Appear on Top so incoming calls ring and pop up automatically even when your phone is locked.'}
+                  ? 'All permissions are enabled. Incoming calls will now pop up automatically over other apps and on your lock screen.'
+                  : 'Turn on Appear on Top and Unrestricted Battery so incoming calls ring and pop up directly over other apps or your lock screen.'}
               </p>
             </div>
           </div>
@@ -199,7 +199,7 @@ export const CallDisplayPermissionModal: React.FC<CallDisplayPermissionModalProp
                 Not now
               </button>
               <p className="text-center text-[11px] text-slate-400 dark:text-slate-500">
-                Turn the switch ON in the screen that opens, then press Back.
+                Find EASY CALL and turn the switch ON in the screen that opens, then press Back.
               </p>
             </>
           ) : (

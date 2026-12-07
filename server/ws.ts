@@ -174,8 +174,16 @@ export function registerBackgroundStream(
     backgroundStreams.set(userId, set);
   } else {
     for (const existing of Array.from(set)) {
-      if (existing.destroyed || existing.writableEnded) {
+      const sameSession = Boolean(sessionId) && streamSessionMeta.get(existing)?.sessionId === sessionId;
+      if (existing !== res && (existing.destroyed || existing.writableEnded || sameSession)) {
         set.delete(existing);
+        if (sameSession && !existing.destroyed && !existing.writableEnded) {
+          try {
+            existing.end();
+          } catch {
+            // Ignore stale SSE stream close errors
+          }
+        }
       }
     }
   }
@@ -271,10 +279,14 @@ export function sendToUser(userId: string, payload: unknown): boolean {
 
   const sockets = userSockets.get(userId);
   if (sockets && sockets.size > 0) {
-    for (const ws of sockets) {
+    for (const ws of Array.from(sockets)) {
       if (ws.readyState === WebSocket.OPEN) {
-        ws.send(serialized);
-        sent = true;
+        try {
+          ws.send(serialized);
+          sent = true;
+        } catch {
+          sockets.delete(ws);
+        }
       }
     }
   }
@@ -289,7 +301,7 @@ export function sendToUser(userId: string, payload: unknown): boolean {
     if (bgSet && bgSet.size > 0) {
       const sseFrame = `data: ${serialized}\n\n`;
       for (const res of Array.from(bgSet)) {
-        if (res.destroyed || res.writableEnded) {
+        if (res.destroyed || res.writableEnded || res.socket?.destroyed) {
           unregisterBackgroundStream(userId, res);
           continue;
         }
@@ -732,7 +744,7 @@ export function initWebSocketServer(httpServer: HttpServer) {
         // Ignore ping errors
       }
     }
-  }, 20_000);
+  }, 12_000);
   wsHeartbeat.unref();
 
   wss.on('close', () => {

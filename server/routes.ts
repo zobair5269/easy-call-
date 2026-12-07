@@ -1447,7 +1447,7 @@ export function createApiRouter(): Router {
         detectedMime = detected.mime;
         ext = detected.ext;
         purpose = 'chat_audio';
-        if (!/\.(webm|ogg|m4a|mp3|wav|aac)$/i.test(displayFileName)) {
+        if (!/\.(webm|ogg|m4a|mp3|wav|aac|3gp|amr)$/i.test(displayFileName)) {
           displayFileName = `voice-note.${ext}`;
         }
       } else {
@@ -2323,17 +2323,45 @@ export function createApiRouter(): Router {
 
   router.post('/calls/mark-seen', requireAuth, (req: AuthedRequest, res) => {
     const user = req.user!;
-    const peerId = typeof req.body?.peerId === 'string' ? req.body.peerId : '';
+    const peerId = typeof req.body?.peerId === 'string' ? req.body.peerId.trim() : '';
+    let callsChanged = 0;
+    let notifsChanged = 0;
     if (peerId) {
-      db.prepare(
-        `UPDATE call_records SET callee_seen = 1
-         WHERE callee_id = ? AND caller_id = ? AND callee_seen = 0`
-      ).run(user.id, peerId);
+      const callInfo = db
+        .prepare(
+          `UPDATE call_records SET callee_seen = 1
+           WHERE callee_id = ? AND caller_id = ? AND callee_seen = 0`
+        )
+        .run(user.id, peerId);
+      callsChanged = Number(callInfo?.changes || 0);
+      const notifInfo = db
+        .prepare(
+          `UPDATE notifications SET is_read = 1
+           WHERE user_id = ? AND category = 'missed_calls' AND related_user_id = ? AND is_read = 0`
+        )
+        .run(user.id, peerId);
+      notifsChanged = Number(notifInfo?.changes || 0);
     } else {
-      db.prepare(
-        `UPDATE call_records SET callee_seen = 1
-         WHERE callee_id = ? AND callee_seen = 0`
-      ).run(user.id);
+      const callInfo = db
+        .prepare(
+          `UPDATE call_records SET callee_seen = 1
+           WHERE callee_id = ? AND callee_seen = 0`
+        )
+        .run(user.id);
+      callsChanged = Number(callInfo?.changes || 0);
+      const notifInfo = db
+        .prepare(
+          `UPDATE notifications SET is_read = 1
+           WHERE user_id = ? AND category = 'missed_calls' AND is_read = 0`
+        )
+        .run(user.id);
+      notifsChanged = Number(notifInfo?.changes || 0);
+    }
+    if (notifsChanged > 0) {
+      sendToUser(user.id, { type: 'notifications:refresh' });
+    }
+    if (callsChanged > 0) {
+      sendToUser(user.id, { type: 'calls:refresh' });
     }
     res.json({ ok: true });
   });
@@ -5798,10 +5826,21 @@ export function createApiRouter(): Router {
       );
       if (rawCat === 'family_guard') {
         markFamilyAlertsRead(user.id);
+      } else if (rawCat === 'missed_calls') {
+        db.prepare(
+          `UPDATE call_records SET callee_seen = 1
+           WHERE callee_id = ? AND callee_seen = 0`
+        ).run(user.id);
+        sendToUser(user.id, { type: 'calls:refresh' });
       }
     } else {
       db.prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ?').run(user.id);
       markFamilyAlertsRead(user.id);
+      db.prepare(
+        `UPDATE call_records SET callee_seen = 1
+         WHERE callee_id = ? AND callee_seen = 0`
+      ).run(user.id);
+      sendToUser(user.id, { type: 'calls:refresh' });
     }
     sendToUser(user.id, { type: 'notifications:refresh' });
     res.json({ ok: true });
@@ -5811,9 +5850,28 @@ export function createApiRouter(): Router {
     const user = req.user!;
     const notifId = String(req.params.id || '').trim();
     if (notifId) {
+      const existing = db
+        .prepare('SELECT category, type, related_user_id FROM notifications WHERE id = ? AND user_id = ?')
+        .get(notifId, user.id) as
+        | { category: string; type: string; related_user_id: string | null }
+        | undefined;
       const info = db
         .prepare('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?')
         .run(notifId, user.id);
+      if (existing && (existing.category === 'missed_calls' || existing.type === 'missed_call')) {
+        if (existing.related_user_id) {
+          db.prepare(
+            `UPDATE call_records SET callee_seen = 1
+             WHERE callee_id = ? AND caller_id = ? AND callee_seen = 0`
+          ).run(user.id, existing.related_user_id);
+        } else {
+          db.prepare(
+            `UPDATE call_records SET callee_seen = 1
+             WHERE callee_id = ? AND callee_seen = 0`
+          ).run(user.id);
+        }
+        sendToUser(user.id, { type: 'calls:refresh' });
+      }
       if (Number(info?.changes || 0) > 0) {
         sendToUser(user.id, { type: 'notifications:refresh' });
       }
@@ -5965,18 +6023,24 @@ export function createApiRouter(): Router {
       }
     }
 
-    // Replay recent unread missed-call alerts created while SSE stream was reconnecting
+    // Replay recent unread alerts created while SSE stream was reconnecting
     const notifSettings = getNotificationSettings(user.id);
-    if (notifSettings.missedCallNotifications) {
-      const recentCutoff = Date.now() - 10 * 60_000;
-      const missedRows = db
+    const replayCategories: string[] = [];
+    if (notifSettings.missedCallNotifications) replayCategories.push('missed_calls');
+    if (notifSettings.messagesEnabled) replayCategories.push('messages', 'voice_messages');
+    if (notifSettings.groupsEnabled) replayCategories.push('groups');
+
+    if (replayCategories.length > 0) {
+      const recentCutoff = Date.now() - 5 * 60_000;
+      const placeholders = replayCategories.map(() => '?').join(', ');
+      const recentRows = db
         .prepare(
           `SELECT * FROM notifications
-           WHERE user_id = ? AND category = 'missed_calls' AND is_read = 0 AND created_at > ?
-           ORDER BY created_at DESC LIMIT 5`
+           WHERE user_id = ? AND category IN (${placeholders}) AND is_read = 0 AND created_at > ?
+           ORDER BY created_at DESC LIMIT 8`
         )
-        .all(user.id, recentCutoff) as Array<Record<string, unknown>>;
-      for (const mr of missedRows.reverse()) {
+        .all(user.id, ...replayCategories, recentCutoff) as Array<Record<string, unknown>>;
+      for (const mr of recentRows.reverse()) {
         const dto = mapNotificationRowToDto(
           mr as unknown as Parameters<typeof mapNotificationRowToDto>[0]
         );
@@ -5994,24 +6058,33 @@ export function createApiRouter(): Router {
       }
     }
 
-    const heartbeat = setInterval(() => {
-      if (res.destroyed || res.writableEnded) {
+    let cleanedUp = false;
+    let heartbeat: NodeJS.Timeout | null = null;
+    const cleanupStream = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      if (heartbeat) {
         clearInterval(heartbeat);
-        unregisterBackgroundStream(user.id, res);
+        heartbeat = null;
+      }
+      unregisterBackgroundStream(user.id, res);
+    };
+
+    heartbeat = setInterval(() => {
+      if (res.destroyed || res.writableEnded || res.socket?.destroyed) {
+        cleanupStream();
         return;
       }
       try {
         res.write(': ping\n\n');
       } catch {
-        clearInterval(heartbeat);
-        unregisterBackgroundStream(user.id, res);
+        cleanupStream();
       }
-    }, 8_000);
+    }, 6_000);
 
-    req.on('close', () => {
-      clearInterval(heartbeat);
-      unregisterBackgroundStream(user.id, res);
-    });
+    req.on('close', cleanupStream);
+    res.on('close', cleanupStream);
+    res.on('error', cleanupStream);
   });
 
   router.get('/calls/active-incoming', requireAuth, (req: AuthedRequest, res) => {
@@ -6047,7 +6120,7 @@ export function createApiRouter(): Router {
         callId: ringing.id,
         callType: ringing.call_type,
         startedAt: ringing.started_at,
-        caller: getPublicUserView(caller, true),
+        caller: applySavedNameView(user.id, caller, true),
         callNotificationPrivacy: calleePrivacy.callNotificationPrivacy,
       },
     });

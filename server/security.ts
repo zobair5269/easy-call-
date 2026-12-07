@@ -341,8 +341,15 @@ export function detectAudioMimeFromMagicBytes(
     return { mime: 'audio/mpeg', ext: 'mp3' };
   }
   // AAC ADTS
-  if (buf[0] === 0xff && (buf[1] === 0xf1 || buf[1] === 0xf9)) {
+  if (buf[0] === 0xff && (buf[1] & 0xf6) === 0xf0) {
     return { mime: hintMime.includes('aac') ? 'audio/aac' : 'audio/aac', ext: 'aac' };
+  }
+  // AMR / AMR-WB (Android mobile fallback)
+  if (
+    (buf.length >= 6 && buf.subarray(0, 6).toString('ascii') === '#!AMR\n') ||
+    (buf.length >= 9 && buf.subarray(0, 9).toString('ascii') === '#!AMR-WB\n')
+  ) {
+    return { mime: 'audio/amr', ext: 'amr' };
   }
   return null;
 }

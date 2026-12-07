@@ -46,7 +46,9 @@ import {
   prepareImageForUploadQuality,
   resolveApiUrl,
   uploadChatMediaWithProgress,
+  type UploadedChatMediaResult,
 } from '../lib/api';
+import { playMessageSentCue } from '../lib/notificationSound';
 import type {
   ChatGroup,
   ChatMessage,
@@ -263,7 +265,18 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
 
   // Pending retry blobs for failed voice/media messages
   const pendingRetryBlobsRef = useRef<
-    Map<string, { blob: Blob; kind: 'image' | 'video' | 'audio' | 'file'; fileName: string; body: string; durationSec: number; replyToId?: string }>
+    Map<
+      string,
+      {
+        blob: Blob;
+        kind: 'image' | 'video' | 'audio' | 'file';
+        fileName: string;
+        body: string;
+        durationSec: number;
+        replyToId?: string;
+        uploaded?: UploadedChatMediaResult;
+      }
+    >
   >(new Map());
 
   // Refs for scroll & timers
@@ -461,6 +474,14 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
           } else if (!skipCached) {
             saveLocalMessagesForPeer(selfUser.phoneE164, selfUser.id, friend, merged);
           }
+          apiFetch(`/api/messages/${encodeURIComponent(friend.id)}/read`, {
+            method: 'POST',
+            headers: hiddenUnlockToken ? { 'x-hidden-chat-unlock': hiddenUnlockToken } : undefined,
+          })
+            .then(() => {
+              if (active) onMessagesChanged?.();
+            })
+            .catch(() => {});
         })
         .catch((err) => {
           if (!active) return;
@@ -673,15 +694,18 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
         let mediaDurationSec = failedMsg.mediaDurationSec || 0;
 
         if (mediaBundle) {
-          const uploaded = await uploadChatMediaWithProgress(mediaBundle.blob, {
-            kind: mediaBundle.kind,
-            fileName: mediaBundle.fileName,
-            onProgress: (pct) => {
-              setMessages((prev) =>
-                prev.map((m) => (m.id === failedMsg.id ? { ...m, uploadProgress: pct } : m))
-              );
-            },
-          });
+          const uploaded =
+            mediaBundle.uploaded ||
+            (await uploadChatMediaWithProgress(mediaBundle.blob, {
+              kind: mediaBundle.kind,
+              fileName: mediaBundle.fileName,
+              onProgress: (pct) => {
+                setMessages((prev) =>
+                  prev.map((m) => (m.id === failedMsg.id ? { ...m, uploadProgress: pct } : m))
+                );
+              },
+            }));
+          mediaBundle.uploaded = uploaded;
           uploadedId = uploaded.uploadId;
           msgType = uploaded.msgType;
           mediaName = uploaded.fileName;
@@ -691,6 +715,7 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
         const postUrl = group ? `/api/groups/${group.id}/messages` : `/api/messages/${friend!.id}`;
         const res = await apiFetch<{ message: ChatMessage }>(postUrl, {
           method: 'POST',
+          maxRetries: 2,
           body: JSON.stringify({
             body: failedMsg.body,
             clientMsgId,
@@ -708,6 +733,7 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
           else if (friend) saveLocalMessagesForPeer(selfUser.phoneE164, selfUser.id, friend, next);
           return next;
         });
+        playMessageSentCue();
         onMessagesChanged?.();
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Still offline. Tap to retry.';
@@ -1063,6 +1089,7 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
         else if (friend) saveLocalMessagesForPeer(selfUser.phoneE164, selfUser.id, friend, next);
         return next;
       });
+      playMessageSentCue();
       onMessagesChanged?.();
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : 'Message failed to send.';
@@ -1155,6 +1182,7 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
       });
       setReplyTarget(null);
       setStagedMedia(null);
+      playMessageSentCue();
       onMessagesChanged?.();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Upload failed. Check your connection.';
@@ -1225,7 +1253,16 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
 
         const mimeType = recorder.mimeType || chosenMime || 'audio/webm';
         const audioBlob = new Blob(chunks, { type: mimeType });
-        const ext = mimeType.includes('ogg') ? 'ogg' : mimeType.includes('mp4') ? 'm4a' : 'webm';
+        if (audioBlob.size === 0) return;
+        const ext = mimeType.includes('ogg')
+          ? 'ogg'
+          : mimeType.includes('mp4') || mimeType.includes('m4a') || mimeType.includes('aac')
+            ? 'm4a'
+            : mimeType.includes('mpeg') || mimeType.includes('mp3')
+              ? 'mp3'
+              : mimeType.includes('wav')
+                ? 'wav'
+                : 'webm';
         const fileName = `voice-note.${ext}`;
 
         const clientMsgId = makeClientMsgId();
@@ -1265,8 +1302,9 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
         setMessages((prev) => [...prev, optimisticVoice]);
         setReplyTarget(null);
 
+        let uploadedVoice: UploadedChatMediaResult | undefined;
         try {
-          const uploaded = await uploadChatMediaWithProgress(audioBlob, {
+          uploadedVoice = await uploadChatMediaWithProgress(audioBlob, {
             kind: 'audio',
             fileName,
             onProgress: (pct) => {
@@ -1279,12 +1317,13 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
           const postUrl = group ? `/api/groups/${group.id}/messages` : `/api/messages/${friend!.id}`;
           const res = await apiFetch<{ message: ChatMessage }>(postUrl, {
             method: 'POST',
+            maxRetries: 2,
             body: JSON.stringify({
               body: '',
               clientMsgId,
-              mediaUploadId: uploaded.uploadId,
+              mediaUploadId: uploadedVoice.uploadId,
               msgType: 'audio',
-              mediaName: uploaded.fileName,
+              mediaName: uploadedVoice.fileName,
               mediaDurationSec: durationSec,
               replyToId: replySnapshot?.id,
             }),
@@ -1296,6 +1335,7 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
             else if (friend) saveLocalMessagesForPeer(selfUser.phoneE164, selfUser.id, friend, next);
             return next;
           });
+          playMessageSentCue();
           onMessagesChanged?.();
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : 'Failed to send voice note.';
@@ -1306,6 +1346,7 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
             body: '',
             durationSec,
             replyToId: replySnapshot?.id,
+            uploaded: uploadedVoice,
           });
           setMessages((prev) =>
             prev.map((m) =>
@@ -1492,6 +1533,9 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
     }
 
     const totalCount = targetPeerIds.length + targetGroupIds.length;
+    if (totalCount > 0) {
+      playMessageSentCue();
+    }
     showToast(`Forwarded to ${totalCount} chat${totalCount > 1 ? 's' : ''}`);
     onMessagesChanged?.();
   };
