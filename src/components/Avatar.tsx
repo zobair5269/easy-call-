@@ -91,7 +91,7 @@ export const Avatar: React.FC<AvatarProps> = ({
           <span
             title={online ? 'Online' : 'Offline'}
             className={`absolute bottom-0 end-0 h-3.5 w-3.5 rounded-full border-2 border-white dark:border-slate-900 ${
-              online ? 'bg-[#22C55E]' : 'bg-slate-400 dark:bg-slate-600'
+              online ? 'bg-[#22C55E]' : 'bg-[#EF4444]'
             }`}
           />
         )

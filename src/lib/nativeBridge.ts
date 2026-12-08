@@ -18,6 +18,8 @@ interface EasyCallNativeApi {
   getCallDisplayStatusJson?: () => string;
   openCallDisplayPermissions?: () => void;
   openCallDisplayPermission?: (kind: string) => void;
+  requestIncomingCallPermissions?: () => void;
+  getFcmToken?: () => string;
   getDeviceContactsJson?: () => string;
   getDeviceContactsWithNamesJson?: () => string;
 }
@@ -212,14 +214,12 @@ export function getNativeCallDisplayStatus(): NativeCallDisplayStatus {
   };
 }
 
+export function hasMissingRequiredCallPermissions(status: NativeCallDisplayStatus): boolean {
+  return status.supported && (!status.notificationsEnabled || !status.canUseFullScreenIntent);
+}
+
 export function hasMissingCallDisplayPermissions(status: NativeCallDisplayStatus): boolean {
-  return (
-    status.supported &&
-    (!status.canDrawOverlays ||
-      !status.canUseFullScreenIntent ||
-      !status.notificationsEnabled ||
-      !status.ignoringBatteryOptimizations)
-  );
+  return hasMissingRequiredCallPermissions(status);
 }
 
 export function openNativeCallDisplayPermissions(): void {
@@ -239,6 +239,38 @@ export function openNativeCallDisplayPermission(kind: CallDisplayPermissionKind)
     window.EasyCallNative?.openCallDisplayPermissions?.();
   } catch {
     // Ignore when running outside APK
+  }
+}
+
+export function requestNativeIncomingCallPermissions(status: NativeCallDisplayStatus): void {
+  try {
+    if (!status.notificationsEnabled) {
+      if (window.EasyCallNative?.requestIncomingCallPermissions) {
+        window.EasyCallNative.requestIncomingCallPermissions();
+        return;
+      }
+      openNativeCallDisplayPermission('notifications');
+      return;
+    }
+    if (!status.canUseFullScreenIntent) {
+      openNativeCallDisplayPermission('fullscreen');
+      return;
+    }
+    if (window.EasyCallNative?.requestIncomingCallPermissions) {
+      window.EasyCallNative.requestIncomingCallPermissions();
+      return;
+    }
+    openNativeCallDisplayPermissions();
+  } catch {
+    // Ignore when running outside APK
+  }
+}
+
+export function getNativeFcmToken(): string {
+  try {
+    return window.EasyCallNative?.getFcmToken?.()?.trim() || '';
+  } catch {
+    return '';
   }
 }
 

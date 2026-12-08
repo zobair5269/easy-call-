@@ -18,13 +18,19 @@ import {
   registerNotificationRealtimeEmitter,
 } from './notifications.ts';
 import { isSessionIdRevoked, resolveOrRestoreSessionUser } from './session.ts';
+import { dispatchFcmIncomingCall, dispatchFcmCallSignal } from './fcm.ts';
+
+export const PRESENCE_GRACE_MS = 60 * 60 * 1000;
 
 const userSockets = new Map<string, Set<WebSocket>>();
 const backgroundStreams = new Map<string, Set<ServerResponse>>();
 const socketSessionMeta = new WeakMap<WebSocket, { userId: string; sessionId: string }>();
+const socketForegroundActive = new WeakMap<WebSocket, boolean>();
 const streamSessionMeta = new WeakMap<ServerResponse, { userId: string; sessionId: string }>();
 const ringTimeouts = new Map<string, NodeJS.Timeout>();
 const deliveredCallIds = new Set<string>();
+const graceTrackedUsers = new Set<string>();
+const lastBroadcastOnline = new Map<string, boolean>();
 
 export function notifyCallerRinging(callId: string, callerId: string): void {
   if (deliveredCallIds.has(callId)) return;
@@ -145,7 +151,18 @@ function markPendingMessagesDeliveredForUser(userId: string): void {
   }
 }
 
-export function isUserOnline(userId: string): boolean {
+export function hasActiveForegroundSession(userId: string): boolean {
+  const wsSet = userSockets.get(userId);
+  if (!wsSet || wsSet.size === 0) return false;
+  for (const ws of wsSet) {
+    if (ws.readyState === WebSocket.OPEN && socketForegroundActive.get(ws) !== false) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function hasReachablePushOrSocket(userId: string): boolean {
   const wsSet = userSockets.get(userId);
   if (wsSet && wsSet.size > 0) {
     for (const ws of wsSet) {
@@ -153,13 +170,97 @@ export function isUserOnline(userId: string): boolean {
     }
   }
   const bgSet = backgroundStreams.get(userId);
-  if (!bgSet || bgSet.size === 0) return false;
-  for (const res of bgSet) {
-    if (!res.destroyed && !res.writableEnded) {
-      return true;
+  if (bgSet && bgSet.size > 0) {
+    for (const res of bgSet) {
+      if (!res.destroyed && !res.writableEnded) return true;
     }
   }
   return false;
+}
+
+export function isUserOnline(userId: string, nowMs = Date.now()): boolean {
+  if (hasActiveForegroundSession(userId)) {
+    return true;
+  }
+  const row = db
+    .prepare('SELECT last_active_at, last_seen_at FROM users WHERE id = ?')
+    .get(userId) as { last_active_at?: number; last_seen_at?: number } | undefined;
+  if (!row) return false;
+  const lastActive = Number(row.last_active_at || row.last_seen_at || 0);
+  if (lastActive <= 0) return false;
+  return nowMs - lastActive < PRESENCE_GRACE_MS;
+}
+
+export function recordUserActivity(userId: string, atMs = Date.now()): void {
+  if (!userId) return;
+  const wasBroadcastOnline = lastBroadcastOnline.get(userId) === true;
+  db.prepare('UPDATE users SET last_active_at = ?, last_seen_at = ? WHERE id = ?').run(
+    atMs,
+    atMs,
+    userId
+  );
+  graceTrackedUsers.add(userId);
+  if (!wasBroadcastOnline) {
+    lastBroadcastOnline.set(userId, true);
+    broadcastPresenceToFriends(userId, true, atMs);
+  }
+}
+
+export function expireGracePresenceIfDue(nowMs = Date.now()): number {
+  let expiredCount = 0;
+  // Check tracked users plus any recent active users whose grace period elapsed
+  const rows = db
+    .prepare(
+      `SELECT id, last_active_at, last_seen_at FROM users
+       WHERE last_active_at > 0 AND last_active_at <= ?`
+    )
+    .all(nowMs - PRESENCE_GRACE_MS) as Array<{
+    id: string;
+    last_active_at: number;
+    last_seen_at: number;
+  }>;
+  const expiredMap = new Map<string, number>();
+  for (const r of rows) {
+    expiredMap.set(r.id, Number(r.last_active_at || r.last_seen_at || 0));
+  }
+
+  for (const userId of Array.from(graceTrackedUsers)) {
+    if (hasActiveForegroundSession(userId)) {
+      lastBroadcastOnline.set(userId, true);
+      continue;
+    }
+    const row = db
+      .prepare('SELECT last_active_at, last_seen_at FROM users WHERE id = ?')
+      .get(userId) as { last_active_at?: number; last_seen_at?: number } | undefined;
+    const activeTs = Number(row?.last_active_at || row?.last_seen_at || 0);
+    if (activeTs <= 0 || nowMs - activeTs >= PRESENCE_GRACE_MS) {
+      graceTrackedUsers.delete(userId);
+      const wasOnline = lastBroadcastOnline.get(userId) !== false;
+      lastBroadcastOnline.set(userId, false);
+      if (activeTs > 0 && row && Number(row.last_seen_at || 0) !== activeTs) {
+        db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(activeTs, userId);
+      }
+      if (wasOnline) {
+        expiredCount += 1;
+        broadcastPresenceToFriends(userId, false, activeTs);
+      }
+    }
+  }
+
+  for (const [uid, activeTs] of expiredMap.entries()) {
+    if (hasActiveForegroundSession(uid)) continue;
+    if (lastBroadcastOnline.get(uid) === true) {
+      lastBroadcastOnline.set(uid, false);
+      graceTrackedUsers.delete(uid);
+      if (activeTs > 0) {
+        db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(activeTs, uid);
+      }
+      expiredCount += 1;
+      broadcastPresenceToFriends(uid, false, activeTs);
+    }
+  }
+
+  return expiredCount;
 }
 
 export function registerBackgroundStream(
@@ -168,7 +269,6 @@ export function registerBackgroundStream(
   sessionId = ''
 ): void {
   let set = backgroundStreams.get(userId);
-  const wasOffline = !isUserOnline(userId);
   if (!set) {
     set = new Set<ServerResponse>();
     backgroundStreams.set(userId, set);
@@ -189,11 +289,8 @@ export function registerBackgroundStream(
   }
   streamSessionMeta.set(res, { userId, sessionId });
   set.add(res);
-  db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(Date.now(), userId);
+  // Keep background push delivery alive without altering user foreground last_active_at / 1h grace window
   markPendingMessagesDeliveredForUser(userId);
-  if (wasOffline) {
-    broadcastPresenceToFriends(userId, true);
-  }
 }
 
 export function unregisterBackgroundStream(userId: string, res: ServerResponse): void {
@@ -202,10 +299,6 @@ export function unregisterBackgroundStream(userId: string, res: ServerResponse):
   set.delete(res);
   if (set.size === 0) {
     backgroundStreams.delete(userId);
-    if (!isUserOnline(userId)) {
-      db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(Date.now(), userId);
-      broadcastPresenceToFriends(userId, false);
-    }
   }
 }
 
@@ -268,8 +361,13 @@ export function disconnectRevokedSessions(
   }
 
   if (!isUserOnline(userId)) {
-    db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(Date.now(), userId);
-    broadcastPresenceToFriends(userId, false);
+    const row = db
+      .prepare('SELECT last_active_at, last_seen_at FROM users WHERE id = ?')
+      .get(userId) as { last_active_at?: number; last_seen_at?: number } | undefined;
+    const seenTs = Number(row?.last_active_at || row?.last_seen_at || Date.now());
+    lastBroadcastOnline.set(userId, false);
+    graceTrackedUsers.delete(userId);
+    broadcastPresenceToFriends(userId, false, seenTs);
   }
 }
 
@@ -318,7 +416,7 @@ export function sendToUser(userId: string, payload: unknown): boolean {
   return sent;
 }
 
-export function broadcastPresenceToFriends(userId: string, online: boolean) {
+export function broadcastPresenceToFriends(userId: string, online: boolean, lastSeenOverride?: number) {
   const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as UserRow | undefined;
   if (!user) return;
 
@@ -358,7 +456,12 @@ export function broadcastPresenceToFriends(userId: string, online: boolean) {
     .all(userId, userId, userId) as Array<{ peer_id: string }>;
   for (const row of recentMsgPeers) peerIds.add(row.peer_id);
 
-  const nowTs = Date.now();
+  const lastSeenTs =
+    typeof lastSeenOverride === 'number' && lastSeenOverride > 0
+      ? lastSeenOverride
+      : online
+        ? Date.now()
+        : Number(user.last_active_at || user.last_seen_at || Date.now());
   for (const peerId of peerIds) {
     if (peerId === userId) continue;
     const vis = resolveViewerVisibility(peerId, user);
@@ -366,7 +469,7 @@ export function broadcastPresenceToFriends(userId: string, online: boolean) {
       type: 'presence:update',
       userId,
       online: vis.canSeeOnline ? online : false,
-      lastSeenAt: vis.canSeeLastSeen ? nowTs : 0,
+      lastSeenAt: vis.canSeeLastSeen ? lastSeenTs : 0,
       showOnlineStatus: vis.canSeeOnline,
     });
   }
@@ -540,6 +643,7 @@ export function acceptIncomingCallById(callId: string, userId: string): {
     callId,
     byUserId: userId,
   });
+  dispatchFcmCallSignal({ userId: call.callee_id, type: 'call:accepted', callId });
 
   return { ok: true };
 }
@@ -577,6 +681,7 @@ export function rejectIncomingCallById(callId: string, userId: string): boolean 
   });
   sendToUser(call.caller_id, { type: 'calls:refresh' });
   sendToUser(call.callee_id, { type: 'calls:refresh' });
+  dispatchFcmCallSignal({ userId: call.callee_id, type: 'call:rejected', callId });
   return true;
 }
 
@@ -675,6 +780,8 @@ export function endCallById(callId: string, userId: string): boolean {
   });
   sendToUser(call.caller_id, { type: 'calls:refresh' });
   sendToUser(call.callee_id, { type: 'calls:refresh' });
+  dispatchFcmCallSignal({ userId: call.callee_id, type: 'call:ended', callId });
+  dispatchFcmCallSignal({ userId: call.caller_id, type: 'call:ended', callId });
   return true;
 }
 
@@ -747,8 +854,18 @@ export function initWebSocketServer(httpServer: HttpServer) {
   }, 12_000);
   wsHeartbeat.unref();
 
+  const presenceGraceSweep = setInterval(() => {
+    try {
+      expireGracePresenceIfDue(Date.now());
+    } catch {
+      // Ignore transient sweep errors
+    }
+  }, 20_000);
+  presenceGraceSweep.unref();
+
   wss.on('close', () => {
     clearInterval(wsHeartbeat);
+    clearInterval(presenceGraceSweep);
   });
 
   httpServer.on('upgrade', (req, socket, head) => {
@@ -775,17 +892,14 @@ export function initWebSocketServer(httpServer: HttpServer) {
 
     const registerSocket = (userId: string, sessionId: string) => {
       let set = userSockets.get(userId);
-      const wasOffline = !isUserOnline(userId);
       if (!set) {
         set = new Set<WebSocket>();
         userSockets.set(userId, set);
       }
       socketSessionMeta.set(ws, { userId, sessionId });
+      socketForegroundActive.set(ws, true);
       set.add(ws);
-      db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(Date.now(), userId);
-      if (wasOffline) {
-        broadcastPresenceToFriends(userId, true);
-      }
+      recordUserActivity(userId, Date.now());
       ws.send(JSON.stringify({ type: 'ws:ready', userId, sessionId }));
       markPendingMessagesDeliveredForUser(userId);
       replayCachedSignalsForUser(ws, userId);
@@ -869,8 +983,23 @@ export function initWebSocketServer(httpServer: HttpServer) {
 
       if (msg.type === 'ping') {
         const nowTs = Date.now();
-        db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(nowTs, userId);
+        const isActivePing = msg.active !== false && socketForegroundActive.get(ws) !== false;
+        if (isActivePing) {
+          recordUserActivity(userId, nowTs);
+        }
         ws.send(JSON.stringify({ type: 'pong', ts: nowTs }));
+        return;
+      }
+
+      if (msg.type === 'presence:state') {
+        const isActive = msg.active !== false;
+        socketForegroundActive.set(ws, isActive);
+        if (isActive) {
+          recordUserActivity(userId, Date.now());
+        } else {
+          // User backgrounded/left app: preserve last_active_at to begin the 1-hour online grace period
+          graceTrackedUsers.add(userId);
+        }
         return;
       }
 
@@ -960,24 +1089,35 @@ export function initWebSocketServer(httpServer: HttpServer) {
           updatedAt: now,
         });
 
-        const targetOnline = isUserOnline(targetUserId);
+        const calleePrivacy = getPrivacySettings(targetUserId);
+        const callerPublic = getPublicUserView(callerRow, true);
+        const savedLabel = resolveSavedCallerLabel(targetUserId, callerRow);
+        if (savedLabel && savedLabel !== callerPublic.displayName) {
+          callerPublic.displayName = savedLabel;
+        }
+        const socketReachable = hasReachablePushOrSocket(targetUserId);
+        const fcmTokenCount = Number(
+          (
+            db
+              .prepare(
+                `SELECT COUNT(*) AS cnt FROM device_tokens
+                 WHERE user_id = ? AND active = 1 AND platform = 'android'`
+              )
+              .get(targetUserId) as { cnt?: number } | undefined
+          )?.cnt || 0
+        );
+        const targetReachable = socketReachable || fcmTokenCount > 0;
         ws.send(
           JSON.stringify({
             type: 'call:created',
             callId,
             targetUserId,
             callType,
-            targetOnline,
+            targetOnline: targetReachable,
           })
         );
 
-        if (targetOnline) {
-          const calleePrivacy = getPrivacySettings(targetUserId);
-          const callerPublic = getPublicUserView(callerRow, true);
-          const savedLabel = resolveSavedCallerLabel(targetUserId, callerRow);
-          if (savedLabel && savedLabel !== callerPublic.displayName) {
-            callerPublic.displayName = savedLabel;
-          }
+        if (socketReachable) {
           const delivered = sendToUser(targetUserId, {
             type: 'call:incoming',
             callId,
@@ -988,6 +1128,20 @@ export function initWebSocketServer(httpServer: HttpServer) {
           if (delivered) {
             notifyCallerRinging(callId, userId);
           }
+        }
+
+        if (fcmTokenCount > 0) {
+          dispatchFcmIncomingCall({
+            calleeId: targetUserId,
+            callId,
+            callType,
+            callerId: callerRow.id,
+            callerName: callerPublic.displayName,
+            callerPhone: callerPublic.phoneE164 || '',
+            callNotificationPrivacy: calleePrivacy.callNotificationPrivacy,
+            startedAt: now,
+            expiresAt: now + 45_000,
+          });
         }
 
         const timeout = setTimeout(() => {
@@ -1043,6 +1197,7 @@ export function initWebSocketServer(httpServer: HttpServer) {
               callId,
               reason: 'missed',
             });
+            dispatchFcmCallSignal({ userId: row.callee_id, type: 'call:ended', callId });
             sendToUser(row.caller_id, { type: 'calls:refresh' });
             sendToUser(row.callee_id, { type: 'calls:refresh' });
           }
@@ -1200,13 +1355,8 @@ export function initWebSocketServer(httpServer: HttpServer) {
         set.delete(ws);
         if (set.size === 0) {
           userSockets.delete(authedUserId);
-          if (!isUserOnline(authedUserId)) {
-            db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(
-              Date.now(),
-              authedUserId
-            );
-            broadcastPresenceToFriends(authedUserId, false);
-          }
+          // Do NOT flip user offline immediately; track for 1-hour server-side grace expiry
+          graceTrackedUsers.add(authedUserId);
         }
       }
     });

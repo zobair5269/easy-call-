@@ -1,5 +1,6 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  AlertCircle,
   BatteryCharging,
   Bell,
   CheckCircle2,
@@ -11,7 +12,7 @@ import {
 } from 'lucide-react';
 import {
   openNativeCallDisplayPermission,
-  openNativeCallDisplayPermissions,
+  requestNativeIncomingCallPermissions,
   type CallDisplayPermissionKind,
   type NativeCallDisplayStatus,
 } from '../lib/nativeBridge';
@@ -26,8 +27,8 @@ interface PermissionStepItem {
   kind: CallDisplayPermissionKind;
   title: string;
   description: string;
-  ctaLabel: string;
   granted: boolean;
+  required: boolean;
   icon: React.ReactNode;
 }
 
@@ -36,45 +37,53 @@ export const CallDisplayPermissionModal: React.FC<CallDisplayPermissionModalProp
   status,
   onDismiss,
 }) => {
+  const [attemptedEnable, setAttemptedEnable] = useState(false);
+
+  useEffect(() => {
+    if (!open) {
+      setAttemptedEnable(false);
+    }
+  }, [open]);
+
   if (!open || !status.supported) return null;
 
   const items: PermissionStepItem[] = [
     {
-      kind: 'overlay',
-      title: 'Appear on Top',
-      description: 'Show incoming calls directly over other apps and your lock screen.',
-      ctaLabel: 'Allow Appear on Top',
-      granted: status.canDrawOverlays,
-      icon: <Layers className="h-4 w-4" />,
+      kind: 'notifications',
+      title: 'Incoming Call Notifications',
+      description: 'Required to deliver ringtones and incoming call alerts immediately.',
+      granted: status.notificationsEnabled,
+      required: true,
+      icon: <Bell className="h-4 w-4" />,
     },
     {
       kind: 'fullscreen',
       title: 'Full-Screen Call Alerts',
-      description: 'Wake your screen immediately when a friend calls you.',
-      ctaLabel: 'Allow Full-Screen Calls',
+      description: 'Required to show incoming calls on your screen even when locked.',
       granted: status.canUseFullScreenIntent,
+      required: true,
       icon: <Maximize2 className="h-4 w-4" />,
     },
     {
-      kind: 'notifications',
-      title: 'Incoming Call Notifications',
-      description: 'Keep ringtone and lock-screen call banners enabled.',
-      ctaLabel: 'Allow Notifications',
-      granted: status.notificationsEnabled,
-      icon: <Bell className="h-4 w-4" />,
+      kind: 'overlay',
+      title: 'Appear on Top',
+      description: 'Recommended to pop calls over other open applications.',
+      granted: status.canDrawOverlays,
+      required: false,
+      icon: <Layers className="h-4 w-4" />,
     },
     {
       kind: 'battery',
       title: 'Unrestricted Battery',
-      description: 'Allow calls to ring reliably even when the app is closed.',
-      ctaLabel: 'Allow Background Calls',
+      description: 'Recommended so Android does not delay calls when Easy Call is closed.',
       granted: status.ignoringBatteryOptimizations,
+      required: false,
       icon: <BatteryCharging className="h-4 w-4" />,
     },
   ];
 
-  const nextPending = items.find((item) => !item.granted) || null;
-  const allGranted = nextPending === null;
+  const missingRequired = items.filter((item) => item.required && !item.granted);
+  const allRequiredGranted = missingRequired.length === 0;
 
   return (
     <div
@@ -98,39 +107,61 @@ export const CallDisplayPermissionModal: React.FC<CallDisplayPermissionModalProp
           <div className="flex items-start gap-3.5 pe-8">
             <div
               className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl ${
-                allGranted
+                allRequiredGranted
                   ? 'bg-emerald-500 text-white'
                   : 'bg-[#1D8BF1] text-white shadow-sm shadow-sky-500/25'
               }`}
             >
-              {allGranted ? <CheckCircle2 className="h-6 w-6" /> : <PhoneCall className="h-5 w-5" />}
+              {allRequiredGranted ? (
+                <CheckCircle2 className="h-6 w-6" />
+              ) : (
+                <PhoneCall className="h-5 w-5" />
+              )}
             </div>
             <div>
               <h2
                 id="easycall-perm-title"
                 className="text-lg font-bold text-slate-900 dark:text-white leading-snug"
               >
-                {allGranted ? 'Call Pop-Up Enabled' : 'Allow Calls on Lock Screen'}
+                {allRequiredGranted
+                  ? 'Incoming Call Notifications Enabled'
+                  : 'Enable Incoming Call Notifications'}
               </h2>
               <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-                {allGranted
-                  ? 'All permissions are enabled. Incoming calls will now pop up automatically over other apps and on your lock screen.'
-                  : 'Turn on Appear on Top and Unrestricted Battery so incoming calls ring and pop up directly over other apps or your lock screen.'}
+                {allRequiredGranted
+                  ? 'All required incoming call permissions are active. Incoming calls can now appear on your screen immediately.'
+                  : 'Allow Easy Call to show incoming calls on your screen, even when your phone is locked or you are using another application.'}
               </p>
             </div>
           </div>
         </div>
 
+        {/* Missing Permission Feedback after user returns without granting */}
+        {attemptedEnable && !allRequiredGranted && (
+          <div className="mx-4 mt-3.5 flex items-start gap-2.5 rounded-2xl border border-rose-200 dark:border-rose-900/60 bg-rose-50/90 dark:bg-rose-950/30 px-3.5 py-2.5">
+            <AlertCircle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+            <div className="text-xs text-rose-800 dark:text-rose-200 leading-snug">
+              <span className="font-semibold">Still missing: </span>
+              {missingRequired.map((m) => m.title).join(', ')}. Tap{' '}
+              <span className="font-semibold">ENABLE PERMISSION</span> below to allow{' '}
+              {missingRequired.length === 1 ? 'it' : 'them'} and retry.
+            </div>
+          </div>
+        )}
+
         {/* Checklist */}
         <div className="p-4 space-y-2.5">
           {items.map((item) => {
-            const isNext = nextPending?.kind === item.kind;
+            const isNext = !item.granted && (item.required || allRequiredGranted);
             return (
               <button
                 key={item.kind}
                 type="button"
                 disabled={item.granted}
-                onClick={() => openNativeCallDisplayPermission(item.kind)}
+                onClick={() => {
+                  setAttemptedEnable(true);
+                  openNativeCallDisplayPermission(item.kind);
+                }}
                 className={`flex w-full items-center justify-between gap-3 rounded-2xl border px-3.5 py-3 text-start transition-colors ${
                   item.granted
                     ? 'border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/25'
@@ -144,7 +175,7 @@ export const CallDisplayPermissionModal: React.FC<CallDisplayPermissionModalProp
                     className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl ${
                       item.granted
                         ? 'bg-emerald-500 text-white'
-                        : isNext
+                        : item.required
                           ? 'bg-[#1D8BF1] text-white'
                           : 'bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
                     }`}
@@ -160,10 +191,12 @@ export const CallDisplayPermissionModal: React.FC<CallDisplayPermissionModalProp
                         className={`rounded-md px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
                           item.granted
                             ? 'bg-emerald-100 dark:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300'
-                            : 'bg-amber-100 dark:bg-amber-900/60 text-amber-700 dark:text-amber-300'
+                            : item.required
+                              ? 'bg-amber-100 dark:bg-amber-900/60 text-amber-700 dark:text-amber-300'
+                              : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
                         }`}
                       >
-                        {item.granted ? 'Allowed' : 'Required'}
+                        {item.granted ? 'Allowed' : item.required ? 'Required' : 'Optional'}
                       </span>
                     </div>
                     <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400 leading-snug">
@@ -172,9 +205,7 @@ export const CallDisplayPermissionModal: React.FC<CallDisplayPermissionModalProp
                   </div>
                 </div>
 
-                {!item.granted && (
-                  <ChevronRight className="h-4 w-4 shrink-0 text-slate-400" />
-                )}
+                {!item.granted && <ChevronRight className="h-4 w-4 shrink-0 text-slate-400" />}
               </button>
             );
           })}
@@ -182,14 +213,17 @@ export const CallDisplayPermissionModal: React.FC<CallDisplayPermissionModalProp
 
         {/* Actions */}
         <div className="px-4 pb-5 pt-1 space-y-2">
-          {nextPending ? (
+          {!allRequiredGranted ? (
             <>
               <button
                 type="button"
-                onClick={() => openNativeCallDisplayPermissions()}
+                onClick={() => {
+                  setAttemptedEnable(true);
+                  requestNativeIncomingCallPermissions(status);
+                }}
                 className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-2xl bg-[#1D8BF1] px-5 text-sm font-semibold text-white shadow-sm hover:bg-[#1979D2] active:scale-[0.99] transition-all"
               >
-                {nextPending.ctaLabel}
+                ENABLE PERMISSION
               </button>
               <button
                 type="button"
@@ -199,7 +233,7 @@ export const CallDisplayPermissionModal: React.FC<CallDisplayPermissionModalProp
                 Not now
               </button>
               <p className="text-center text-[11px] text-slate-400 dark:text-slate-500">
-                Find EASY CALL and turn the switch ON in the screen that opens, then press Back.
+                Allow permissions on the Android screen that opens, then return to Easy Call.
               </p>
             </>
           ) : (

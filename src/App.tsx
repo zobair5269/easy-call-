@@ -57,7 +57,9 @@ import {
   consumeNativePendingNotificationTarget,
   getNativeCallDisplayStatus,
   getNativeDeviceContactsWithNames,
+  getNativeFcmToken,
   hasMissingCallDisplayPermissions,
+  hasMissingRequiredCallPermissions,
   hasNativeAndroidBridge,
   setNativeCallAudioMode,
   setNativeRingtone,
@@ -383,6 +385,8 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     initialUser: PublicUser | null;
   } | null>(null);
   const callPermCheckedKeyRef = useRef<string | null>(null);
+  const callPermSessionDismissedRef = useRef<boolean>(false);
+  const locallyViewedStoryIdsRef = useRef<Set<string>>(new Set());
   const justAuthenticatedRef = useRef<boolean>(false);
   const [isOnline, setIsOnline] = useState(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
@@ -415,7 +419,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
   >([]);
   const mutedRef = useRef(false);
   const cameraOffRef = useRef(false);
-  const speakerOnRef = useRef(true);
+  const speakerOnRef = useRef(false);
   const dataSaverRef = useRef(false);
   const handledCallIdsRef = useRef<Set<string>>(new Set());
   const cancelledPendingOutgoingRef = useRef(false);
@@ -429,7 +433,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
   const [relayActive, setRelayActive] = useState(false);
   const [muted, setMuted] = useState(false);
   const [cameraOff, setCameraOff] = useState(false);
-  const [speakerOn, setSpeakerOn] = useState(true);
+  const [speakerOn, setSpeakerOn] = useState(false);
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
   const [callDurationSec, setCallDurationSec] = useState(0);
   const [mediaError, setMediaError] = useState<string | null>(null);
@@ -581,15 +585,20 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
 
   const handleDismissCallPermModal = useCallback(() => {
     setCallPermModalOpen(false);
-    try {
-      const buildKey = getActiveBuildId() || '1';
-      window.localStorage.setItem('easycall_perm_prompt_dismissed_build', buildKey);
-    } catch {
-      // Ignore storage errors
+    const latest = getNativeCallDisplayStatus();
+    if (!hasMissingRequiredCallPermissions(latest)) {
+      try {
+        const buildKey = getActiveBuildId() || '1';
+        window.localStorage.setItem(`easycall_req_perms_granted_${buildKey}`, '1');
+      } catch {
+        // Ignore storage errors
+      }
+    } else {
+      callPermSessionDismissedRef.current = true;
     }
   }, []);
 
-  // Automatically prompt for Appear on Top / call display permissions on launch, login, and after updates
+  // Automatically check notification & full-screen intent permissions on app open
   useEffect(() => {
     if (!user || booting || sessionReconnectError || pendingUpdateBuildId) {
       return;
@@ -602,28 +611,34 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     const statusNow = getNativeCallDisplayStatus();
     setNativeDisplayStatus(statusNow);
 
+    if (!hasMissingRequiredCallPermissions(statusNow)) {
+      try {
+        window.localStorage.setItem(`easycall_req_perms_granted_${buildKey}`, '1');
+      } catch {
+        // Ignore storage errors
+      }
+      return;
+    }
+
     if (
       hasMissingCallDisplayPermissions(statusNow) &&
-      callPermCheckedKeyRef.current !== checkKey
+      callPermCheckedKeyRef.current !== checkKey &&
+      !callPermSessionDismissedRef.current
     ) {
       callPermCheckedKeyRef.current = checkKey;
-      let dismissedForBuild = '';
-      try {
-        dismissedForBuild =
-          window.localStorage.getItem('easycall_perm_prompt_dismissed_build') || '';
-      } catch {
-        dismissedForBuild = '';
-      }
-
-      if (dismissedForBuild !== buildKey) {
-        timer = window.setTimeout(() => {
-          const latest = getNativeCallDisplayStatus();
-          setNativeDisplayStatus(latest);
-          if (hasMissingCallDisplayPermissions(latest) && !callSessionRef.current) {
-            setCallPermModalOpen(true);
+      timer = window.setTimeout(() => {
+        const latest = getNativeCallDisplayStatus();
+        setNativeDisplayStatus(latest);
+        if (hasMissingRequiredCallPermissions(latest) && !callSessionRef.current) {
+          setCallPermModalOpen(true);
+        } else if (!hasMissingRequiredCallPermissions(latest)) {
+          try {
+            window.localStorage.setItem(`easycall_req_perms_granted_${buildKey}`, '1');
+          } catch {
+            // Ignore storage errors
           }
-        }, 650);
-      }
+        }
+      }, 650);
     }
 
     return () => {
@@ -689,20 +704,30 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       if (document.visibilityState === 'hidden') return;
       const latest = getNativeCallDisplayStatus();
       setNativeDisplayStatus(latest);
-      if (callPermModalOpen && !hasMissingCallDisplayPermissions(latest)) {
-        if (closeTimer !== null) window.clearTimeout(closeTimer);
-        closeTimer = window.setTimeout(() => {
-          setCallPermModalOpen(false);
-        }, 900);
+      if (!hasMissingRequiredCallPermissions(latest)) {
+        try {
+          const buildKey = getActiveBuildId() || '1';
+          window.localStorage.setItem(`easycall_req_perms_granted_${buildKey}`, '1');
+        } catch {
+          // Ignore storage errors
+        }
+        if (callPermModalOpen) {
+          if (closeTimer !== null) window.clearTimeout(closeTimer);
+          closeTimer = window.setTimeout(() => {
+            setCallPermModalOpen(false);
+          }, 900);
+        }
       }
     };
 
     window.addEventListener('easycall:resume', refreshPermStatus);
+    window.addEventListener('easycall:permissions-updated', refreshPermStatus);
     window.addEventListener('focus', refreshPermStatus);
     document.addEventListener('visibilitychange', refreshPermStatus);
     return () => {
       if (closeTimer !== null) window.clearTimeout(closeTimer);
       window.removeEventListener('easycall:resume', refreshPermStatus);
+      window.removeEventListener('easycall:permissions-updated', refreshPermStatus);
       window.removeEventListener('focus', refreshPermStatus);
       document.removeEventListener('visibilitychange', refreshPermStatus);
     };
@@ -1039,7 +1064,21 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       setFriendsList(mergedFriends);
       setCalls(mergedCalls);
       setMyStories(pruneExpiredMyStories(storiesRes.myStories || [], nowTs));
-      setStoryGroups(pruneExpiredStoryGroups(storiesRes.groups || [], nowTs));
+      const nextStoryGroups = pruneExpiredStoryGroups(storiesRes.groups || [], nowTs).map(
+        (grp) => {
+          const nextStories = grp.stories.map((st) =>
+            st.viewedByMe || locallyViewedStoryIdsRef.current.has(st.id)
+              ? { ...st, viewedByMe: true }
+              : st
+          );
+          return {
+            ...grp,
+            stories: nextStories,
+            hasUnviewed: nextStories.some((st) => !st.viewedByMe),
+          };
+        }
+      );
+      setStoryGroups(nextStoryGroups);
       setNotifications(notifRes.notifications || []);
       setUnreadByCategory(notifRes.unreadByCategory);
       setIncomingRequests(reqRes.incoming || []);
@@ -1281,6 +1320,63 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
   }, [speakerOn]);
 
   useEffect(() => {
+    const onNativeAudioRoute = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ speakerOn?: boolean; route?: string }>).detail;
+      if (!detail || typeof detail.speakerOn !== 'boolean') return;
+      speakerOnRef.current = detail.speakerOn;
+      setSpeakerOn(detail.speakerOn);
+    };
+    window.addEventListener('easycall:audio-route', onNativeAudioRoute);
+    return () => window.removeEventListener('easycall:audio-route', onNativeAudioRoute);
+  }, []);
+
+  const syncNativeFcmDeviceToken = useCallback(async () => {
+    if (!user || !hasNativeAndroidBridge()) return;
+    const fcmToken = getNativeFcmToken();
+    if (!fcmToken) return;
+    const cacheKey = `${user.id}:${fcmToken}`;
+    if (registeredTokenForUserRef.current === cacheKey) return;
+    try {
+      await apiFetch('/api/devices/token', {
+        method: 'POST',
+        body: JSON.stringify({
+          platform: 'android',
+          token: fcmToken,
+        }),
+      });
+      registeredTokenForUserRef.current = cacheKey;
+    } catch {
+      // Retry automatically on next WS ready / resume
+    }
+  }, [user]);
+
+  useEffect(() => {
+    if (!user) {
+      registeredTokenForUserRef.current = null;
+      return;
+    }
+    void syncNativeFcmDeviceToken();
+    const onFcmTokenUpdated = () => {
+      registeredTokenForUserRef.current = null;
+      void syncNativeFcmDeviceToken();
+    };
+    window.addEventListener('easycall:fcm-token', onFcmTokenUpdated);
+    return () => window.removeEventListener('easycall:fcm-token', onFcmTokenUpdated);
+  }, [user, syncNativeFcmDeviceToken]);
+
+  const applyDefaultCallAudioRoute = useCallback(
+    (callType: 'audio' | 'video', applyNative = false) => {
+      const wantSpeaker = callType === 'video';
+      speakerOnRef.current = wantSpeaker;
+      setSpeakerOn(wantSpeaker);
+      if (applyNative) {
+        setNativeCallAudioMode(true, wantSpeaker);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
     dataSaverRef.current = Boolean(user?.dataSaver);
   }, [user?.dataSaver]);
 
@@ -1487,6 +1583,8 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     setCallSession(null);
     setMuted(false);
     setCameraOff(false);
+    speakerOnRef.current = false;
+    setSpeakerOn(false);
     setCallDurationSec(0);
     setMediaError(null);
   }, [stopAllRinging]);
@@ -1555,6 +1653,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
           return;
         }
         const shouldAutoAccept = pendingAcceptCallIdRef.current === inc.callId;
+        applyDefaultCallAudioRoute(inc.callType, shouldAutoAccept);
         if (shouldAutoAccept) {
           pendingAcceptCallIdRef.current = null;
           stopAllRinging(true);
@@ -1579,7 +1678,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     } catch {
       // Ignore transient check errors
     }
-  }, [user, stopAllRinging, markCallIdHandled, cleanupCallMedia]);
+  }, [user, stopAllRinging, markCallIdHandled, cleanupCallMedia, applyDefaultCallAudioRoute]);
 
   useEffect(() => {
     if (!user) return;
@@ -1619,6 +1718,17 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       }
     };
 
+    const reportWsPresence = (active: boolean) => {
+      const ws = wsRef.current;
+      if (ws?.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: 'presence:state', active }));
+        } catch {
+          // Ignore send failures
+        }
+      }
+    };
+
     const onVisibleOrResume = () => {
       if (document.visibilityState !== 'hidden') {
         if (hasNativeAndroidBridge()) {
@@ -1627,22 +1737,32 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
           if (activeTok && /^https?:\/\//i.test(apiBase)) {
             syncNativeSessionAuth(apiBase, activeTok, user.id);
           }
+          void syncNativeFcmDeviceToken();
         }
+        reportWsPresence(true);
         verifyWsLiveness();
         refreshAllData();
         checkPendingIncomingCall();
+      } else {
+        reportWsPresence(false);
       }
+    };
+
+    const onPageHide = () => {
+      reportWsPresence(false);
     };
 
     window.addEventListener('easycall:native-action', onNativeAction);
     window.addEventListener('easycall:resume', onVisibleOrResume);
+    window.addEventListener('pagehide', onPageHide);
     document.addEventListener('visibilitychange', onVisibleOrResume);
     return () => {
       window.removeEventListener('easycall:native-action', onNativeAction);
       window.removeEventListener('easycall:resume', onVisibleOrResume);
+      window.removeEventListener('pagehide', onPageHide);
       document.removeEventListener('visibilitychange', onVisibleOrResume);
     };
-  }, [user, refreshAllData, checkPendingIncomingCall, stopAllRinging]);
+  }, [user, refreshAllData, checkPendingIncomingCall, stopAllRinging, syncNativeFcmDeviceToken]);
 
   useEffect(() => {
     if (callSession) {
@@ -1971,6 +2091,16 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       ws.onopen = () => {
         lastPongAtRef.current = Date.now();
         if (!disposed) setWsConnected(true);
+        try {
+          ws.send(
+            JSON.stringify({
+              type: 'presence:state',
+              active: typeof document === 'undefined' || document.visibilityState !== 'hidden',
+            })
+          );
+        } catch {
+          // Ignore send failures
+        }
         const queuedIce = pendingOutIceRef.current.splice(0, pendingOutIceRef.current.length);
         for (const item of queuedIce) {
           try {
@@ -2156,6 +2286,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         if (msg.type === 'ws:ready') {
           setWsConnected(true);
           refreshAllData();
+          void syncNativeFcmDeviceToken();
           void refreshSecurityOverview(false);
           void refreshFamilyOverview();
           void refreshPrivacyOverview();
@@ -2328,6 +2459,38 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
               })
             );
           }
+        } else if (msg.type === 'story:viewer_seen' && typeof msg.storyId === 'string') {
+          const seenId = String(msg.storyId);
+          locallyViewedStoryIdsRef.current.add(seenId);
+          setStoryGroups((prev) =>
+            prev.map((grp) => {
+              if (!grp.stories.some((st) => st.id === seenId)) return grp;
+              const nextStories = grp.stories.map((st) =>
+                st.id === seenId ? { ...st, viewedByMe: true } : st
+              );
+              return {
+                ...grp,
+                hasUnviewed: nextStories.some((st) => !st.viewedByMe),
+                stories: nextStories,
+              };
+            })
+          );
+        } else if (msg.type === 'story:viewer_seen' && typeof msg.storyId === 'string') {
+          const seenId = String(msg.storyId);
+          locallyViewedStoryIdsRef.current.add(seenId);
+          setStoryGroups((prev) =>
+            prev.map((grp) => {
+              if (!grp.stories.some((st) => st.id === seenId)) return grp;
+              const nextStories = grp.stories.map((st) =>
+                st.id === seenId ? { ...st, viewedByMe: true } : st
+              );
+              return {
+                ...grp,
+                hasUnviewed: nextStories.some((st) => !st.viewedByMe),
+                stories: nextStories,
+              };
+            })
+          );
         } else if (
           msg.type === 'chat:typing' &&
           !msg.groupId &&
@@ -2566,18 +2729,19 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
                   (msg.previewMode as MessagePreviewMode | undefined) ||
                   notifCfg?.messagePreviewMode ||
                   'full';
-                const rawPreview = m.deletedForEveryone
-                  ? 'Message deleted'
-                  : m.msgType === 'audio'
-                    ? 'Voice message'
-                    : m.msgType === 'video'
-                      ? m.body || 'Sent a video'
-                      : m.msgType === 'file'
-                        ? m.mediaName || m.body || 'Sent a document'
-                        : m.msgType === 'image' || (m.imageUrl && !m.body)
-                          ? m.body || 'Sent a photo'
-                          : m.body || 'New message';
                 const senderLabel = m.senderName || 'Member';
+                const rawType = String(m.msgType || '').toLowerCase();
+                const actionPhrase = m.deletedForEveryone
+                  ? 'deleted a message'
+                  : rawType === 'audio' || rawType === 'voice'
+                    ? 'sent a voice message'
+                    : rawType === 'image' || rawType === 'photo' || (m.imageUrl && !m.body)
+                      ? 'sent a photo'
+                      : rawType === 'video'
+                        ? 'sent a video'
+                        : rawType === 'file'
+                          ? 'sent a file'
+                          : 'sent a message';
                 const fallbackPreview =
                   effectiveMode === 'hide_completely'
                     ? 'You have a new notification'
@@ -2585,9 +2749,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
                       ? 'New message received'
                       : effectiveMode === 'sender_only'
                         ? `${senderLabel} sent a message`
-                        : msg.isMentioned
-                          ? `${senderLabel} mentioned you: ${rawPreview}`
-                          : `${senderLabel}: ${rawPreview}`;
+                        : `${senderLabel} ${actionPhrase}`;
                 const previewText =
                   typeof msg.notificationBody === 'string' && msg.notificationBody.trim()
                     ? msg.notificationBody
@@ -2738,17 +2900,14 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
                     qrToken: '',
                     lastSeenAt: m.createdAt || Date.now(),
                   };
+                const rawDmType = String(m.msgType || '').toLowerCase();
                 const rawPreviewText = m.deletedForEveryone
-                  ? 'Message deleted'
-                  : m.msgType === 'audio'
-                    ? 'Voice message'
-                    : m.msgType === 'video'
-                      ? m.body || 'Sent a video'
-                      : m.msgType === 'file'
-                        ? m.mediaName || m.body || 'Sent a document'
-                        : m.msgType === 'image' || (m.imageUrl && !m.body)
-                          ? m.body || 'Sent a photo'
-                          : m.body || 'New message';
+                  ? 'deleted a message'
+                  : rawDmType === 'audio' || rawDmType === 'voice'
+                    ? 'sent a voice message'
+                    : rawDmType === 'image' || rawDmType === 'photo' || (m.imageUrl && !m.body)
+                      ? 'sent a photo'
+                      : 'sent you a message';
                 const fallbackPreview = suppressPreview
                   ? isHiddenRecipient
                     ? 'New hidden message'
@@ -2935,6 +3094,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
             return;
           }
           const shouldAutoAccept = pendingAcceptCallIdRef.current === callId;
+          applyDefaultCallAudioRoute(callType, shouldAutoAccept);
           const isHiddenInNativeApk =
             hasNativeAndroidBridge() &&
             (document.visibilityState === 'hidden' || document.hidden);
@@ -3115,7 +3275,12 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
 
     const pingInterval = window.setInterval(() => {
       if (wsRef.current?.readyState === WebSocket.OPEN) {
-        wsRef.current.send(JSON.stringify({ type: 'ping' }));
+        wsRef.current.send(
+          JSON.stringify({
+            type: 'ping',
+            active: typeof document === 'undefined' || document.visibilityState !== 'hidden',
+          })
+        );
       }
     }, 15000);
 
@@ -3132,7 +3297,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [user, refreshAllData, refreshSecurityOverview, refreshFamilyOverview, cleanupCallMedia, createPeerConnection, activateMediaRelay, scheduleRelayFallback, markCallIdHandled, stopAllRinging]);
+  }, [user, refreshAllData, refreshSecurityOverview, refreshFamilyOverview, cleanupCallMedia, createPeerConnection, activateMediaRelay, scheduleRelayFallback, markCallIdHandled, stopAllRinging, applyDefaultCallAudioRoute, syncNativeFcmDeviceToken]);
 
   const startOutgoingCall = async (peer: PublicUser, callType: 'audio' | 'video') => {
     if (callSessionRef.current) return;
@@ -3149,6 +3314,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     }
 
     cancelledPendingOutgoingRef.current = false;
+    applyDefaultCallAudioRoute(callType, true);
     const sessionDraft: ActiveCallSession = {
       callId: 'pending',
       direction: 'outgoing',
@@ -4886,6 +5052,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         storyGroups={scopedStoryGroups}
         lastStoryReaction={lastStoryReaction}
         onStoryViewed={(storyId) => {
+          locallyViewedStoryIdsRef.current.add(storyId);
           setStoryGroups((prev) =>
             prev.map((grp) => {
               if (!grp.stories.some((st) => st.id === storyId)) return grp;
@@ -5241,14 +5408,13 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         onToggleCamera={toggleCamera}
         onFlipCamera={flipCamera}
         onToggleSpeaker={() => {
-          setSpeakerOn((prev) => {
-            const next = !prev;
-            setNativeSpeakerphone(next);
-            if (!hasNativeAndroidBridge()) {
-              relayRef.current?.setOutputGain(next ? 1 : 0.45);
-            }
-            return next;
-          });
+          const next = !speakerOnRef.current;
+          speakerOnRef.current = next;
+          setSpeakerOn(next);
+          setNativeSpeakerphone(next);
+          if (!hasNativeAndroidBridge()) {
+            relayRef.current?.setOutputGain(next ? 1 : 0.45);
+          }
         }}
       />
     </div>

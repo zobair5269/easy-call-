@@ -436,20 +436,28 @@ export const StoryViewerModal: React.FC<StoryViewerModalProps> = ({
     }
   }, [itemIdx, seqIdx, sequences]);
 
+  const onStoryViewedRef = useRef(onStoryViewed);
+  onStoryViewedRef.current = onStoryViewed;
+  const onRefreshStoriesRef = useRef(onRefreshStories);
+  onRefreshStoriesRef.current = onRefreshStories;
+
   // Mark viewed on backend and update local story group badge immediately
   useEffect(() => {
     if (!target || !currentSeq || !currentStory || currentSeq.isSelf) return;
     if (currentStory.viewedByMe || viewedIdsRef.current.has(currentStory.id)) return;
-    viewedIdsRef.current.add(currentStory.id);
-    onStoryViewed?.(currentStory.id);
-    apiFetch(`/api/stories/${encodeURIComponent(currentStory.id)}/view`, {
+    const storyId = currentStory.id;
+    viewedIdsRef.current.add(storyId);
+    onStoryViewedRef.current?.(storyId);
+    apiFetch(`/api/stories/${encodeURIComponent(storyId)}/view`, {
       method: 'POST',
     })
-      .then(() => onRefreshStories())
+      .then(() => {
+        void onRefreshStoriesRef.current?.();
+      })
       .catch(() => {
-        viewedIdsRef.current.delete(currentStory.id);
+        viewedIdsRef.current.delete(storyId);
       });
-  }, [target, currentSeq, currentStory, onStoryViewed, onRefreshStories]);
+  }, [target, currentSeq?.isSelf, currentStory?.id, currentStory?.viewedByMe]);
 
   // Auto-advance for text and image stories (paused while drawers, menus, or deletion are active)
   useEffect(() => {

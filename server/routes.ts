@@ -65,12 +65,14 @@ import {
   endCallById,
   isUserOnline,
   notifyCallerRinging,
+  recordUserActivity,
   registerBackgroundStream,
   rejectIncomingCallById,
   sendToUser,
   terminateCallsBetweenUsers,
   unregisterBackgroundStream,
 } from './ws.ts';
+import { dispatchFcmMessageNotification, getFcmStatus } from './fcm.ts';
 import {
   PRIVACY_CATEGORIES,
   applyPrivacyToPublicUser,
@@ -275,7 +277,13 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
 
   const user = resolved.user;
   const activeToken = resolved.refreshedToken || token;
-  db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(now, user.id);
+  const isPassiveBgPoll =
+    req.path === '/events/stream' ||
+    req.path === '/calls/active-incoming' ||
+    req.headers['x-easycall-background'] === '1';
+  if (!isPassiveBgPoll) {
+    recordUserActivity(user.id, now);
+  }
   if (resolved.refreshedToken) {
     res.setHeader('X-EasyCall-Refreshed-Token', resolved.refreshedToken);
   }
@@ -688,7 +696,7 @@ export function createApiRouter(): Router {
   const router = express.Router();
 
   router.get('/health', (_req, res) => {
-    res.json({ ok: true, service: 'easy-call', ts: Date.now() });
+    res.json({ ok: true, service: 'easy-call', ts: Date.now(), fcm: getFcmStatus() });
   });
 
   const readOtaManifest = (): {
@@ -3345,8 +3353,10 @@ export function createApiRouter(): Router {
     }
 
     let msgType: 'text' | 'image' | 'video' | 'audio' | 'file' = 'text';
-    const reqType = typeof req.body?.msgType === 'string' ? req.body.msgType : '';
-    if (reqType === 'image' || reqType === 'video' || reqType === 'audio' || reqType === 'file') {
+    const reqType = typeof req.body?.msgType === 'string' ? req.body.msgType.trim().toLowerCase() : '';
+    if (reqType === 'voice' || reqType === 'audio') {
+      msgType = 'audio';
+    } else if (reqType === 'image' || reqType === 'video' || reqType === 'file') {
       msgType = reqType;
     } else if (resolvedUpload) {
       if (resolvedUpload.purpose === 'chat_video') msgType = 'video';
@@ -3511,6 +3521,21 @@ export function createApiRouter(): Router {
         },
         createdAt: now,
         emitRealtimeEvent: true,
+      });
+      dispatchFcmMessageNotification({
+        recipientUserId: friendId,
+        messageId: id,
+        senderName: preview.hideSender ? 'Hidden Chat' : rawSenderName,
+        notificationTitle: preview.title,
+        notificationBody: preview.body,
+        notificationCategory: notifCategory,
+        msgType,
+        soundPreset: recipientNotifSettings.messageSound || 'default',
+        vibrate: recipientNotifSettings.messageVibration,
+        suppressPreview: preview.suppressPreview,
+        dedupKey,
+        openTargetType: isHiddenChat ? 'hidden_chats' : 'chat',
+        openTargetId: isHiddenChat ? null : user.id,
       });
     }
 
@@ -5335,8 +5360,10 @@ export function createApiRouter(): Router {
     }
 
     let msgType: 'text' | 'image' | 'video' | 'audio' | 'file' = 'text';
-    const reqType = typeof req.body?.msgType === 'string' ? req.body.msgType : '';
-    if (reqType === 'image' || reqType === 'video' || reqType === 'audio' || reqType === 'file') {
+    const reqType = typeof req.body?.msgType === 'string' ? req.body.msgType.trim().toLowerCase() : '';
+    if (reqType === 'voice' || reqType === 'audio') {
+      msgType = 'audio';
+    } else if (reqType === 'image' || reqType === 'video' || reqType === 'file') {
       msgType = reqType;
     } else if (resolvedUpload) {
       if (resolvedUpload.purpose === 'chat_video') msgType = 'video';
@@ -5540,6 +5567,21 @@ export function createApiRouter(): Router {
             suppressPreview: preview.suppressPreview,
             previewMode: mNotifSettings.messagePreviewMode,
           },
+        });
+        dispatchFcmMessageNotification({
+          recipientUserId: m.user_id,
+          messageId: id,
+          senderName: preview.hideSender ? 'Easy Call' : senderName,
+          notificationTitle: preview.title,
+          notificationBody: preview.body,
+          notificationCategory: 'groups',
+          msgType,
+          soundPreset: mNotifSettings.groupSound || 'default',
+          vibrate: mNotifSettings.groupVibration,
+          suppressPreview: preview.suppressPreview,
+          dedupKey,
+          openTargetType: 'group',
+          openTargetId: groupId,
         });
       }
     }
@@ -6694,6 +6736,13 @@ export function createApiRouter(): Router {
         sendToUser(user.id, { type: 'notifications:refresh' });
       }
     }
+
+    // Sync viewed state to all of the viewer's own sessions so badges clear immediately everywhere
+    sendToUser(user.id, {
+      type: 'story:viewer_seen',
+      storyId: story.id,
+      authorId: story.author_id,
+    });
 
     res.json({ ok: true, storyId: story.id, viewCount, isNewView });
   });

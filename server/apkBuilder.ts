@@ -488,7 +488,9 @@ public class EasyCallService extends Service {
     public static final String ACTION_STOP_RING = "app.easycall.action.STOP_RING";
     public static final String ACTION_DECLINE_CALL = "app.easycall.action.DECLINE_CALL";
     public static final String ACTION_WATCHDOG_PING = "app.easycall.action.WATCHDOG_PING";
+    public static final String ACTION_PUSH_DATA = "app.easycall.action.PUSH_DATA";
     public static final String EXTRA_CALL_ID = "call_id";
+    public static final String EXTRA_PUSH_JSON = "push_json";
 
     private static final String CHANNEL_BG = "easycall_bg_sync";
     private static final String CHANNEL_MSG = "easycall_messages_v2";
@@ -595,6 +597,16 @@ public class EasyCallService extends Service {
             EasyCallConnectionService.endTelecomCall(callId);
             if (callId != null && !callId.isEmpty()) {
                 declineCallAsync(callId);
+            }
+        } else if (ACTION_PUSH_DATA.equals(action) && intent != null) {
+            String pushJson = intent.getStringExtra(EXTRA_PUSH_JSON);
+            if (pushJson != null && !pushJson.trim().isEmpty()) {
+                handleSseEvent(pushJson);
+            }
+        } else if (ACTION_PUSH_DATA.equals(action) && intent != null) {
+            String pushJson = intent.getStringExtra(EXTRA_PUSH_JSON);
+            if (pushJson != null && !pushJson.trim().isEmpty()) {
+                handleSseEvent(pushJson);
             }
         }
 
@@ -1097,11 +1109,22 @@ public class EasyCallService extends Service {
 
     private void handleIncomingCallPayload(JSONObject obj) {
         String callId = obj.optString("callId", "");
+        long expiresAt = obj.optLong("expiresAt", 0L);
+        if (expiresAt <= 0L && obj.has("expiresAt")) {
+            try {
+                expiresAt = Long.parseLong(obj.optString("expiresAt", "0"));
+            } catch (Throwable ignored) {
+            }
+        }
+        if (expiresAt > 0L && System.currentTimeMillis() > expiresAt) {
+            markCallHandled(callId);
+            return;
+        }
         String callType = obj.optString("callType", "audio");
         String callPrivacy = obj.optString("callNotificationPrivacy", "full");
         JSONObject caller = obj.optJSONObject("caller");
-        String callerName = caller != null ? caller.optString("displayName", "") : "";
-        String callerPhone = caller != null ? caller.optString("phoneE164", "") : "";
+        String callerName = caller != null ? caller.optString("displayName", "") : obj.optString("callerName", "");
+        String callerPhone = caller != null ? caller.optString("phoneE164", "") : obj.optString("callerPhone", "");
         if ("hide_caller".equals(callPrivacy)) {
             callerName = "Incoming Call";
             callerPhone = "";
@@ -1169,15 +1192,13 @@ public class EasyCallService extends Service {
                     String body = obj.optString("notificationBody", "");
                     if (body.isEmpty()) {
                         JSONObject msg = obj.optJSONObject("message");
-                        body = msg != null ? msg.optString("body", "") : "";
-                        String msgType = msg != null ? msg.optString("msgType", "text") : "text";
-                        if (body.isEmpty()) {
-                            if ("audio".equals(msgType)) body = "Voice message";
-                            else if ("image".equals(msgType)) body = "Sent a photo";
-                            else if ("video".equals(msgType)) body = "Sent a video";
-                            else if ("file".equals(msgType)) body = "Sent a file";
-                            else body = "New message";
-                        }
+                        String msgType = msg != null ? msg.optString("msgType", obj.optString("msgType", "text")) : obj.optString("msgType", "text");
+                        String senderLabel = obj.optString("senderName", "");
+                        if ("audio".equals(msgType) || "voice".equals(msgType)) body = isGroup && !senderLabel.isEmpty() ? senderLabel + " sent a voice message" : "sent a voice message";
+                        else if ("image".equals(msgType) || "photo".equals(msgType)) body = isGroup && !senderLabel.isEmpty() ? senderLabel + " sent a photo" : "sent a photo";
+                        else if ("video".equals(msgType)) body = isGroup && !senderLabel.isEmpty() ? senderLabel + " sent a video" : "sent a video";
+                        else if ("file".equals(msgType)) body = isGroup && !senderLabel.isEmpty() ? senderLabel + " sent a file" : "sent a file";
+                        else body = isGroup && !senderLabel.isEmpty() ? senderLabel + " sent a message" : "sent you a message";
                     }
                     boolean suppressPreview = obj.optBoolean("suppressPreview", false);
                     String targetType = obj.optString("openTargetType", isGroup ? "group" : "chat");
@@ -2500,10 +2521,14 @@ import android.content.pm.PackageManager;
 import android.content.res.AssetManager;
 import android.database.Cursor;
 import android.graphics.Color;
+import android.media.AudioDeviceCallback;
+import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.ContactsContract;
 import android.view.View;
 import android.view.WindowInsets;
@@ -2534,12 +2559,18 @@ public class MainActivity extends Activity {
     private static final String SERVER_HOST = "${escapeJavaString(serverHost)}";
     private static final int PERMISSION_REQUEST_CODE = 1001;
     private static final int FILE_CHOOSER_CODE = 1002;
+    private static final int CALL_PERM_ONBOARDING_CODE = 1003;
 
     private static volatile String pendingAutoAcceptCallId = "";
     private static volatile String pendingNotificationTargetJson = "";
 
     private WebView webView;
     private ValueCallback<Uri[]> filePathCallback;
+    private volatile boolean inCallAudioActive = false;
+    private volatile boolean callSpeakerDesired = false;
+    private volatile boolean callUserSpeakerOverride = false;
+    private volatile boolean openFsiSettingsAfterNotifPrompt = false;
+    private AudioDeviceCallback audioDeviceCallback = null;
 
     @SuppressWarnings("deprecation")
     @SuppressLint("SetJavaScriptEnabled")
@@ -2739,6 +2770,8 @@ public class MainActivity extends Activity {
             } catch (Throwable ignored) {
             }
 
+            registerAudioDeviceWatcher();
+            registerAudioDeviceWatcher();
             requestRuntimePermissions();
             webView.loadUrl(APP_ORIGIN);
         } catch (Throwable fatal) {
@@ -2749,6 +2782,18 @@ public class MainActivity extends Activity {
             tv.setBackgroundColor(Color.WHITE);
             setContentView(tv);
         }
+    }
+
+    @Override
+    protected void onDestroy() {
+        unregisterAudioDeviceWatcher();
+        super.onDestroy();
+    }
+
+    @Override
+    protected void onDestroy() {
+        unregisterAudioDeviceWatcher();
+        super.onDestroy();
     }
 
     @Override
@@ -3140,6 +3185,55 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public String getFcmToken() {
+            try {
+                SharedPreferences prefs = getSharedPreferences(EasyCallService.PREFS_NAME, MODE_PRIVATE);
+                String tok = prefs.getString("fcmToken", "");
+                return tok != null ? tok.trim() : "";
+            } catch (Throwable ignored) {
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public void requestIncomingCallPermissions() {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        List<String> runtimeNeeded = new ArrayList<>();
+                        if (Build.VERSION.SDK_INT >= 33) {
+                            if (checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+                                runtimeNeeded.add("android.permission.POST_NOTIFICATIONS");
+                            }
+                        }
+                        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                            runtimeNeeded.add(Manifest.permission.RECORD_AUDIO);
+                        }
+                        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                            runtimeNeeded.add(Manifest.permission.CAMERA);
+                        }
+                        if (Build.VERSION.SDK_INT >= 31) {
+                            if (checkSelfPermission("android.permission.BLUETOOTH_CONNECT") != PackageManager.PERMISSION_GRANTED) {
+                                runtimeNeeded.add("android.permission.BLUETOOTH_CONNECT");
+                            }
+                        }
+
+                        if (!runtimeNeeded.isEmpty()) {
+                            openFsiSettingsAfterNotifPrompt = true;
+                            requestPermissions(runtimeNeeded.toArray(new String[0]), CALL_PERM_ONBOARDING_CODE);
+                            return;
+                        }
+
+                        openMissingNotificationOrFsiSettings();
+                    } catch (Throwable ignored) {
+                        openCallDisplayPermissions();
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
         public void setRingtone(final String ringtoneId) {
             try {
                 SharedPreferences prefs = getSharedPreferences(EasyCallService.PREFS_NAME, MODE_PRIVATE);
@@ -3150,51 +3244,36 @@ public class MainActivity extends Activity {
             }
         }
 
-        @SuppressWarnings("deprecation")
         @JavascriptInterface
         public void setCallAudioMode(final boolean inCall, final boolean speakerOn) {
             runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
-                    try {
-                        AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
-                        if (am != null) {
-                            if (inCall) {
-                                am.requestAudioFocus(null, AudioManager.STREAM_VOICE_CALL, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT);
-                                am.setMode(AudioManager.MODE_IN_COMMUNICATION);
-                                am.setSpeakerphoneOn(speakerOn);
-                            } else {
-                                am.setSpeakerphoneOn(false);
-                                am.setMode(AudioManager.MODE_NORMAL);
-                                am.abandonAudioFocus(null);
-                            }
-                        }
-                        if (inCall) {
-                            EasyCallConnectionService.setTelecomCallActive(null);
-                            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                        } else {
-                            EasyCallConnectionService.endTelecomCall(null);
-                            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                        }
-                    } catch (Throwable ignored) {
+                    inCallAudioActive = inCall;
+                    callSpeakerDesired = speakerOn;
+                    if (!inCall) {
+                        callUserSpeakerOverride = false;
+                    }
+                    applyCallAudioRouting(false);
+                    if (inCall) {
+                        EasyCallConnectionService.setTelecomCallActive(null);
+                        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    } else {
+                        EasyCallConnectionService.endTelecomCall(null);
+                        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                     }
                 }
             });
         }
 
-        @SuppressWarnings("deprecation")
         @JavascriptInterface
         public void setSpeakerphone(final boolean speakerOn) {
             runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
-                    try {
-                        AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
-                        if (am != null) {
-                            am.setSpeakerphoneOn(speakerOn);
-                        }
-                    } catch (Throwable ignored) {
-                    }
+                    callSpeakerDesired = speakerOn;
+                    callUserSpeakerOverride = true;
+                    applyCallAudioRouting(true);
                 }
             });
         }
@@ -3374,10 +3453,277 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void openMissingNotificationOrFsiSettings() {
+        try {
+            android.app.NotificationManager nm = (android.app.NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (Build.VERSION.SDK_INT >= 24 && nm != null && !nm.areNotificationsEnabled()) {
+                Intent i = new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                i.putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName());
+                startActivity(i);
+                return;
+            }
+            if (Build.VERSION.SDK_INT >= 34 && nm != null) {
+                boolean canFs = true;
+                try {
+                    Object res = android.app.NotificationManager.class.getMethod("canUseFullScreenIntent").invoke(nm);
+                    canFs = Boolean.TRUE.equals(res);
+                } catch (Throwable ignored) {
+                }
+                if (!canFs) {
+                    Intent i = new Intent("android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT", Uri.parse("package:" + getPackageName()));
+                    startActivity(i);
+                    return;
+                }
+            }
+            if (webView != null) {
+                webView.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('easycall:permissions-updated'))",
+                    null
+                );
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void registerAudioDeviceWatcher() {
+        if (Build.VERSION.SDK_INT < 23 || audioDeviceCallback != null) return;
+        try {
+            final AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+            audioDeviceCallback = new AudioDeviceCallback() {
+                @Override
+                public void onAudioDevicesAdded(AudioDeviceInfo[] addedDevices) {
+                    if (inCallAudioActive) {
+                        new Handler(Looper.getMainLooper()).post(new Runnable() {
+                            @Override
+                            public void run() {
+                                applyCallAudioRouting(false);
+                            }
+                        });
+                    }
+                }
+
+                @Override
+                public void onAudioDevicesRemoved(AudioDeviceInfo[] removedDevices) {
+                    if (inCallAudioActive) {
+                        new Handler(Looper.getMainLooper()).post(new Runnable() {
+                            @Override
+                            public void run() {
+                                applyCallAudioRouting(false);
+                            }
+                        });
+                    }
+                }
+            };
+            am.registerAudioDeviceCallback(audioDeviceCallback, new Handler(Looper.getMainLooper()));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void unregisterAudioDeviceWatcher() {
+        if (Build.VERSION.SDK_INT < 23 || audioDeviceCallback == null) return;
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) {
+                am.unregisterAudioDeviceCallback(audioDeviceCallback);
+            }
+        } catch (Throwable ignored) {
+        }
+        audioDeviceCallback = null;
+    }
+
+    private void notifyWebAudioRoute(final boolean speakerActive, final String routeName) {
+        if (webView == null) return;
+        try {
+            final String safeRoute = routeName != null ? routeName : "earpiece";
+            webView.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (webView == null) return;
+                    webView.evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('easycall:audio-route', { detail: { speakerOn: "
+                            + (speakerActive ? "true" : "false")
+                            + ", route: '" + safeRoute + "' } }))",
+                        null
+                    );
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applyCallAudioRouting(boolean explicitUserToggle) {
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+
+            if (!inCallAudioActive) {
+                if (Build.VERSION.SDK_INT >= 31) {
+                    try {
+                        AudioManager.class.getMethod("clearCommunicationDevice").invoke(am);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                try {
+                    am.stopBluetoothSco();
+                    am.setBluetoothScoOn(false);
+                } catch (Throwable ignored) {
+                }
+                am.setSpeakerphoneOn(false);
+                am.setMode(AudioManager.MODE_NORMAL);
+                am.abandonAudioFocus(null);
+                notifyWebAudioRoute(false, "earpiece");
+                return;
+            }
+
+            am.requestAudioFocus(null, AudioManager.STREAM_VOICE_CALL, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT);
+            am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+
+            if (Build.VERSION.SDK_INT >= 31) {
+                try {
+                    @SuppressWarnings("unchecked")
+                    List<AudioDeviceInfo> devices = (List<AudioDeviceInfo>) AudioManager.class
+                        .getMethod("getAvailableCommunicationDevices")
+                        .invoke(am);
+                    if (devices != null && !devices.isEmpty()) {
+                        AudioDeviceInfo speakerDev = null;
+                        AudioDeviceInfo btDev = null;
+                        AudioDeviceInfo wiredDev = null;
+                        AudioDeviceInfo earpieceDev = null;
+                        for (AudioDeviceInfo dev : devices) {
+                            if (dev == null) continue;
+                            int dtype = dev.getType();
+                            if (dtype == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER && speakerDev == null) {
+                                speakerDev = dev;
+                            } else if ((dtype == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || dtype == 26 /* TYPE_BLE_HEADSET */) && btDev == null) {
+                                btDev = dev;
+                            } else if ((dtype == AudioDeviceInfo.TYPE_WIRED_HEADSET || dtype == AudioDeviceInfo.TYPE_WIRED_HEADPHONES || dtype == AudioDeviceInfo.TYPE_USB_HEADSET) && wiredDev == null) {
+                                wiredDev = dev;
+                            } else if (dtype == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE && earpieceDev == null) {
+                                earpieceDev = dev;
+                            }
+                        }
+
+                        AudioDeviceInfo chosen = null;
+                        String chosenRoute = "earpiece";
+                        boolean actualSpeaker = false;
+
+                        if (explicitUserToggle) {
+                            if (callSpeakerDesired && speakerDev != null) {
+                                chosen = speakerDev;
+                                chosenRoute = "speaker";
+                                actualSpeaker = true;
+                            } else if (btDev != null) {
+                                chosen = btDev;
+                                chosenRoute = "bluetooth";
+                            } else if (wiredDev != null) {
+                                chosen = wiredDev;
+                                chosenRoute = "wired";
+                            } else if (earpieceDev != null) {
+                                chosen = earpieceDev;
+                                chosenRoute = "earpiece";
+                            }
+                        } else if (!callUserSpeakerOverride && (btDev != null || wiredDev != null)) {
+                            if (btDev != null) {
+                                chosen = btDev;
+                                chosenRoute = "bluetooth";
+                            } else {
+                                chosen = wiredDev;
+                                chosenRoute = "wired";
+                            }
+                            callSpeakerDesired = false;
+                        } else if (callSpeakerDesired && speakerDev != null) {
+                            chosen = speakerDev;
+                            chosenRoute = "speaker";
+                            actualSpeaker = true;
+                        } else if (btDev != null) {
+                            chosen = btDev;
+                            chosenRoute = "bluetooth";
+                        } else if (wiredDev != null) {
+                            chosen = wiredDev;
+                            chosenRoute = "wired";
+                        } else if (earpieceDev != null) {
+                            chosen = earpieceDev;
+                            chosenRoute = "earpiece";
+                        }
+
+                        if (chosen != null) {
+                            AudioManager.class
+                                .getMethod("setCommunicationDevice", AudioDeviceInfo.class)
+                                .invoke(am, chosen);
+                            am.setSpeakerphoneOn(actualSpeaker);
+                            notifyWebAudioRoute(actualSpeaker, chosenRoute);
+                            return;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+
+            boolean hasWired = false;
+            boolean hasBt = false;
+            try {
+                AudioDeviceInfo[] outs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+                if (outs != null) {
+                    for (AudioDeviceInfo dev : outs) {
+                        if (dev == null) continue;
+                        int dtype = dev.getType();
+                        if (dtype == AudioDeviceInfo.TYPE_WIRED_HEADSET || dtype == AudioDeviceInfo.TYPE_WIRED_HEADPHONES || dtype == AudioDeviceInfo.TYPE_USB_HEADSET) {
+                            hasWired = true;
+                        } else if (dtype == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || dtype == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) {
+                            hasBt = true;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+
+            if (!explicitUserToggle && !callUserSpeakerOverride && (hasBt || hasWired)) {
+                callSpeakerDesired = false;
+            }
+
+            boolean useSpeaker = callSpeakerDesired;
+            if (useSpeaker) {
+                try {
+                    am.stopBluetoothSco();
+                    am.setBluetoothScoOn(false);
+                } catch (Throwable ignored) {
+                }
+                am.setSpeakerphoneOn(true);
+                notifyWebAudioRoute(true, "speaker");
+            } else if (hasBt) {
+                am.setSpeakerphoneOn(false);
+                try {
+                    am.startBluetoothSco();
+                    am.setBluetoothScoOn(true);
+                } catch (Throwable ignored) {
+                }
+                notifyWebAudioRoute(false, "bluetooth");
+            } else {
+                try {
+                    am.stopBluetoothSco();
+                    am.setBluetoothScoOn(false);
+                } catch (Throwable ignored) {
+                }
+                am.setSpeakerphoneOn(false);
+                notifyWebAudioRoute(false, hasWired ? "wired" : "earpiece");
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == PERMISSION_REQUEST_CODE && webView != null) {
+        if (requestCode == CALL_PERM_ONBOARDING_CODE) {
+            boolean shouldOpenFsi = openFsiSettingsAfterNotifPrompt;
+            openFsiSettingsAfterNotifPrompt = false;
+            if (shouldOpenFsi) {
+                openMissingNotificationOrFsiSettings();
+            }
+        }
+        if ((requestCode == PERMISSION_REQUEST_CODE || requestCode == CALL_PERM_ONBOARDING_CODE) && webView != null) {
             try {
                 webView.evaluateJavascript(
                     "window.dispatchEvent(new CustomEvent('easycall:permissions-updated'))",

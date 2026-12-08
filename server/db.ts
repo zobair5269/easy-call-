@@ -932,6 +932,10 @@ try {
     db.exec('ALTER TABLE users ADD COLUMN phone_verified_at INTEGER NOT NULL DEFAULT 0');
     db.exec('UPDATE users SET phone_verified_at = created_at WHERE phone_verified_at = 0');
   }
+  if (!uNames.has('last_active_at')) {
+    db.exec('ALTER TABLE users ADD COLUMN last_active_at INTEGER NOT NULL DEFAULT 0');
+    db.exec('UPDATE users SET last_active_at = last_seen_at WHERE last_active_at = 0');
+  }
   db.exec(
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users(lower(username)) WHERE username IS NOT NULL AND username != ''"
   );
@@ -1014,6 +1018,7 @@ export interface UserRow {
   recovery_pin_hash: string | null;
   created_at: number;
   last_seen_at: number;
+  last_active_at?: number;
 }
 
 export function normalizePair(id1: string, id2: string): [string, string] {

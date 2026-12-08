@@ -416,6 +416,26 @@ export function buildSafeMessageNotificationPreview(params: {
   suppressPreview: boolean;
   hideSender: boolean;
 } {
+  const normalizedType = (() => {
+    const raw = (params.msgType || 'text').trim().toLowerCase();
+    if (raw === 'voice' || raw === 'audio') return 'voice';
+    if (raw === 'image' || raw === 'photo') return 'image';
+    if (raw === 'video') return 'video';
+    if (raw === 'file') return 'file';
+    return 'text';
+  })();
+
+  const actionPhrase =
+    normalizedType === 'voice'
+      ? 'sent a voice message'
+      : normalizedType === 'image'
+        ? 'sent a photo'
+        : normalizedType === 'video'
+          ? 'sent a video'
+          : normalizedType === 'file'
+            ? 'sent a file'
+            : 'sent you a message';
+
   const sender = (params.senderName || 'Contact').trim();
   const groupName = (params.groupName || '').trim();
   const isGroup = Boolean(groupName);
@@ -440,15 +460,13 @@ export function buildSafeMessageNotificationPreview(params: {
     Boolean(params.isHiddenChat);
 
   if (hideContent) {
-    let maskedBody = 'New message';
+    let maskedBody = 'New message received';
     if (params.previewMode === 'sender_only' || Boolean(params.chatHidePreviews)) {
-      maskedBody = isGroup
-        ? `${sender} sent a message`
-        : params.msgType === 'audio'
-          ? 'Sent a voice message'
-          : 'Sent a message';
-    } else if (params.msgType === 'audio') {
+      maskedBody = isGroup ? `${sender} ${actionPhrase}` : actionPhrase;
+    } else if (normalizedType === 'voice') {
       maskedBody = isGroup ? `${sender} sent a voice message` : 'New voice message';
+    } else if (normalizedType === 'image') {
+      maskedBody = isGroup ? `${sender} sent a photo` : 'New photo';
     }
     return {
       title: headerTitle,
@@ -460,36 +478,7 @@ export function buildSafeMessageNotificationPreview(params: {
     };
   }
 
-  let contentSnippet = (params.body || '').trim();
-  if (params.msgType === 'audio') {
-    const dur =
-      params.mediaDurationSec && params.mediaDurationSec > 0
-        ? ` (${Math.round(params.mediaDurationSec)}s)`
-        : '';
-    contentSnippet = `Voice message${dur}`;
-  } else if (params.msgType === 'image') {
-    contentSnippet = contentSnippet ? `Photo: ${contentSnippet}` : 'Sent a photo';
-  } else if (params.msgType === 'video') {
-    contentSnippet = contentSnippet ? `Video: ${contentSnippet}` : 'Sent a video';
-  } else if (params.msgType === 'file') {
-    const fname = (params.mediaName || '').trim();
-    contentSnippet = fname ? `Document: ${fname}` : contentSnippet || 'Sent a document';
-  } else if (!contentSnippet) {
-    contentSnippet = 'New message';
-  }
-
-  let finalBody = contentSnippet;
-  if (isGroup) {
-    if (params.isMention) {
-      finalBody = `${sender} mentioned you: ${contentSnippet}`;
-    } else if (params.isReply) {
-      finalBody = `${sender} replied: ${contentSnippet}`;
-    } else {
-      finalBody = `${sender}: ${contentSnippet}`;
-    }
-  } else if (params.isReply) {
-    finalBody = `Replied: ${contentSnippet}`;
-  }
+  const finalBody = isGroup ? `${sender} ${actionPhrase}` : actionPhrase;
 
   return {
     title: headerTitle.slice(0, 120),

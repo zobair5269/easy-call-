@@ -343,7 +343,7 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
                       src={peer.avatarUrl}
                       name={peer.displayName || peer.phoneE164 || 'User'}
                       size="md"
-                      verifiedCheck={peer.showOnlineStatus !== false && peer.online === true}
+                      online={peer.showOnlineStatus !== false ? Boolean(peer.online) : undefined}
                     />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-2">
@@ -438,7 +438,7 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
                       src={person.avatarUrl}
                       name={person.displayName || person.phoneE164 || 'User'}
                       size="md"
-                      verifiedCheck={person.showOnlineStatus !== false && person.online === true}
+                      online={person.showOnlineStatus !== false ? Boolean(person.online) : undefined}
                     />
                     <div className="min-w-0 flex-1">
                       <p className="text-[15px] font-semibold text-slate-900 dark:text-white truncate">
@@ -477,7 +477,7 @@ export const SearchResultsPanel: React.FC<SearchResultsPanelProps> = ({
                     src={person.avatarUrl}
                     name={person.displayName || person.phoneE164 || 'User'}
                     size="md"
-                    verifiedCheck={person.showOnlineStatus && person.online}
+                    online={person.showOnlineStatus !== false ? Boolean(person.online) : undefined}
                   />
                   <div className="min-w-0 flex-1">
                     <p className="text-[15px] font-semibold text-slate-900 dark:text-white truncate">

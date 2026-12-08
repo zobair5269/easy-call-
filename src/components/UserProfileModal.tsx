@@ -231,7 +231,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                   src={profile.avatarUrl}
                   name={profile.displayName || profile.phoneE164 || 'User'}
                   size="xl"
-                  verifiedCheck={isOnline}
+                  online={profile.showOnlineStatus !== false ? Boolean(profile.online) : undefined}
                 />
               </button>
               <h2
