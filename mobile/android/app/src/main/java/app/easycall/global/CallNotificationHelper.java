@@ -9,6 +9,10 @@ import android.app.Person;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.media.AudioAttributes;
 import android.media.Ringtone;
 import android.media.RingtoneManager;
@@ -20,6 +24,12 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
+import android.provider.Settings;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -42,6 +52,7 @@ public final class CallNotificationHelper {
     private static volatile Ringtone activeRingtone = null;
     private static volatile Vibrator activeVibrator = null;
     private static volatile String activeRingingCallId = null;
+    private static volatile View activeCallOverlayView = null;
     private static final Set<String> handledCallIds = Collections.synchronizedSet(new LinkedHashSet<String>());
     private static int msgSeq = 400;
 
@@ -137,13 +148,18 @@ public final class CallNotificationHelper {
         try {
             PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
             if (pm != null) {
-                PowerManager.WakeLock wl = pm.newWakeLock(
-                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK
-                        | PowerManager.ACQUIRE_CAUSES_WAKEUP
-                        | PowerManager.ON_AFTER_RELEASE,
-                    "easycall:fcm_call_wake"
-                );
-                wl.acquire(15000);
+                try {
+                    PowerManager.WakeLock wl = pm.newWakeLock(
+                        PowerManager.SCREEN_BRIGHT_WAKE_LOCK
+                            | PowerManager.ACQUIRE_CAUSES_WAKEUP
+                            | PowerManager.ON_AFTER_RELEASE,
+                        "easycall:fcm_call_wake"
+                    );
+                    wl.acquire(18000);
+                } catch (Throwable ignored) {
+                    PowerManager.WakeLock cpuWl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "easycall:fcm_cpu");
+                    cpuWl.acquire(18000);
+                }
             }
         } catch (Throwable ignored) {}
 
@@ -219,7 +235,206 @@ public final class CallNotificationHelper {
             }
         }
 
+        if (Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(appCtx)) {
+            showCallOverlayOnMainThread(appCtx, callId, callerName, callerPhone, isVideo, fullScreenIntent);
+        }
+
         launchFullScreenCallActivity(appCtx, fullScreenPi, fullScreenIntent);
+    }
+
+    private static void showCallOverlayOnMainThread(
+        final Context ctx,
+        final String callId,
+        final String callerName,
+        final String callerPhone,
+        final boolean isVideo,
+        final Intent fullScreenIntent
+    ) {
+        new Handler(Looper.getMainLooper()).post(() -> {
+            try {
+                if (!callId.equals(activeRingingCallId) || isCallHandled(callId)) return;
+                if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(ctx)) return;
+                final WindowManager wm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
+                if (wm == null) return;
+
+                dismissCallOverlayLocked(ctx);
+
+                float dp = ctx.getResources().getDisplayMetrics().density;
+                LinearLayout outer = new LinearLayout(ctx);
+                outer.setOrientation(LinearLayout.VERTICAL);
+                outer.setPadding((int) (12 * dp), (int) (36 * dp), (int) (12 * dp), (int) (8 * dp));
+
+                LinearLayout card = new LinearLayout(ctx);
+                card.setOrientation(LinearLayout.VERTICAL);
+                card.setPadding((int) (16 * dp), (int) (16 * dp), (int) (16 * dp), (int) (16 * dp));
+                GradientDrawable cardBg = new GradientDrawable();
+                cardBg.setColor(Color.parseColor("#0B1E24"));
+                cardBg.setCornerRadius(22 * dp);
+                cardBg.setStroke((int) (1.5f * dp), Color.parseColor("#2DD4BF"));
+                card.setBackground(cardBg);
+                if (Build.VERSION.SDK_INT >= 21) card.setElevation(14 * dp);
+
+                card.setOnClickListener(v -> {
+                    dismissCallOverlay(ctx);
+                    try { ctx.startActivity(fullScreenIntent); } catch (Throwable ignored) {}
+                });
+
+                LinearLayout topRow = new LinearLayout(ctx);
+                topRow.setOrientation(LinearLayout.HORIZONTAL);
+                topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+                TextView avatar = new TextView(ctx);
+                String initial = (callerName != null && !callerName.trim().isEmpty())
+                    ? callerName.trim().substring(0, 1).toUpperCase()
+                    : "?";
+                avatar.setText(initial);
+                avatar.setTextColor(Color.WHITE);
+                avatar.setTextSize(22f);
+                avatar.setTypeface(Typeface.DEFAULT_BOLD);
+                avatar.setGravity(Gravity.CENTER);
+                GradientDrawable avBg = new GradientDrawable();
+                avBg.setShape(GradientDrawable.OVAL);
+                avBg.setColor(Color.parseColor("#0F766E"));
+                avBg.setStroke((int) (2 * dp), Color.parseColor("#5EEAD4"));
+                avatar.setBackground(avBg);
+                int avSize = (int) (52 * dp);
+                LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(avSize, avSize);
+                avLp.rightMargin = (int) (14 * dp);
+                avatar.setLayoutParams(avLp);
+                topRow.addView(avatar);
+
+                LinearLayout infoCol = new LinearLayout(ctx);
+                infoCol.setOrientation(LinearLayout.VERTICAL);
+                infoCol.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+                TextView labelTv = new TextView(ctx);
+                labelTv.setText(isVideo ? "EASY CALL · INCOMING VIDEO CALL" : "EASY CALL · INCOMING AUDIO CALL");
+                labelTv.setTextColor(Color.parseColor("#5EEAD4"));
+                labelTv.setTextSize(11f);
+                labelTv.setTypeface(Typeface.DEFAULT_BOLD);
+                infoCol.addView(labelTv);
+
+                TextView nameTv = new TextView(ctx);
+                nameTv.setText(callerName != null ? callerName : "Incoming Call");
+                nameTv.setTextColor(Color.WHITE);
+                nameTv.setTextSize(19f);
+                nameTv.setTypeface(Typeface.DEFAULT_BOLD);
+                nameTv.setSingleLine(true);
+                infoCol.addView(nameTv);
+
+                if (callerPhone != null && !callerPhone.isEmpty() && !callerPhone.equals(callerName)) {
+                    TextView phoneTv = new TextView(ctx);
+                    phoneTv.setText(callerPhone);
+                    phoneTv.setTextColor(Color.parseColor("#94A3B8"));
+                    phoneTv.setTextSize(12f);
+                    phoneTv.setSingleLine(true);
+                    infoCol.addView(phoneTv);
+                }
+                topRow.addView(infoCol);
+                card.addView(topRow);
+
+                LinearLayout btnRow = new LinearLayout(ctx);
+                btnRow.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams btnRowLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                );
+                btnRowLp.topMargin = (int) (14 * dp);
+                btnRow.setLayoutParams(btnRowLp);
+
+                TextView declineBtn = new TextView(ctx);
+                declineBtn.setText("✕  Decline");
+                declineBtn.setTextColor(Color.WHITE);
+                declineBtn.setTextSize(14f);
+                declineBtn.setTypeface(Typeface.DEFAULT_BOLD);
+                declineBtn.setGravity(Gravity.CENTER);
+                declineBtn.setPadding(0, (int) (12 * dp), 0, (int) (12 * dp));
+                GradientDrawable decBg = new GradientDrawable();
+                decBg.setColor(Color.parseColor("#E11D48"));
+                decBg.setCornerRadius(14 * dp);
+                declineBtn.setBackground(decBg);
+                LinearLayout.LayoutParams decLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+                decLp.rightMargin = (int) (8 * dp);
+                declineBtn.setLayoutParams(decLp);
+                declineBtn.setOnClickListener(v -> {
+                    markCallHandled(callId);
+                    stopRinging(ctx);
+                    IncomingCallActivity.dismissIfCallMatches(callId);
+                    declineCallOnServer(ctx, callId);
+                });
+                btnRow.addView(declineBtn);
+
+                TextView answerBtn = new TextView(ctx);
+                answerBtn.setText("✓  Answer");
+                answerBtn.setTextColor(Color.WHITE);
+                answerBtn.setTextSize(14f);
+                answerBtn.setTypeface(Typeface.DEFAULT_BOLD);
+                answerBtn.setGravity(Gravity.CENTER);
+                answerBtn.setPadding(0, (int) (12 * dp), 0, (int) (12 * dp));
+                GradientDrawable ansBg = new GradientDrawable();
+                ansBg.setColor(Color.parseColor("#059669"));
+                ansBg.setCornerRadius(14 * dp);
+                answerBtn.setBackground(ansBg);
+                LinearLayout.LayoutParams ansLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+                ansLp.leftMargin = (int) (8 * dp);
+                answerBtn.setLayoutParams(ansLp);
+                answerBtn.setOnClickListener(v -> {
+                    markCallHandled(callId);
+                    stopRinging(ctx);
+                    IncomingCallActivity.dismissIfCallMatches(callId);
+                    Intent main = new Intent(ctx, MainActivity.class);
+                    main.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                    main.putExtra("incomingCallId", callId);
+                    main.putExtra("autoAcceptCallId", callId);
+                    int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
+                    PendingIntent pi = PendingIntent.getActivity(ctx, 24, main, piFlags);
+                    launchFullScreenCallActivity(ctx, pi, main);
+                });
+                btnRow.addView(answerBtn);
+
+                card.addView(btnRow);
+                outer.addView(card);
+
+                int overlayType = Build.VERSION.SDK_INT >= 26
+                    ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                    : WindowManager.LayoutParams.TYPE_PHONE;
+                int overlayFlags =
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                        | WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+                        | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                        | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
+
+                WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    overlayType,
+                    overlayFlags,
+                    PixelFormat.TRANSLUCENT
+                );
+                params.gravity = Gravity.TOP | Gravity.FILL_HORIZONTAL;
+
+                wm.addView(outer, params);
+                activeCallOverlayView = outer;
+            } catch (Throwable ignored) {}
+        });
+    }
+
+    private static void dismissCallOverlayLocked(Context ctx) {
+        final View view = activeCallOverlayView;
+        activeCallOverlayView = null;
+        if (view != null && ctx != null) {
+            try {
+                WindowManager wm = (WindowManager) ctx.getApplicationContext().getSystemService(Context.WINDOW_SERVICE);
+                if (wm != null) wm.removeViewImmediate(view);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    public static void dismissCallOverlay(final Context ctx) {
+        if (activeCallOverlayView == null || ctx == null) return;
+        new Handler(Looper.getMainLooper()).post(() -> dismissCallOverlayLocked(ctx));
     }
 
     private static void launchFullScreenCallActivity(Context ctx, PendingIntent pi, Intent fallbackIntent) {
@@ -329,6 +544,7 @@ public final class CallNotificationHelper {
                 activeVibrator = null;
             }
         }
+        dismissCallOverlay(ctx);
         try {
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null) nm.cancel(CALL_NOTIF_ID);

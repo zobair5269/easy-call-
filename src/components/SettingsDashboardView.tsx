@@ -54,6 +54,8 @@ import { buildE164, COUNTRIES, type CountryOption } from '../data/countries';
 import { loadLocalHistory } from '../lib/localHistory';
 import {
   getNativeCallDisplayStatus,
+  isOutdatedNativeApk,
+  openNativeCallDisplayPermission,
   openNativeCallDisplayPermissions,
   type NativeCallDisplayStatus,
 } from '../lib/nativeBridge';
@@ -693,6 +695,18 @@ export const SettingsDashboardView: React.FC<SettingsDashboardViewProps> = ({
         {/* NOTIFICATIONS SECTION */}
         {section === 'notifications' && (
           <div className="p-4 space-y-4">
+            {/* Outdated APK Notice when old Android binary lacks Appear on Top & Full-Screen bridge */}
+            {isOutdatedNativeApk() && (
+              <div className="rounded-2xl border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 p-4 space-y-1.5">
+                <p className="text-sm font-semibold text-rose-900 dark:text-rose-100">
+                  Update Android APK for Pop-Up Incoming Calls
+                </p>
+                <p className="text-xs text-rose-800 dark:text-rose-200 leading-relaxed">
+                  This installed APK version does not include the new Appear-on-Top Overlay and Full-Screen Lock-Screen bridge. Install the updated <code className="font-mono">EASY_CALL_ANDROID.apk</code> so calls display over other apps and locked screens.
+                </p>
+              </div>
+            )}
+
             {/* Native Android Call Display Permission Alert */}
             {nativeDisplayStatus.supported &&
               (!nativeDisplayStatus.canDrawOverlays ||
@@ -707,17 +721,26 @@ export const SettingsDashboardView: React.FC<SettingsDashboardViewProps> = ({
                         Enable Direct Incoming Call Pop-Up
                       </p>
                       <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
-                        Allow Appear on Top, Full-Screen Calls, and Unrestricted Battery so incoming calls display immediately even on a locked screen.
+                        Allow Notifications, Appear on Top, Full-Screen Calls, and Unrestricted Battery so incoming calls display immediately over other apps and on locked screens.
                       </p>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => openNativeCallDisplayPermissions()}
-                    className="inline-flex min-h-[42px] items-center gap-2 rounded-xl bg-amber-600 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-700"
-                  >
-                    Allow Call Pop-Up Permissions
-                  </button>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => openNativeCallDisplayPermissions()}
+                      className="inline-flex min-h-[40px] items-center gap-2 rounded-xl bg-amber-600 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-700"
+                    >
+                      Allow Call Pop-Up Permissions
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openNativeCallDisplayPermission('autostart')}
+                      className="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-amber-300 dark:border-amber-800 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold text-amber-800 dark:text-amber-200 hover:bg-amber-100/60"
+                    >
+                      Background Autostart
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -2561,24 +2584,34 @@ export const SettingsDashboardView: React.FC<SettingsDashboardViewProps> = ({
                 </span>
               </div>
 
-              {nativeDisplayStatus.supported && (
+              {(nativeDisplayStatus.supported || isOutdatedNativeApk()) && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 px-3 py-2.5">
                   <div className="min-w-0">
                     <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
                       Android Incoming Call Pop-Up Permissions
                     </p>
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Overlays: {nativeDisplayStatus.canDrawOverlays ? 'Ready' : 'Needs access'} · Full-screen:{' '}
-                      {nativeDisplayStatus.canUseFullScreenIntent ? 'Ready' : 'Needs access'}
-                    </p>
+                    {isOutdatedNativeApk() ? (
+                      <p className="text-[11px] text-rose-600 dark:text-rose-400 font-medium">
+                        Older APK detected — install updated EASY_CALL_ANDROID.apk for Appear-on-Top Overlay & Lock-Screen calls.
+                      </p>
+                    ) : (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Notifications: {nativeDisplayStatus.notificationsEnabled ? 'Ready' : 'Needs access'} · Overlays:{' '}
+                        {nativeDisplayStatus.canDrawOverlays ? 'Ready' : 'Needs access'} · Full-screen:{' '}
+                        {nativeDisplayStatus.canUseFullScreenIntent ? 'Ready' : 'Needs access'} · Battery:{' '}
+                        {nativeDisplayStatus.ignoringBatteryOptimizations ? 'Unrestricted' : 'Optimized'}
+                      </p>
+                    )}
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => openNativeCallDisplayPermissions()}
-                    className="rounded-lg bg-[#0088FF] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0075DB] shrink-0"
-                  >
-                    Check Permissions
-                  </button>
+                  {!isOutdatedNativeApk() && (
+                    <button
+                      type="button"
+                      onClick={() => openNativeCallDisplayPermissions()}
+                      className="rounded-lg bg-[#0088FF] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0075DB] shrink-0"
+                    >
+                      Check Permissions
+                    </button>
+                  )}
                 </div>
               )}
             </div>

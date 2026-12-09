@@ -421,7 +421,26 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
   const relayRef = useRef<WssMediaRelay | null>(null);
   const relayFallbackTimerRef = useRef<number | null>(null);
   const relayActiveRef = useRef(false);
-  const pendingAcceptCallIdRef = useRef<string | null>(null);
+  const pendingAcceptCallIdRef = useRef<string | null>(
+    typeof window !== 'undefined'
+      ? (() => {
+          const params = new URLSearchParams(window.location.search);
+          const cid = params.get('incomingCallId')?.trim() || '';
+          const act = params.get('callAction')?.trim() || '';
+          return cid && act === 'accept' ? cid : null;
+        })()
+      : null
+  );
+  const pendingDeclineCallIdRef = useRef<string | null>(
+    typeof window !== 'undefined'
+      ? (() => {
+          const params = new URLSearchParams(window.location.search);
+          const cid = params.get('incomingCallId')?.trim() || '';
+          const act = params.get('callAction')?.trim() || '';
+          return cid && act === 'decline' ? cid : null;
+        })()
+      : null
+  );
   const reconnectWsRef = useRef<(() => void) | null>(null);
   const lastPongAtRef = useRef<number>(Date.now());
   const pongCheckTimerRef = useRef<number | null>(null);
@@ -1632,6 +1651,20 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
   const stopAllRinging = useCallback((withNativeFollowup = true) => {
     ringtone.stop();
     stopNativeRinging();
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      navigator.serviceWorker
+        .getRegistration()
+        .then((reg) => reg?.getNotifications?.())
+        .then((notifs) => {
+          if (!Array.isArray(notifs)) return;
+          for (const n of notifs) {
+            if (typeof n.tag === 'string' && n.tag.startsWith('call-')) {
+              n.close();
+            }
+          }
+        })
+        .catch(() => {});
+    }
     if (stopRingFollowupTimerRef.current !== null) {
       window.clearTimeout(stopRingFollowupTimerRef.current);
       stopRingFollowupTimerRef.current = null;
@@ -1792,6 +1825,41 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
 
   useEffect(() => {
     if (!user) return;
+    if (typeof window !== 'undefined' && window.location.search.includes('incomingCallId=')) {
+      try {
+        const cleanUrl = new URL(window.location.href);
+        cleanUrl.searchParams.delete('incomingCallId');
+        cleanUrl.searchParams.delete('callAction');
+        window.history.replaceState({}, '', cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
+      } catch {
+        // Ignore history errors
+      }
+    }
+    if (pendingDeclineCallIdRef.current) {
+      const declineId = pendingDeclineCallIdRef.current;
+      pendingDeclineCallIdRef.current = null;
+      markCallIdHandled(declineId);
+      stopAllRinging(true);
+      apiFetch(`/api/calls/${encodeURIComponent(declineId)}/decline`, { method: 'POST' }).catch(() => {});
+    }
+    if (
+      !hasNativeAndroidBridge() &&
+      typeof window !== 'undefined' &&
+      'Notification' in window &&
+      Notification.permission === 'default'
+    ) {
+      try {
+        if (!window.localStorage.getItem('easycall_web_notif_prompted')) {
+          window.localStorage.setItem('easycall_web_notif_prompted', '1');
+          window.setTimeout(() => {
+            Notification.requestPermission().catch(() => {});
+          }, 1200);
+        }
+      } catch {
+        // Ignore storage / Notification permission errors
+      }
+    }
+
     checkPendingIncomingCall();
 
     const verifyWsLiveness = () => {
@@ -1825,6 +1893,33 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         pendingAcceptCallIdRef.current = detail.callId;
         verifyWsLiveness();
         checkPendingIncomingCall();
+      }
+    };
+
+    const onSwMessage = (ev: MessageEvent) => {
+      const data = ev.data as { type?: string; action?: string; callId?: string } | undefined;
+      if (!data || data.type !== 'easycall:sw-call-action' || !data.callId) return;
+      if (data.action === 'accept') {
+        stopAllRinging(true);
+        pendingAcceptCallIdRef.current = data.callId;
+        verifyWsLiveness();
+        void checkPendingIncomingCall();
+      } else if (data.action === 'decline') {
+        stopAllRinging(true);
+        markCallIdHandled(data.callId);
+        if (wsRef.current?.readyState === WebSocket.OPEN) {
+          wsRef.current.send(JSON.stringify({ type: 'call:reject', callId: data.callId }));
+        }
+        apiFetch(`/api/calls/${encodeURIComponent(data.callId)}/decline`, { method: 'POST' }).catch(
+          () => {}
+        );
+        if (callSessionRef.current?.callId === data.callId) {
+          cleanupCallMedia();
+        }
+        refreshAllData();
+      } else {
+        verifyWsLiveness();
+        void checkPendingIncomingCall();
       }
     };
 
@@ -1863,16 +1958,30 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     };
 
     window.addEventListener('easycall:native-action', onNativeAction);
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', onSwMessage);
+    }
     window.addEventListener('easycall:resume', onVisibleOrResume);
     window.addEventListener('pagehide', onPageHide);
     document.addEventListener('visibilitychange', onVisibleOrResume);
     return () => {
       window.removeEventListener('easycall:native-action', onNativeAction);
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', onSwMessage);
+      }
       window.removeEventListener('easycall:resume', onVisibleOrResume);
       window.removeEventListener('pagehide', onPageHide);
       document.removeEventListener('visibilitychange', onVisibleOrResume);
     };
-  }, [user, refreshAllData, checkPendingIncomingCall, stopAllRinging, syncNativeFcmDeviceToken]);
+  }, [
+    user,
+    refreshAllData,
+    checkPendingIncomingCall,
+    stopAllRinging,
+    syncNativeFcmDeviceToken,
+    markCallIdHandled,
+    cleanupCallMedia,
+  ]);
 
   useEffect(() => {
     if (callSession) {
@@ -3248,15 +3357,38 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
                 if ('serviceWorker' in navigator) {
                   const reg = await navigator.serviceWorker.getRegistration();
                   if (reg?.active) {
-                    await reg.showNotification(title, {
+                    const swNotifOptions: NotificationOptions & Record<string, unknown> = {
                       body,
+                      icon: '/pwa-192x192.png',
+                      badge: '/pwa-192x192.png',
                       tag: `call-${callId}`,
+                      renotify: true,
                       requireInteraction: true,
-                    });
+                      vibrate: [400, 200, 400, 200, 400],
+                      data: { callId, url: '/' },
+                      actions: [
+                        { action: 'accept', title: 'Answer' },
+                        { action: 'decline', title: 'Decline' },
+                      ],
+                    };
+                    await reg.showNotification(title, swNotifOptions);
                     return;
                   }
                 }
-                new Notification(title, { body, tag: `call-${callId}` });
+                const n = new Notification(title, {
+                  body,
+                  icon: '/pwa-192x192.png',
+                  tag: `call-${callId}`,
+                  requireInteraction: true,
+                });
+                n.onclick = () => {
+                  try {
+                    window.focus();
+                    n.close();
+                  } catch {
+                    // Ignore
+                  }
+                };
               } catch {
                 // Ignore blocked Notification constructor
               }

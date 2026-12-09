@@ -31,6 +31,8 @@ import { SUPPORTED_LANGUAGES, translate, type TranslationKeys } from '../i18n/tr
 import { apiFetch, fileToCompressedDataUrl, setAuthToken } from '../lib/api';
 import {
   getNativeCallDisplayStatus,
+  isOutdatedNativeApk,
+  openNativeCallDisplayPermission,
   openNativeCallDisplayPermissions,
   type NativeCallDisplayStatus,
 } from '../lib/nativeBridge';
@@ -1089,6 +1091,17 @@ export const ProfileSettingsTab: React.FC<ProfileSettingsTabProps> = ({
                   </div>
                 </div>
 
+                {isOutdatedNativeApk() && (
+                  <div className="rounded-2xl border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 p-4 space-y-1.5">
+                    <p className="font-semibold text-rose-900 dark:text-rose-100">
+                      Update Android APK for Pop-Up Incoming Calls
+                    </p>
+                    <p className="text-xs text-rose-800 dark:text-rose-200">
+                      This APK binary does not yet have Appear-on-Top Overlay support. Install the updated EASY_CALL_ANDROID.apk so incoming calls show on top of other apps and locked screens.
+                    </p>
+                  </div>
+                )}
+
                 {/* Native Android Full-Screen Call Display Permission */}
                 {nativeDisplayStatus.supported &&
                   (!nativeDisplayStatus.canDrawOverlays ||
@@ -1103,17 +1116,26 @@ export const ProfileSettingsTab: React.FC<ProfileSettingsTabProps> = ({
                             Enable Direct Incoming Call Pop-Up
                           </p>
                           <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
-                            Allow Appear on Top, Full-Screen Calls, and Unrestricted Battery so incoming calls pop up directly on your screen even when the app is closed.
+                            Allow Appear on Top, Full-Screen Calls, and Unrestricted Battery so incoming calls pop up directly on your screen even when the app is closed or locked.
                           </p>
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => openNativeCallDisplayPermissions()}
-                        className="inline-flex min-h-[40px] items-center gap-2 rounded-xl bg-amber-600 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-700"
-                      >
-                        Allow Call Pop-Up Permissions
-                      </button>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => openNativeCallDisplayPermissions()}
+                          className="inline-flex min-h-[40px] items-center gap-2 rounded-xl bg-amber-600 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-700"
+                        >
+                          Allow Call Pop-Up Permissions
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openNativeCallDisplayPermission('autostart')}
+                          className="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-amber-300 dark:border-amber-800 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold text-amber-800 dark:text-amber-200 hover:bg-amber-100/60"
+                        >
+                          Background Autostart
+                        </button>
+                      </div>
                     </div>
                   )}
 

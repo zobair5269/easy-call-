@@ -182,6 +182,12 @@ public class IncomingCallActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        CallNotificationHelper.dismissCallOverlay(this);
+    }
+
+    @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);

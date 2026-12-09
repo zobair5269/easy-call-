@@ -181,13 +181,24 @@ export function consumeNativePendingNotificationTarget(): PendingNativeNotificat
 
 export interface NativeCallDisplayStatus {
   supported: boolean;
+  nativeVersion?: number;
+  manufacturer?: string;
   canDrawOverlays: boolean;
   canUseFullScreenIntent: boolean;
   ignoringBatteryOptimizations: boolean;
   notificationsEnabled: boolean;
 }
 
-export type CallDisplayPermissionKind = 'overlay' | 'fullscreen' | 'notifications' | 'battery';
+export type CallDisplayPermissionKind =
+  | 'overlay'
+  | 'fullscreen'
+  | 'notifications'
+  | 'battery'
+  | 'autostart';
+
+export function isOutdatedNativeApk(): boolean {
+  return hasNativeAndroidBridge() && typeof window.EasyCallNative?.getCallDisplayStatusJson !== 'function';
+}
 
 export function getNativeCallDisplayStatus(): NativeCallDisplayStatus {
   try {
@@ -196,6 +207,8 @@ export function getNativeCallDisplayStatus(): NativeCallDisplayStatus {
       const parsed = JSON.parse(raw) as Partial<NativeCallDisplayStatus>;
       return {
         supported: true,
+        nativeVersion: typeof parsed.nativeVersion === 'number' ? parsed.nativeVersion : 1,
+        manufacturer: typeof parsed.manufacturer === 'string' ? parsed.manufacturer : '',
         canDrawOverlays: Boolean(parsed.canDrawOverlays),
         canUseFullScreenIntent: parsed.canUseFullScreenIntent !== false,
         ignoringBatteryOptimizations: Boolean(parsed.ignoringBatteryOptimizations),
@@ -215,7 +228,10 @@ export function getNativeCallDisplayStatus(): NativeCallDisplayStatus {
 }
 
 export function hasMissingRequiredCallPermissions(status: NativeCallDisplayStatus): boolean {
-  return status.supported && (!status.notificationsEnabled || !status.canUseFullScreenIntent);
+  return (
+    status.supported &&
+    (!status.notificationsEnabled || !status.canUseFullScreenIntent || !status.canDrawOverlays)
+  );
 }
 
 export function hasMissingCallDisplayPermissions(status: NativeCallDisplayStatus): boolean {
@@ -254,6 +270,14 @@ export function requestNativeIncomingCallPermissions(status: NativeCallDisplaySt
     }
     if (!status.canUseFullScreenIntent) {
       openNativeCallDisplayPermission('fullscreen');
+      return;
+    }
+    if (!status.canDrawOverlays) {
+      openNativeCallDisplayPermission('overlay');
+      return;
+    }
+    if (!status.ignoringBatteryOptimizations) {
+      openNativeCallDisplayPermission('battery');
       return;
     }
     if (window.EasyCallNative?.requestIncomingCallPermissions) {

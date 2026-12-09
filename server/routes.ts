@@ -6104,14 +6104,16 @@ export function createApiRouter(): Router {
     registerBackgroundStream(user.id, res, req.sessionId || '');
     res.write(`data: ${JSON.stringify({ type: 'sse:ready', userId: user.id, sessionId: req.sessionId || null })}\n\n`);
 
-    const cutoff = Date.now() - 48_000;
+    const cutoff = Date.now() - 45_000;
     const ringing = db
       .prepare(
-        `SELECT id, caller_id, call_type FROM call_records
+        `SELECT id, caller_id, call_type, started_at FROM call_records
          WHERE callee_id = ? AND status = 'ringing' AND started_at > ?
          ORDER BY started_at DESC LIMIT 1`
       )
-      .get(user.id, cutoff) as { id: string; caller_id: string; call_type: 'audio' | 'video' } | undefined;
+      .get(user.id, cutoff) as
+      | { id: string; caller_id: string; call_type: 'audio' | 'video'; started_at: number }
+      | undefined;
 
     if (ringing) {
       const caller = db.prepare('SELECT * FROM users WHERE id = ?').get(ringing.caller_id) as
@@ -6127,6 +6129,8 @@ export function createApiRouter(): Router {
             callType: ringing.call_type,
             caller: callerView,
             callNotificationPrivacy: calleePrivacy.callNotificationPrivacy,
+            startedAt: ringing.started_at,
+            expiresAt: ringing.started_at + 45_000,
           })}\n\n`
         );
         notifyCallerRinging(ringing.id, ringing.caller_id);
@@ -6190,7 +6194,7 @@ export function createApiRouter(): Router {
       } catch {
         cleanupStream();
       }
-    }, 6_000);
+    }, 5_000);
 
     req.on('close', cleanupStream);
     res.on('close', cleanupStream);

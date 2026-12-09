@@ -908,12 +908,12 @@ export function initWebSocketServer(httpServer: HttpServer) {
       const cutoff = Date.now() - 45_000;
       const pendingIncoming = db
         .prepare(
-          `SELECT id, caller_id, call_type FROM call_records
+          `SELECT id, caller_id, call_type, started_at FROM call_records
            WHERE callee_id = ? AND status = 'ringing' AND started_at > ?
            ORDER BY started_at DESC LIMIT 1`
         )
         .get(userId, cutoff) as
-        | { id: string; caller_id: string; call_type: 'audio' | 'video' }
+        | { id: string; caller_id: string; call_type: 'audio' | 'video'; started_at: number }
         | undefined;
       if (pendingIncoming) {
         const callerRow = db
@@ -933,6 +933,8 @@ export function initWebSocketServer(httpServer: HttpServer) {
               callType: pendingIncoming.call_type,
               caller: callerPublic,
               callNotificationPrivacy: calleePrivacy.callNotificationPrivacy,
+              startedAt: pendingIncoming.started_at,
+              expiresAt: pendingIncoming.started_at + 45_000,
             })
           );
           notifyCallerRinging(pendingIncoming.id, pendingIncoming.caller_id);
@@ -1124,6 +1126,8 @@ export function initWebSocketServer(httpServer: HttpServer) {
             callType,
             caller: callerPublic,
             callNotificationPrivacy: calleePrivacy.callNotificationPrivacy,
+            startedAt: now,
+            expiresAt: now + 45_000,
           });
           if (delivered) {
             notifyCallerRinging(callId, userId);

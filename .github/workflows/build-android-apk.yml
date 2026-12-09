@@ -1,6 +1,12 @@
 name: Build EASY CALL Android APK
 
 on:
+  push:
+    paths:
+      - 'server/apkBuilder.ts'
+      - 'server/buildApkCli.ts'
+      - 'mobile/android/**'
+      - '.github/workflows/build-android-apk.yml'
   workflow_dispatch:
     inputs:
       server_url:

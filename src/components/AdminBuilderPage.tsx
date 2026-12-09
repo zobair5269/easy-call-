@@ -34,6 +34,14 @@ interface BuilderInfo {
     apkReady: boolean;
     apkSizeBytes: number;
   };
+  apkCapabilities?: {
+    hasOverlayPermission: boolean;
+    hasFullScreenIntentPermission: boolean;
+    hasCallDisplayBridge: boolean;
+    hasOverlayPopupSupport: boolean;
+    hasFcmService: boolean;
+    needsNativeRebuild: boolean;
+  } | null;
 }
 
 function formatBytes(bytes: number): string {
@@ -493,6 +501,52 @@ export const AdminBuilderPage: React.FC<{ onBackToApp: () => void }> = ({ onBack
                       : 'Build & Download EASY_CALL_ANDROID.apk'}
                 </button>
               </div>
+
+              {builderInfo?.apkCapabilities && (
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 p-4 space-y-2 text-xs">
+                  <div className="font-semibold text-slate-800 dark:text-slate-100">
+                    Native APK Binary Capabilities
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <span
+                      className={`rounded-lg px-2.5 py-1 font-medium ${
+                        builderInfo.apkCapabilities.hasOverlayPermission &&
+                        builderInfo.apkCapabilities.hasOverlayPopupSupport
+                          ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                          : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                      }`}
+                    >
+                      Appear-on-Top Overlay:{' '}
+                      {builderInfo.apkCapabilities.hasOverlayPermission &&
+                      builderInfo.apkCapabilities.hasOverlayPopupSupport
+                        ? 'Included'
+                        : 'Missing in current binary'}
+                    </span>
+                    <span
+                      className={`rounded-lg px-2.5 py-1 font-medium ${
+                        builderInfo.apkCapabilities.hasFullScreenIntentPermission &&
+                        builderInfo.apkCapabilities.hasCallDisplayBridge
+                          ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                          : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                      }`}
+                    >
+                      Lock-Screen &amp; Permission Bridge:{' '}
+                      {builderInfo.apkCapabilities.hasFullScreenIntentPermission &&
+                      builderInfo.apkCapabilities.hasCallDisplayBridge
+                        ? 'Included'
+                        : 'Missing in current binary'}
+                    </span>
+                  </div>
+                  {builderInfo.apkCapabilities.needsNativeRebuild && (
+                    <p className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-3 py-2 text-amber-900 dark:text-amber-200 leading-relaxed">
+                      <strong>Native Android Recompile Required:</strong>{' '}
+                      {builderInfo.nativeApkCompilerAvailable
+                        ? 'Click "Rebuild EASY_CALL_ANDROID.apk" below to compile the new Appear-on-Top Overlay and Lock-Screen Call Display code into this APK.'
+                        : 'This server updates web UI assets automatically, but Java/Android SDK is not installed here to recompile native Android classes.dex. Run GitHub Actions ("Build EASY CALL Android APK") or run `npm run build:apk` locally with Android SDK to generate the updated EASY_CALL_ANDROID.apk.'}
+                    </p>
+                  )}
+                </div>
+              )}
             </section>
 
             {/* Build / Customize APK Form */}

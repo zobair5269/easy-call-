@@ -153,6 +153,7 @@ function copyDistForApk(srcDir: string, destDir: string) {
       name.startsWith('welcome_connection_') ||
       name === 'sw.js' ||
       name === 'registerSW.js' ||
+      name === 'easycall-sw-ext.js' ||
       name.startsWith('workbox-')
     ) {
       continue;
@@ -603,11 +604,6 @@ public class EasyCallService extends Service {
             if (pushJson != null && !pushJson.trim().isEmpty()) {
                 handleSseEvent(pushJson);
             }
-        } else if (ACTION_PUSH_DATA.equals(action) && intent != null) {
-            String pushJson = intent.getStringExtra(EXTRA_PUSH_JSON);
-            if (pushJson != null && !pushJson.trim().isEmpty()) {
-                handleSseEvent(pushJson);
-            }
         }
 
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
@@ -625,10 +621,12 @@ public class EasyCallService extends Service {
         lastAuthSignature = authSig;
 
         if (ACTION_WATCHDOG_PING.equals(action)) {
-            acquireBriefWakeLock("easycall:watchdog", 5000);
-            if (SystemClock.elapsedRealtime() - lastSseActivityAt > 15000) {
+            acquireBriefWakeLock("easycall:watchdog", 6000);
+            if (SystemClock.elapsedRealtime() - lastSseActivityAt > 12000) {
                 disconnectActiveConnAsync();
             }
+            checkActiveIncomingCallOnceAsync();
+        } else if (ACTION_START.equals(action)) {
             checkActiveIncomingCallOnceAsync();
         } else if (authChanged) {
             disconnectActiveConnAsync();
@@ -738,7 +736,7 @@ public class EasyCallService extends Service {
                 : PendingIntent.getService(getApplicationContext(), 78, ping, piFlags);
             AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
             if (am != null) {
-                long triggerAt = SystemClock.elapsedRealtime() + 45000;
+                long triggerAt = SystemClock.elapsedRealtime() + 20000;
                 if (Build.VERSION.SDK_INT >= 23) {
                     am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
                 } else {
@@ -966,8 +964,9 @@ public class EasyCallService extends Service {
                 conn.setRequestProperty("Accept", "text/event-stream");
                 conn.setRequestProperty("X-Requested-With", "EasyCallClient");
                 conn.setRequestProperty("X-EasyCall-Device-Type", "android_app");
+                conn.setUseCaches(false);
                 conn.setConnectTimeout(10000);
-                conn.setReadTimeout(14000);
+                conn.setReadTimeout(13000);
 
                 int code = conn.getResponseCode();
                 if (code == 401) {
@@ -1135,6 +1134,7 @@ public class EasyCallService extends Service {
             callerName = !callerPhone.isEmpty() ? callerPhone : "Incoming Call";
         }
         if ((!isAppForeground || isDeviceLockedOrScreenOff()) && !callId.isEmpty() && !callId.equals(activeRingingCallId) && !isCallHandled(callId)) {
+            acquireBriefWakeLock("easycall:incoming_cpu", 18000);
             showIncomingCallAlert(callId, callerName, callerPhone, "video".equals(callType));
         }
     }
@@ -2790,6 +2790,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        EasyCallService.isAppForeground = false;
         unregisterAudioDeviceWatcher();
         super.onDestroy();
     }
@@ -2817,6 +2818,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        EasyCallService.isAppForeground = false;
         try {
             CookieManager.getInstance().flush();
         } catch (Throwable ignored) {
@@ -3155,6 +3157,8 @@ public class MainActivity extends Activity {
                     }
                 }
                 org.json.JSONObject obj = new org.json.JSONObject();
+                obj.put("nativeVersion", 2);
+                obj.put("manufacturer", Build.MANUFACTURER != null ? Build.MANUFACTURER : "");
                 obj.put("canDrawOverlays", canOverlay);
                 obj.put("canUseFullScreenIntent", canFullScreen);
                 obj.put("ignoringBatteryOptimizations", ignoringBattery);
@@ -3171,12 +3175,13 @@ public class MainActivity extends Activity {
                 @Override
                 public void run() {
                     try {
-                        if (Build.VERSION.SDK_INT >= 23 && !android.provider.Settings.canDrawOverlays(MainActivity.this)) {
-                            Intent i = new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()));
+                        android.app.NotificationManager nm = (android.app.NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                        if (Build.VERSION.SDK_INT >= 26 && nm != null && !nm.areNotificationsEnabled()) {
+                            Intent i = new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                            i.putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName());
                             startActivity(i);
                             return;
                         }
-                        android.app.NotificationManager nm = (android.app.NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                         if (Build.VERSION.SDK_INT >= 34 && nm != null) {
                             boolean canFs = true;
                             try {
@@ -3190,9 +3195,8 @@ public class MainActivity extends Activity {
                                 return;
                             }
                         }
-                        if (Build.VERSION.SDK_INT >= 26 && nm != null && !nm.areNotificationsEnabled()) {
-                            Intent i = new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS);
-                            i.putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName());
+                        if (Build.VERSION.SDK_INT >= 23 && !android.provider.Settings.canDrawOverlays(MainActivity.this)) {
+                            Intent i = new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()));
                             startActivity(i);
                             return;
                         }
@@ -3247,6 +3251,10 @@ public class MainActivity extends Activity {
                         if ("battery".equals(target) && Build.VERSION.SDK_INT >= 23) {
                             Intent i = new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName()));
                             startActivity(i);
+                            return;
+                        }
+                        if ("autostart".equals(target)) {
+                            openOemAutostartOrDetails();
                             return;
                         }
                         Intent i = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()));
@@ -3531,6 +3539,34 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void openOemAutostartOrDetails() {
+        Intent[] candidates = new Intent[] {
+            new Intent().setComponent(new android.content.ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")),
+            new Intent().setComponent(new android.content.ComponentName("com.miui.securitycenter", "com.miui.permcenter.permissions.PermissionsEditorActivity")).putExtra("extra_pkgname", getPackageName()),
+            new Intent().setComponent(new android.content.ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity")),
+            new Intent().setComponent(new android.content.ComponentName("com.coloros.safecenter", "com.coloros.safecenter.startupapp.StartupAppListActivity")),
+            new Intent().setComponent(new android.content.ComponentName("com.oppo.safe", "com.oppo.safe.permission.startup.StartupAppListActivity")),
+            new Intent().setComponent(new android.content.ComponentName("com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity")),
+            new Intent().setComponent(new android.content.ComponentName("com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity")),
+            new Intent().setComponent(new android.content.ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity")),
+            new Intent().setComponent(new android.content.ComponentName("com.transsion.phonemaster", "com.itel.autobootmanager.activity.AutoBootMgrActivity"))
+        };
+        for (Intent cand : candidates) {
+            try {
+                if (getPackageManager().resolveActivity(cand, PackageManager.MATCH_DEFAULT_ONLY) != null) {
+                    cand.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(cand);
+                    return;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())));
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void openMissingNotificationOrFsiSettings() {
         try {
             android.app.NotificationManager nm = (android.app.NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
@@ -3549,6 +3585,19 @@ public class MainActivity extends Activity {
                 }
                 if (!canFs) {
                     Intent i = new Intent("android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT", Uri.parse("package:" + getPackageName()));
+                    startActivity(i);
+                    return;
+                }
+            }
+            if (Build.VERSION.SDK_INT >= 23 && !android.provider.Settings.canDrawOverlays(MainActivity.this)) {
+                Intent i = new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()));
+                startActivity(i);
+                return;
+            }
+            if (Build.VERSION.SDK_INT >= 23) {
+                android.os.PowerManager pm = (android.os.PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                    Intent i = new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName()));
                     startActivity(i);
                     return;
                 }

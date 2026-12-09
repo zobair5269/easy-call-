@@ -67,9 +67,9 @@ export const CallDisplayPermissionModal: React.FC<CallDisplayPermissionModalProp
     {
       kind: 'overlay',
       title: 'Appear on Top',
-      description: 'Recommended to pop calls over other open applications.',
+      description: 'Required so incoming calls pop up above other apps (Facebook, YouTube, etc.).',
       granted: status.canDrawOverlays,
-      required: false,
+      required: true,
       icon: <Layers className="h-4 w-4" />,
     },
     {
@@ -81,6 +81,11 @@ export const CallDisplayPermissionModal: React.FC<CallDisplayPermissionModalProp
       icon: <BatteryCharging className="h-4 w-4" />,
     },
   ];
+
+  const mfg = (status.manufacturer || '').toLowerCase();
+  const isAggressiveOem = /xiaomi|redmi|poco|vivo|iqoo|oppo|realme|oneplus|huawei|honor|tecno|infinix|itel/.test(
+    mfg
+  );
 
   const missingRequired = items.filter((item) => item.required && !item.granted);
   const allRequiredGranted = missingRequired.length === 0;
@@ -209,6 +214,24 @@ export const CallDisplayPermissionModal: React.FC<CallDisplayPermissionModalProp
               </button>
             );
           })}
+
+          {isAggressiveOem && (
+            <button
+              type="button"
+              onClick={() => openNativeCallDisplayPermission('autostart')}
+              className="flex w-full items-center justify-between gap-2 rounded-2xl border border-amber-200/90 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 px-3.5 py-2.5 text-start hover:bg-amber-100/70 dark:hover:bg-amber-950/50 transition-colors"
+            >
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-amber-900 dark:text-amber-200">
+                  Phone Background Autostart ({status.manufacturer})
+                </p>
+                <p className="text-[11px] text-amber-800/80 dark:text-amber-300/80 leading-snug">
+                  Tap to allow Autostart & Lock-Screen Pop-ups in phone settings.
+                </p>
+              </div>
+              <ChevronRight className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            </button>
+          )}
         </div>
 
         {/* Actions */}

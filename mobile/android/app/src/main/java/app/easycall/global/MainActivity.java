@@ -116,12 +116,14 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onStop() {
+        foregroundActive = false;
         try { CookieManager.getInstance().flush(); } catch (Throwable ignored) {}
         super.onStop();
     }
 
     @Override
     public void onDestroy() {
+        foregroundActive = false;
         if (activeInstance == this) activeInstance = null;
         unregisterAudioDeviceWatcher();
         super.onDestroy();
@@ -217,6 +219,32 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    private void openOemAutostartOrDetails() {
+        Intent[] candidates = new Intent[] {
+            new Intent().setComponent(new android.content.ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")),
+            new Intent().setComponent(new android.content.ComponentName("com.miui.securitycenter", "com.miui.permcenter.permissions.PermissionsEditorActivity")).putExtra("extra_pkgname", getPackageName()),
+            new Intent().setComponent(new android.content.ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity")),
+            new Intent().setComponent(new android.content.ComponentName("com.coloros.safecenter", "com.coloros.safecenter.startupapp.StartupAppListActivity")),
+            new Intent().setComponent(new android.content.ComponentName("com.oppo.safe", "com.oppo.safe.permission.startup.StartupAppListActivity")),
+            new Intent().setComponent(new android.content.ComponentName("com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity")),
+            new Intent().setComponent(new android.content.ComponentName("com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity")),
+            new Intent().setComponent(new android.content.ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity")),
+            new Intent().setComponent(new android.content.ComponentName("com.transsion.phonemaster", "com.itel.autobootmanager.activity.AutoBootMgrActivity"))
+        };
+        for (Intent cand : candidates) {
+            try {
+                if (getPackageManager().resolveActivity(cand, PackageManager.MATCH_DEFAULT_ONLY) != null) {
+                    cand.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(cand);
+                    return;
+                }
+            } catch (Throwable ignored) {}
+        }
+        try {
+            startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())));
+        } catch (Throwable ignored) {}
+    }
+
     private void openMissingNotificationOrFsiSettings() {
         try {
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
@@ -230,6 +258,19 @@ public class MainActivity extends BridgeActivity {
                 Intent i = new Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, Uri.parse("package:" + getPackageName()));
                 startActivity(i);
                 return;
+            }
+            if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(this)) {
+                Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()));
+                startActivity(i);
+                return;
+            }
+            if (Build.VERSION.SDK_INT >= 23) {
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                    Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName()));
+                    startActivity(i);
+                    return;
+                }
             }
             if (this.bridge != null && this.bridge.getWebView() != null) {
                 this.bridge.getWebView().evaluateJavascript(
@@ -615,6 +656,8 @@ public class MainActivity extends BridgeActivity {
                     if (pm != null) ignoringBattery = pm.isIgnoringBatteryOptimizations(getPackageName());
                 }
                 JSONObject obj = new JSONObject();
+                obj.put("nativeVersion", 2);
+                obj.put("manufacturer", Build.MANUFACTURER != null ? Build.MANUFACTURER : "");
                 obj.put("canDrawOverlays", canOverlay);
                 obj.put("canUseFullScreenIntent", canFullScreen);
                 obj.put("ignoringBatteryOptimizations", ignoringBattery);
@@ -662,6 +705,8 @@ public class MainActivity extends BridgeActivity {
                         startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
                     } else if ("battery".equals(target) && Build.VERSION.SDK_INT >= 23) {
                         startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName())));
+                    } else if ("autostart".equals(target)) {
+                        openOemAutostartOrDetails();
                     } else {
                         openMissingNotificationOrFsiSettings();
                     }

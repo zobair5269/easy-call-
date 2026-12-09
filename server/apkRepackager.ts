@@ -131,6 +131,7 @@ function collectDistFiles(srcDir: string, relPrefix = ''): Array<{ zipName: stri
       name.startsWith('welcome_connection_') ||
       name === 'sw.js' ||
       name === 'registerSW.js' ||
+      name === 'easycall-sw-ext.js' ||
       name.startsWith('workbox-')
     ) {
       continue;
@@ -850,4 +851,68 @@ export async function repackagePrebuiltApk(opts: {
   fs.renameSync(tmpOut, outputApkPath);
 
   return { sizeBytes: finalApk.length };
+}
+
+export interface ApkCapabilities {
+  hasOverlayPermission: boolean;
+  hasFullScreenIntentPermission: boolean;
+  hasCallDisplayBridge: boolean;
+  hasOverlayPopupSupport: boolean;
+  hasFcmService: boolean;
+  needsNativeRebuild: boolean;
+}
+
+function bufferContainsString(buf: Buffer, needle: string): boolean {
+  if (buf.includes(Buffer.from(needle, 'utf8'))) return true;
+  if (buf.includes(Buffer.from(needle, 'utf16le'))) return true;
+  return false;
+}
+
+export function inspectApkCapabilities(apkPath: string): ApkCapabilities | null {
+  try {
+    if (!fs.existsSync(apkPath)) return null;
+    const entries = readZipEntries(fs.readFileSync(apkPath));
+    const manifestEntry = entries.find((e) => e.name === 'AndroidManifest.xml');
+    const dexBuffers = entries
+      .filter((e) => /^classes\d*\.dex$/i.test(e.name))
+      .map((e) => getUncompressedBytes(e));
+
+    const manifestBuf = manifestEntry ? getUncompressedBytes(manifestEntry) : Buffer.alloc(0);
+    const hasOverlayPermission = bufferContainsString(
+      manifestBuf,
+      'android.permission.SYSTEM_ALERT_WINDOW'
+    );
+    const hasFullScreenIntentPermission = bufferContainsString(
+      manifestBuf,
+      'android.permission.USE_FULL_SCREEN_INTENT'
+    );
+
+    const hasCallDisplayBridge = dexBuffers.some((dex) =>
+      bufferContainsString(dex, 'getCallDisplayStatusJson')
+    );
+    const hasOverlayPopupSupport = dexBuffers.some(
+      (dex) =>
+        bufferContainsString(dex, 'canDrawOverlays') &&
+        (bufferContainsString(dex, 'showCallOverlay') ||
+          bufferContainsString(dex, 'ACTION_MANAGE_OVERLAY_PERMISSION'))
+    );
+    const hasFcmService =
+      bufferContainsString(manifestBuf, 'com.google.firebase.MESSAGING_EVENT') ||
+      dexBuffers.some((dex) => bufferContainsString(dex, 'FirebaseMessagingService'));
+
+    return {
+      hasOverlayPermission,
+      hasFullScreenIntentPermission,
+      hasCallDisplayBridge,
+      hasOverlayPopupSupport,
+      hasFcmService,
+      needsNativeRebuild:
+        !hasOverlayPermission ||
+        !hasFullScreenIntentPermission ||
+        !hasCallDisplayBridge ||
+        !hasOverlayPopupSupport,
+    };
+  } catch {
+    return null;
+  }
 }

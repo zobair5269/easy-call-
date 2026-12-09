@@ -10,6 +10,7 @@ import {
   computeDistBundleStamp,
   getApkBundleStamp,
   getApkServerUrl,
+  inspectApkCapabilities,
   repackagePrebuiltApk,
 } from './apkRepackager.ts';
 
@@ -516,6 +517,7 @@ export function createAdminRouter(): Router {
         : null;
 
     const savedMeta = getSavedBuilderMeta(fallbackUrl, activeApkPath);
+    const apkCapabilities = activeApkPath ? inspectApkCapabilities(activeApkPath) : null;
 
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.json({
@@ -530,6 +532,7 @@ export function createAdminRouter(): Router {
         apkReady: Boolean(activeApkPath),
         apkSizeBytes: activeApkPath ? fs.statSync(activeApkPath).size : 0,
       },
+      apkCapabilities,
     });
   });
 

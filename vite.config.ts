@@ -62,7 +62,7 @@ export default defineConfig(() => {
       },
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['favicon.png', 'easycall-logo.png', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
+        includeAssets: ['favicon.png', 'easycall-logo.png', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png', 'easycall-sw-ext.js'],
         manifest: {
           id: '/',
           name: 'EASY CALL',
@@ -95,6 +95,7 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          importScripts: ['/easycall-sw-ext.js'],
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,jpg,wav}'],
           globIgnores: ['ota-manifest.json'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
