@@ -44,7 +44,16 @@ import { UpdateNotificationBanner } from './components/UpdateNotificationBanner'
 import { UserProfileModal } from './components/UserProfileModal';
 import { WelcomeAuth } from './components/WelcomeAuth';
 import { getLanguageMeta, translate, type TranslationKeys } from './i18n/translations';
-import { ApiRequestError, apiFetch, buildWsUrl, getAuthToken, initApiConfig, resolveApiUrl, setAuthToken } from './lib/api';
+import {
+  ApiRequestError,
+  apiFetch,
+  buildWsUrl,
+  getAuthToken,
+  initApiConfig,
+  readTokenFromIdb,
+  resolveApiUrl,
+  setAuthToken,
+} from './lib/api';
 import {
   applyLiveOtaUpdate,
   checkForLiveOtaUpdate,
@@ -58,6 +67,7 @@ import {
   getNativeCallDisplayStatus,
   getNativeDeviceContactsWithNames,
   getNativeFcmToken,
+  getNativeSessionAuth,
   hasMissingCallDisplayPermissions,
   hasMissingRequiredCallPermissions,
   hasNativeAndroidBridge,
@@ -75,14 +85,15 @@ import {
   buildHistoryRestorePayload,
   clearCachedSelfProfile,
   clearLocalHistory,
+  loadBestLocalHistory,
   loadCachedSelfProfile,
   loadLocalHistory,
   mergeCalls,
   mergeFriends,
   mergeHomeFeed,
+  mergeLocalSnapshots,
   mergeThreadMessages,
   migrateSelfUserId,
-  readHistoryFromIdb,
   removeHiddenChatFromLocalHistory,
   removePeerFromLocalHistory,
   saveCachedSelfProfile,
@@ -207,6 +218,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
   } | null>(null);
   const securityOverviewRef = useRef<SecurityOverview | null>(null);
   const sessionUnlockedRef = useRef<boolean>(false);
+  const sessionRestoringRef = useRef<boolean>(false);
   const lastActivityAtRef = useRef<number>(Date.now());
   const hiddenAtRef = useRef<number | null>(null);
   const handleSessionResetRef = useRef<(clearHistoryToo: boolean) => void>(() => {});
@@ -754,6 +766,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
 
   const refreshSecurityOverview = useCallback(
     async (applyLockGateOnBoot = false) => {
+      const tokenAtStart = getAuthToken();
       try {
         const res = await apiFetch<{ overview: SecurityOverview }>('/api/security/overview', {
           maxRetries: 1,
@@ -766,8 +779,15 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
           setAppLocked(true);
         }
       } catch (err) {
-        if (err instanceof ApiRequestError && (err.accountDeleted || err.sessionInvalid)) {
-          handleSessionResetRef.current(Boolean(err.accountDeleted));
+        if (err instanceof ApiRequestError && err.accountDeleted) {
+          handleSessionResetRef.current(true);
+        } else if (
+          err instanceof ApiRequestError &&
+          err.sessionInvalid &&
+          !sessionRestoringRef.current &&
+          getAuthToken() === tokenAtStart
+        ) {
+          void restoreSessionRef.current();
         }
       }
     },
@@ -849,6 +869,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
   }, []);
 
   const restoreSession = useCallback(async () => {
+    sessionRestoringRef.current = true;
     setSessionReconnectError(null);
     await initApiConfig();
     apiFetch<{ iceServers: RTCIceServer[] }>('/api/rtc-config')
@@ -859,15 +880,47 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       })
       .catch(() => {});
 
+    const tokenAtStart = getAuthToken();
     try {
       const hasCached = Boolean(loadCachedSelfProfile());
-      const res = await apiFetch<{ user: SelfUser; token?: string }>('/api/users/me', {
-        maxRetries: hasCached ? 2 : 3,
-        timeoutMs: 9000,
-      });
+      let res: { user: SelfUser; token?: string };
+      try {
+        res = await apiFetch<{ user: SelfUser; token?: string }>('/api/users/me', {
+          maxRetries: hasCached ? 2 : 3,
+          timeoutMs: 9000,
+        });
+      } catch (firstErr) {
+        let retryTok = getAuthToken();
+        if (!retryTok || retryTok === tokenAtStart) {
+          const nativeTok = hasNativeAndroidBridge() ? getNativeSessionAuth() : '';
+          if (nativeTok && nativeTok !== tokenAtStart) {
+            retryTok = nativeTok;
+          } else {
+            const idbTok = await readTokenFromIdb();
+            if (idbTok && idbTok !== tokenAtStart) {
+              retryTok = idbTok;
+            }
+          }
+        }
+        if (
+          firstErr instanceof ApiRequestError &&
+          firstErr.sessionInvalid &&
+          !firstErr.accountDeleted &&
+          retryTok &&
+          retryTok !== tokenAtStart
+        ) {
+          setAuthToken(retryTok);
+          res = await apiFetch<{ user: SelfUser; token?: string }>('/api/users/me', {
+            maxRetries: 1,
+            timeoutMs: 9000,
+          });
+        } else {
+          throw firstErr;
+        }
+      }
       const resolvedTok = res.token || getAuthToken();
       if (res.token) {
-        setAuthToken(res.token);
+        setAuthToken(res.token, res.user.id);
       }
       if (resolvedTok) {
         const apiBase = resolveApiUrl('');
@@ -907,6 +960,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         );
       }
     } finally {
+      sessionRestoringRef.current = false;
       setBooting(false);
     }
   }, [
@@ -917,6 +971,9 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     refreshPersonalization,
     setLanguage,
   ]);
+
+  const restoreSessionRef = useRef<() => Promise<void>>(async () => {});
+  restoreSessionRef.current = restoreSession;
 
   // Load ICE servers & attempt persistent session restore on launch
   useEffect(() => {
@@ -961,6 +1018,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
 
   const refreshAllData = useCallback(async () => {
     if (!user) return;
+    const tokenAtStart = getAuthToken();
     try {
       const [
         feedRes,
@@ -1022,11 +1080,21 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         typeof feedRes.hiddenChatsCount === 'number' ? feedRes.hiddenChatsCount : 0;
       setHiddenChatsCount(srvHiddenCount);
       const srvFeedPeerIds = new Set((feedRes.items || []).map((item) => item.peer.id));
+      const srvFeedPeerPhones = new Set(
+        (feedRes.items || []).map((item) => item.peer.phoneE164).filter(Boolean)
+      );
 
-      const localSnap = loadLocalHistory(user.phoneE164);
+      const bestLocal = await loadBestLocalHistory(user.phoneE164);
+      const localSnap = migrateSelfUserId(bestLocal, user.id);
       const filteredLocalFeed = localSnap.homeFeed.filter((item) => {
         if (nextBlocked.has(item.peer.id)) return false;
-        if (srvHiddenCount > 0 && !srvFeedPeerIds.has(item.peer.id)) return false;
+        if (
+          srvHiddenCount > 0 &&
+          !srvFeedPeerIds.has(item.peer.id) &&
+          (!item.peer.phoneE164 || !srvFeedPeerPhones.has(item.peer.phoneE164))
+        ) {
+          return false;
+        }
         return true;
       });
       const filteredLocalFriends = localSnap.friendsList.filter((f) => !nextBlocked.has(f.id));
@@ -1041,10 +1109,20 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         for (const [peerKey, srvThread] of Object.entries(snapRes.threads)) {
           if (!srvThread || !Array.isArray(srvThread.messages)) continue;
           const prevThread = mergedThreads[peerKey] || mergedThreads[srvThread.peerId];
+          const oldPeerId = prevThread?.peerId;
+          const nextPeerId = srvThread.peerId;
+          const normalizedPrevMessages =
+            prevThread?.messages && oldPeerId && nextPeerId && oldPeerId !== nextPeerId
+              ? prevThread.messages.map((m) => ({
+                  ...m,
+                  senderId: m.senderId === oldPeerId ? nextPeerId : m.senderId,
+                  receiverId: m.receiverId === oldPeerId ? nextPeerId : m.receiverId,
+                }))
+              : prevThread?.messages || [];
           mergedThreads[peerKey] = {
-            peerId: srvThread.peerId,
+            peerId: nextPeerId,
             peerPhone: srvThread.peerPhone || peerKey,
-            messages: mergeThreadMessages(srvThread.messages, prevThread?.messages || []),
+            messages: mergeThreadMessages(srvThread.messages, normalizedPrevMessages),
           };
         }
       }
@@ -1052,7 +1130,11 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         const srvThreadKeys = new Set(Object.keys(snapRes?.threads || {}));
         for (const [key, thread] of Object.entries(mergedThreads)) {
           if (key.startsWith('group:')) continue;
-          if (!srvThreadKeys.has(key) && (!thread?.peerId || !srvFeedPeerIds.has(thread.peerId))) {
+          if (
+            !srvThreadKeys.has(key) &&
+            (!thread?.peerId || !srvFeedPeerIds.has(thread.peerId)) &&
+            (!thread?.peerPhone || !srvFeedPeerPhones.has(thread.peerPhone))
+          ) {
             delete mergedThreads[key];
           }
         }
@@ -1102,6 +1184,11 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
 
       saveLocalHistory({
         selfUserId: user.id,
+        knownSelfIds: Array.from(new Set([...(localSnap.knownSelfIds || []), user.id])),
+        selfProfileSummary: {
+          displayName: user.displayName || localSnap.selfProfileSummary?.displayName || '',
+          bio: user.bio || localSnap.selfProfileSummary?.bio || '',
+        },
         phoneE164: user.phoneE164,
         homeFeed: mergedFeed,
         friendsList: mergedFriends,
@@ -1110,8 +1197,15 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         updatedAt: Date.now(),
       });
     } catch (err) {
-      if (err instanceof ApiRequestError && (err.accountDeleted || err.sessionInvalid)) {
-        handleSessionResetRef.current(Boolean(err.accountDeleted));
+      if (err instanceof ApiRequestError && err.accountDeleted) {
+        handleSessionResetRef.current(true);
+      } else if (
+        err instanceof ApiRequestError &&
+        err.sessionInvalid &&
+        !sessionRestoringRef.current &&
+        getAuthToken() === tokenAtStart
+      ) {
+        void restoreSessionRef.current();
       }
       // Ignore transient refresh failure; keep any loaded local history intact
     }
@@ -1396,29 +1490,28 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         await initApiConfig();
         if (cancelled) return;
 
-        const hasInlineLocalData =
-          activeLocalSnap.calls.length > 0 ||
-          Object.keys(activeLocalSnap.threads).length > 0 ||
-          activeLocalSnap.friendsList.length > 0 ||
-          activeLocalSnap.homeFeed.length > 0;
-        if (!hasInlineLocalData) {
-          const idbSnap = await readHistoryFromIdb(user.phoneE164);
-          if (!cancelled && idbSnap) {
-            const hasIdbData =
-              idbSnap.calls.length > 0 ||
-              Object.keys(idbSnap.threads).length > 0 ||
-              idbSnap.friendsList.length > 0 ||
-              idbSnap.homeFeed.length > 0;
-            if (hasIdbData) {
-              activeLocalSnap = migrateSelfUserId(idbSnap, user.id);
-              saveLocalHistory(activeLocalSnap);
-              if (activeLocalSnap.homeFeed.length > 0) setHomeFeed(activeLocalSnap.homeFeed);
-              if (activeLocalSnap.friendsList.length > 0) setFriendsList(activeLocalSnap.friendsList);
-              if (activeLocalSnap.calls.length > 0) setCalls(activeLocalSnap.calls);
-            }
-          }
-        }
+        const bestSnap = await loadBestLocalHistory(user.phoneE164);
         if (cancelled) return;
+        const migratedBest = migrateSelfUserId(bestSnap, user.id);
+        const hasBestData =
+          migratedBest.calls.length > 0 ||
+          Object.keys(migratedBest.threads).length > 0 ||
+          migratedBest.friendsList.length > 0 ||
+          migratedBest.homeFeed.length > 0;
+        if (hasBestData) {
+          activeLocalSnap = migratedBest;
+          saveLocalHistory({
+            ...activeLocalSnap,
+            selfUserId: user.id,
+            selfProfileSummary: {
+              displayName: user.displayName || activeLocalSnap.selfProfileSummary?.displayName || '',
+              bio: user.bio || activeLocalSnap.selfProfileSummary?.bio || '',
+            },
+          });
+          if (activeLocalSnap.homeFeed.length > 0) setHomeFeed(activeLocalSnap.homeFeed);
+          if (activeLocalSnap.friendsList.length > 0) setFriendsList(activeLocalSnap.friendsList);
+          if (activeLocalSnap.calls.length > 0) setCalls(activeLocalSnap.calls);
+        }
 
         const activeTok = getAuthToken();
         if (activeTok) {
@@ -1436,29 +1529,46 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
             activeLocalSnap.friendsList.length > 0 ||
             activeLocalSnap.homeFeed.length > 0;
           const payload = buildHistoryRestorePayload(activeLocalSnap, user.id);
+          const restoreDisplayName =
+            user.displayName || activeLocalSnap.selfProfileSummary?.displayName || '';
+          const restoreBio = user.bio || activeLocalSnap.selfProfileSummary?.bio || '';
           if (
             (hasLocalData &&
               (payload.calls.length > 0 ||
                 payload.messages.length > 0 ||
                 payload.peers.length > 0)) ||
-            Boolean(user.displayName) ||
-            Boolean(user.bio)
+            Boolean(restoreDisplayName) ||
+            Boolean(restoreBio)
           ) {
             try {
               await apiFetch<{ restoredCalls?: number; restoredMessages?: number }>(
                 '/api/history/restore',
                 {
                   method: 'POST',
-                  timeoutMs: 8000,
+                  timeoutMs: 10000,
                   body: JSON.stringify({
                     ...payload,
                     selfProfile: {
-                      displayName: user.displayName,
-                      bio: user.bio,
+                      displayName: restoreDisplayName,
+                      bio: restoreBio,
                     },
                   }),
                 }
               );
+              if (
+                !cancelled &&
+                ((!user.displayName && restoreDisplayName) || (!user.bio && restoreBio))
+              ) {
+                setUser((prev) =>
+                  prev && prev.id === user.id
+                    ? {
+                        ...prev,
+                        displayName: prev.displayName || restoreDisplayName,
+                        bio: prev.bio || restoreBio,
+                      }
+                    : prev
+                );
+              }
             } catch {
               if (historyRestoredPhoneRef.current === user.phoneE164) {
                 historyRestoredPhoneRef.current = null;
@@ -4164,7 +4274,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
             justAuthenticatedRef.current = true;
             sessionUnlockedRef.current = true;
             setAppLocked(false);
-            setAuthToken(tok);
+            setAuthToken(tok, u.id);
             const apiBase = resolveApiUrl('');
             if (/^https?:\/\//i.test(apiBase)) {
               syncNativeSessionAuth(apiBase, tok, u.id);
@@ -4223,6 +4333,27 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     clearCachedSelfProfile();
     if (clearHistoryToo && user) {
       clearLocalHistory(user.phoneE164);
+    } else if (!clearHistoryToo && user?.phoneE164) {
+      try {
+        const currentLocal = loadLocalHistory(user.phoneE164);
+        const flushedSnap = mergeLocalSnapshots(user.phoneE164, currentLocal, {
+          selfUserId: user.id,
+          knownSelfIds: [user.id],
+          selfProfileSummary: {
+            displayName: user.displayName || currentLocal.selfProfileSummary?.displayName || '',
+            bio: user.bio || currentLocal.selfProfileSummary?.bio || '',
+          },
+          phoneE164: user.phoneE164,
+          homeFeed,
+          friendsList,
+          calls,
+          threads: currentLocal.threads,
+          updatedAt: Date.now(),
+        });
+        saveLocalHistory(flushedSnap);
+      } catch {
+        // Ignore snapshot flush error on logout
+      }
     }
     cleanupCallMedia();
     clearNativeSessionAuth();

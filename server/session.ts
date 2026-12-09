@@ -4,6 +4,7 @@ import type { ParsedDeviceMetadata } from './deviceSecurity.ts';
 import {
   SESSION_TTL_MS,
   createSignedSessionToken,
+  hashTokenForLookupCandidates,
   hashWithServerSecret,
   verifySignedSessionTokenWithMeta,
 } from './security.ts';
@@ -11,6 +12,40 @@ import {
 const TOKEN_REFRESH_INTERVAL_MS = 12 * 60 * 60 * 1000;
 const SLIDING_RENEW_THRESHOLD_MS = SESSION_TTL_MS - TOKEN_REFRESH_INTERVAL_MS;
 const LAST_ACTIVE_THROTTLE_MS = 20 * 1000;
+const ROTATION_GRACE_MS = 5 * 60 * 1000;
+const MIN_ROTATION_INTERVAL_MS = 60 * 1000;
+
+const recentRotatedTokens = new Map<string, { rawToken: string; expiresAt: number }>();
+
+function rememberRotatedToken(sessionId: string, rawToken: string, now: number): void {
+  if (!sessionId || !rawToken) return;
+  if (recentRotatedTokens.size > 2000) {
+    for (const [k, v] of recentRotatedTokens.entries()) {
+      if (v.expiresAt <= now) recentRotatedTokens.delete(k);
+    }
+    if (recentRotatedTokens.size > 2000) {
+      recentRotatedTokens.clear();
+    }
+  }
+  recentRotatedTokens.set(sessionId, { rawToken, expiresAt: now + ROTATION_GRACE_MS });
+}
+
+function getRecentRotatedToken(sessionId: string, now: number): string | undefined {
+  if (!sessionId) return undefined;
+  const entry = recentRotatedTokens.get(sessionId);
+  if (!entry) return undefined;
+  if (entry.expiresAt <= now) {
+    recentRotatedTokens.delete(sessionId);
+    return undefined;
+  }
+  return entry.rawToken;
+}
+
+function forgetRotatedToken(sessionId: string | null | undefined): void {
+  if (sessionId) {
+    recentRotatedTokens.delete(sessionId);
+  }
+}
 
 export interface SessionRow {
   token_hash: string;
@@ -28,6 +63,8 @@ export interface SessionRow {
   location_label: string;
   device_fingerprint: string;
   is_new_device: number;
+  prev_token_hash?: string | null;
+  rotated_at?: number;
 }
 
 export interface DeviceSessionDto {
@@ -146,19 +183,21 @@ export function rotateSessionTokenForId(
   const res = db
     .prepare(
       `UPDATE sessions
-       SET token_hash = ?, expires_at = ?, last_active_at = ?
+       SET prev_token_hash = token_hash, rotated_at = ?, token_hash = ?, expires_at = ?, last_active_at = ?
        WHERE id = ? AND user_id = ? AND revoked_at IS NULL`
     )
-    .run(tokenHash, expiresAt, now, sessionId, user.id);
+    .run(now, tokenHash, expiresAt, now, sessionId, user.id);
   if (!res || Number(res.changes || 0) === 0) {
     return null;
   }
+  rememberRotatedToken(sessionId, rawToken, now);
   return rawToken;
 }
 
 export function resolveOrRestoreSessionUser(
   rawToken: string | null | undefined,
-  deviceMetaOrUa: ParsedDeviceMetadata | string = ''
+  deviceMetaOrUa: ParsedDeviceMetadata | string = '',
+  options?: { allowTokenRefresh?: boolean }
 ):
   | {
       user: UserRow;
@@ -175,7 +214,9 @@ export function resolveOrRestoreSessionUser(
   if (!trimmed) return null;
 
   const now = Date.now();
-  const tokenHash = hashWithServerSecret(trimmed);
+  const allowTokenRefresh = options?.allowTokenRefresh === true;
+  const candidateHashes = hashTokenForLookupCandidates(trimmed);
+  const tokenHash = candidateHashes[0];
 
   const verified = verifySignedSessionTokenWithMeta(trimmed);
   const payload = verified?.payload || null;
@@ -188,9 +229,10 @@ export function resolveOrRestoreSessionUser(
     if (deleted) return { accountDeleted: true };
   }
 
+  const hashPlaceholders = candidateHashes.map(() => '?').join(', ');
   const revoked = db
-    .prepare('SELECT 1 FROM revoked_tokens WHERE token_hash = ?')
-    .get(tokenHash);
+    .prepare(`SELECT 1 FROM revoked_tokens WHERE token_hash IN (${hashPlaceholders}) LIMIT 1`)
+    .get(...candidateHashes);
   if (revoked) return null;
 
   if (payload?.sid) {
@@ -206,15 +248,17 @@ export function resolveOrRestoreSessionUser(
     user: UserRow,
     sessionId: string,
     currentHash: string,
-    currentExpiresAt: number
+    currentExpiresAt: number,
+    lastRotatedAt = 0
   ): string | undefined => {
-    const currentDisplay = (user.display_name || '').slice(0, 60);
+    if (!allowTokenRefresh) return undefined;
+    if (lastRotatedAt && now - lastRotatedAt < MIN_ROTATION_INTERVAL_MS) {
+      return undefined;
+    }
     const needsRefresh =
       !payload ||
       usedFallbackSecret ||
       !payload.sid ||
-      now - payload.iat >= TOKEN_REFRESH_INTERVAL_MS ||
-      payload.dn !== currentDisplay ||
       payload.qt !== user.qr_token;
     if (!needsRefresh) return undefined;
 
@@ -224,16 +268,39 @@ export function resolveOrRestoreSessionUser(
 
     db.prepare(
       `UPDATE sessions
-       SET token_hash = ?, id = COALESCE(id, ?), expires_at = ?, last_active_at = ?
+       SET prev_token_hash = token_hash, rotated_at = ?, token_hash = ?, id = COALESCE(id, ?), expires_at = ?, last_active_at = ?
        WHERE token_hash = ?`
-    ).run(freshHash, sessionId, nextExpiresAt, now, currentHash);
+    ).run(now, freshHash, sessionId, nextExpiresAt, now, currentHash);
 
+    rememberRotatedToken(sessionId, freshToken, now);
     return freshToken;
   };
 
-  const existing = db
-    .prepare('SELECT * FROM sessions WHERE token_hash = ?')
-    .get(tokenHash) as SessionRow | undefined;
+  let existing = db
+    .prepare(`SELECT * FROM sessions WHERE token_hash IN (${hashPlaceholders}) LIMIT 1`)
+    .get(...candidateHashes) as SessionRow | undefined;
+  let matchedViaPriorSessionToken = false;
+
+  if (!existing) {
+    existing = db
+      .prepare(
+        `SELECT * FROM sessions
+         WHERE prev_token_hash IN (${hashPlaceholders})
+           AND revoked_at IS NULL
+           AND expires_at > ?
+           AND (? = 1 OR rotated_at > ?)
+         LIMIT 1`
+      )
+      .get(
+        ...candidateHashes,
+        now,
+        payload ? 1 : 0,
+        now - ROTATION_GRACE_MS
+      ) as SessionRow | undefined;
+    if (existing) {
+      matchedViaPriorSessionToken = true;
+    }
+  }
 
   if (existing) {
     if (existing.revoked_at !== null || existing.expires_at <= now) {
@@ -259,7 +326,7 @@ export function resolveOrRestoreSessionUser(
     let sessionId = existing.id || payload?.sid || '';
     if (!sessionId) {
       sessionId = crypto.randomUUID();
-      db.prepare('UPDATE sessions SET id = ? WHERE token_hash = ?').run(sessionId, tokenHash);
+      db.prepare('UPDATE sessions SET id = ? WHERE token_hash = ?').run(sessionId, existing.token_hash);
     }
 
     let expiresAt = existing.expires_at;
@@ -277,33 +344,71 @@ export function resolveOrRestoreSessionUser(
         `UPDATE sessions
          SET expires_at = ?, last_active_at = ?, location_label = ?
          WHERE token_hash = ?`
-      ).run(expiresAt, now, nextLocation.slice(0, 90), tokenHash);
+      ).run(expiresAt, now, nextLocation.slice(0, 90), existing.token_hash);
     }
 
-    const refreshedToken = maybeIssueFreshSignedToken(user, sessionId, tokenHash, expiresAt);
+    if (matchedViaPriorSessionToken) {
+      return {
+        user,
+        sessionId,
+        tokenHash: existing.token_hash,
+        expiresAt,
+        refreshedToken: allowTokenRefresh ? getRecentRotatedToken(sessionId, now) : undefined,
+      };
+    }
+
+    const refreshedToken = maybeIssueFreshSignedToken(
+      user,
+      sessionId,
+      existing.token_hash,
+      expiresAt,
+      Number(existing.rotated_at || 0)
+    );
     return {
       user,
       sessionId,
-      tokenHash: refreshedToken ? hashWithServerSecret(refreshedToken) : tokenHash,
+      tokenHash: refreshedToken ? hashWithServerSecret(refreshedToken) : existing.token_hash,
       expiresAt,
       refreshedToken,
     };
   }
 
-  // Fallback for signed tokens when session store was reset across container restarts / updates.
-  // Reject if a revoked session or previously rotated/revoked sid matches.
+  // Fallback for signed tokens when session store was reset across container restarts / updates,
+  // or when a client presents an earlier valid signed token for the same active un-revoked session.
+  // Always reject if revoked, expired, deleted, or mismatched user.
   if (!payload) return null;
 
   if (payload.sid) {
     const sidRow = db
-      .prepare('SELECT revoked_at, expires_at FROM sessions WHERE id = ?')
-      .get(payload.sid) as { revoked_at: number | null; expires_at: number } | undefined;
+      .prepare('SELECT * FROM sessions WHERE id = ?')
+      .get(payload.sid) as SessionRow | undefined;
     if (sidRow) {
-      if (sidRow.revoked_at !== null || sidRow.expires_at <= now) {
+      if (
+        sidRow.revoked_at !== null ||
+        sidRow.expires_at <= now ||
+        sidRow.user_id !== payload.uid
+      ) {
         return null;
       }
-      // If a session row exists with a newer rotated token_hash, reject old superseded tokens
-      return null;
+      const revokedSid = db
+        .prepare('SELECT 1 FROM revoked_sessions WHERE session_id = ?')
+        .get(payload.sid);
+      if (revokedSid) return null;
+      const deletedSidUser = db
+        .prepare('SELECT 1 FROM deleted_users WHERE user_id = ?')
+        .get(sidRow.user_id);
+      if (deletedSidUser) return { accountDeleted: true };
+      const sidUser = db.prepare('SELECT * FROM users WHERE id = ?').get(sidRow.user_id) as
+        | UserRow
+        | undefined;
+      if (!sidUser) return null;
+      return {
+        user: sidUser,
+        sessionId: payload.sid,
+        tokenHash: sidRow.token_hash,
+        expiresAt: sidRow.expires_at,
+        refreshedToken: allowTokenRefresh ? getRecentRotatedToken(payload.sid, now) : undefined,
+      };
     }
   }
 
@@ -313,8 +418,8 @@ export function resolveOrRestoreSessionUser(
 
   if (!user) {
     db.prepare(
-      `INSERT OR IGNORE INTO users (id, phone_e164, country_iso, country_code, display_name, language, qr_token, created_at, last_seen_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT OR IGNORE INTO users (id, phone_e164, country_iso, country_code, display_name, language, qr_token, phone_verified_at, created_at, last_seen_at, last_active_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       payload.uid,
       payload.ph,
@@ -324,6 +429,8 @@ export function resolveOrRestoreSessionUser(
       payload.lg,
       payload.qt,
       payload.iat,
+      payload.iat,
+      now,
       now
     );
     user = db
@@ -333,8 +440,8 @@ export function resolveOrRestoreSessionUser(
     if (!user) {
       const fallbackQr = `EC-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
       db.prepare(
-        `INSERT OR IGNORE INTO users (id, phone_e164, country_iso, country_code, display_name, language, qr_token, created_at, last_seen_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT OR IGNORE INTO users (id, phone_e164, country_iso, country_code, display_name, language, qr_token, phone_verified_at, created_at, last_seen_at, last_active_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         payload.uid,
         payload.ph,
@@ -344,6 +451,8 @@ export function resolveOrRestoreSessionUser(
         payload.lg,
         fallbackQr,
         payload.iat,
+        payload.iat,
+        now,
         now
       );
       user = db
@@ -468,12 +577,18 @@ export function revokeSessionByIdForUser(
 ): { found: boolean; revoked: boolean; alreadyRevoked: boolean } {
   const row = db
     .prepare(
-      `SELECT id, token_hash, expires_at, revoked_at
+      `SELECT id, token_hash, prev_token_hash, expires_at, revoked_at
        FROM sessions
        WHERE id = ? AND user_id = ?`
     )
     .get(targetSessionId, userId) as
-    | { id: string; token_hash: string; expires_at: number; revoked_at: number | null }
+    | {
+        id: string;
+        token_hash: string;
+        prev_token_hash?: string | null;
+        expires_at: number;
+        revoked_at: number | null;
+      }
     | undefined;
 
   if (!row) {
@@ -484,19 +599,27 @@ export function revokeSessionByIdForUser(
   }
 
   const now = Date.now();
-  db.prepare('UPDATE sessions SET revoked_at = ? WHERE id = ? AND user_id = ?').run(
+  forgetRotatedToken(row.id);
+  db.prepare('UPDATE sessions SET revoked_at = ?, prev_token_hash = NULL WHERE id = ? AND user_id = ?').run(
     now,
     row.id,
     userId
   );
+  const revExp = Math.max(row.expires_at, now + SESSION_TTL_MS);
   db.prepare(
     `INSERT OR REPLACE INTO revoked_tokens (token_hash, expires_at, revoked_at)
      VALUES (?, ?, ?)`
-  ).run(row.token_hash, Math.max(row.expires_at, now + SESSION_TTL_MS), now);
+  ).run(row.token_hash, revExp, now);
+  if (row.prev_token_hash) {
+    db.prepare(
+      `INSERT OR REPLACE INTO revoked_tokens (token_hash, expires_at, revoked_at)
+       VALUES (?, ?, ?)`
+    ).run(row.prev_token_hash, revExp, now);
+  }
   db.prepare(
     `INSERT OR REPLACE INTO revoked_sessions (session_id, expires_at, revoked_at)
      VALUES (?, ?, ?)`
-  ).run(row.id, Math.max(row.expires_at, now + SESSION_TTL_MS), now);
+  ).run(row.id, revExp, now);
 
   return { found: true, revoked: true, alreadyRevoked: false };
 }
@@ -507,16 +630,21 @@ export function revokeOtherSessionsForUser(
 ): { count: number; revokedSessionIds: string[] } {
   const rows = db
     .prepare(
-      `SELECT id, token_hash, expires_at
+      `SELECT id, token_hash, prev_token_hash, expires_at
        FROM sessions
        WHERE user_id = ? AND revoked_at IS NULL`
     )
-    .all(userId) as Array<{ id: string | null; token_hash: string; expires_at: number }>;
+    .all(userId) as Array<{
+    id: string | null;
+    token_hash: string;
+    prev_token_hash?: string | null;
+    expires_at: number;
+  }>;
 
   const now = Date.now();
   const revokedSessionIds: string[] = [];
 
-  const updateStmt = db.prepare('UPDATE sessions SET revoked_at = ? WHERE token_hash = ?');
+  const updateStmt = db.prepare('UPDATE sessions SET revoked_at = ?, prev_token_hash = NULL WHERE token_hash = ?');
   const insertTokenStmt = db.prepare(
     `INSERT OR REPLACE INTO revoked_tokens (token_hash, expires_at, revoked_at)
      VALUES (?, ?, ?)`
@@ -528,10 +656,15 @@ export function revokeOtherSessionsForUser(
 
   for (const row of rows) {
     if (currentSessionId && row.id === currentSessionId) continue;
+    forgetRotatedToken(row.id);
     updateStmt.run(now, row.token_hash);
-    insertTokenStmt.run(row.token_hash, Math.max(row.expires_at, now + SESSION_TTL_MS), now);
+    const revExp = Math.max(row.expires_at, now + SESSION_TTL_MS);
+    insertTokenStmt.run(row.token_hash, revExp, now);
+    if (row.prev_token_hash) {
+      insertTokenStmt.run(row.prev_token_hash, revExp, now);
+    }
     if (row.id) {
-      insertSidStmt.run(row.id, Math.max(row.expires_at, now + SESSION_TTL_MS), now);
+      insertSidStmt.run(row.id, revExp, now);
       revokedSessionIds.push(row.id);
     }
   }
@@ -544,26 +677,46 @@ export function revokeSessionToken(rawToken: string | null | undefined): string 
   const trimmed = rawToken.trim();
   if (!trimmed) return null;
   const now = Date.now();
-  const tokenHash = hashWithServerSecret(trimmed);
+  const candidateHashes = hashTokenForLookupCandidates(trimmed);
+  const hashPlaceholders = candidateHashes.map(() => '?').join(', ');
 
   const row = db
-    .prepare('SELECT id, expires_at FROM sessions WHERE token_hash = ?')
-    .get(tokenHash) as { id: string | null; expires_at: number } | undefined;
+    .prepare(
+      `SELECT id, token_hash, prev_token_hash, expires_at
+       FROM sessions
+       WHERE token_hash IN (${hashPlaceholders}) OR prev_token_hash IN (${hashPlaceholders})
+       LIMIT 1`
+    )
+    .get(...candidateHashes, ...candidateHashes) as
+    | { id: string | null; token_hash: string; prev_token_hash?: string | null; expires_at: number }
+    | undefined;
 
   const verified = verifySignedSessionTokenWithMeta(trimmed);
   const sessionId = row?.id || verified?.payload.sid || null;
+  forgetRotatedToken(sessionId);
 
-  db.prepare('UPDATE sessions SET revoked_at = ? WHERE token_hash = ?').run(now, tokenHash);
-  db.prepare(
+  if (row) {
+    db.prepare('UPDATE sessions SET revoked_at = ?, prev_token_hash = NULL WHERE token_hash = ?').run(
+      now,
+      row.token_hash
+    );
+  }
+  const revExp = Math.max(row?.expires_at || 0, now + SESSION_TTL_MS);
+  const insertRevStmt = db.prepare(
     `INSERT OR REPLACE INTO revoked_tokens (token_hash, expires_at, revoked_at)
      VALUES (?, ?, ?)`
-  ).run(tokenHash, Math.max(row?.expires_at || 0, now + SESSION_TTL_MS), now);
+  );
+  for (const h of candidateHashes) {
+    insertRevStmt.run(h, revExp, now);
+  }
+  if (row?.token_hash) insertRevStmt.run(row.token_hash, revExp, now);
+  if (row?.prev_token_hash) insertRevStmt.run(row.prev_token_hash, revExp, now);
 
   if (sessionId) {
     db.prepare(
       `INSERT OR REPLACE INTO revoked_sessions (session_id, expires_at, revoked_at)
        VALUES (?, ?, ?)`
-    ).run(sessionId, Math.max(row?.expires_at || 0, now + SESSION_TTL_MS), now);
+    ).run(sessionId, revExp, now);
   }
   return sessionId;
 }
@@ -571,8 +724,13 @@ export function revokeSessionToken(rawToken: string | null | undefined): string 
 export function revokeAllSessionsForDeletedUser(userId: string): string[] {
   const now = Date.now();
   const rows = db
-    .prepare('SELECT id, token_hash, expires_at FROM sessions WHERE user_id = ?')
-    .all(userId) as Array<{ id: string | null; token_hash: string; expires_at: number }>;
+    .prepare('SELECT id, token_hash, prev_token_hash, expires_at FROM sessions WHERE user_id = ?')
+    .all(userId) as Array<{
+    id: string | null;
+    token_hash: string;
+    prev_token_hash?: string | null;
+    expires_at: number;
+  }>;
 
   const insertRevoked = db.prepare(
     `INSERT OR REPLACE INTO revoked_tokens (token_hash, expires_at, revoked_at)
@@ -584,9 +742,14 @@ export function revokeAllSessionsForDeletedUser(userId: string): string[] {
   );
   const sids: string[] = [];
   for (const r of rows) {
-    insertRevoked.run(r.token_hash, Math.max(r.expires_at, now + SESSION_TTL_MS), now);
+    forgetRotatedToken(r.id);
+    const revExp = Math.max(r.expires_at, now + SESSION_TTL_MS);
+    insertRevoked.run(r.token_hash, revExp, now);
+    if (r.prev_token_hash) {
+      insertRevoked.run(r.prev_token_hash, revExp, now);
+    }
     if (r.id) {
-      insertRevokedSid.run(r.id, Math.max(r.expires_at, now + SESSION_TTL_MS), now);
+      insertRevokedSid.run(r.id, revExp, now);
       sids.push(r.id);
     }
   }

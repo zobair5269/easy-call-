@@ -98,7 +98,7 @@ function syncTokenToIdb(token: string | null): void {
   }
 }
 
-function readTokenFromIdb(): Promise<string | null> {
+export function readTokenFromIdb(): Promise<string | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
   return new Promise((resolve) => {
     let settled = false;
@@ -317,7 +317,7 @@ export async function initApiConfig(): Promise<void> {
   await apkConfigPromise;
 }
 
-export function setAuthToken(token: string | null) {
+export function setAuthToken(token: string | null, userId = '') {
   const cleaned = token && token.trim() ? token.trim() : null;
   inMemoryToken = cleaned;
   writeStoredTokenSync(cleaned);
@@ -325,7 +325,19 @@ export function setAuthToken(token: string | null) {
   if (cleaned && hasNativeAndroidBridge()) {
     const apiBase = resolveApiUrl('');
     if (/^https?:\/\//i.test(apiBase)) {
-      syncNativeSessionAuth(apiBase, cleaned, '');
+      let resolvedUid = userId;
+      if (!resolvedUid && typeof window !== 'undefined') {
+        try {
+          const rawProf = window.localStorage.getItem('easycall_self_profile_v1');
+          if (rawProf) {
+            const parsed = JSON.parse(rawProf) as { id?: unknown };
+            if (typeof parsed?.id === 'string') resolvedUid = parsed.id;
+          }
+        } catch {
+          // Ignore parse errors
+        }
+      }
+      syncNativeSessionAuth(apiBase, cleaned, resolvedUid);
     }
   }
 }
@@ -349,14 +361,14 @@ export function resolveApiUrl(path: string): string {
 
 export async function apiFetch<T>(
   path: string,
-  options: RequestInit & { maxRetries?: number; timeoutMs?: number } = {}
+  options: RequestInit & { maxRetries?: number; timeoutMs?: number; _retriedWithFreshToken?: boolean } = {}
 ): Promise<T> {
   if (isNativeApkOrigin() && !apkConfigLoaded) {
     await initApiConfig();
   }
 
   const activeToken = getAuthToken();
-  const { maxRetries = 1, timeoutMs, ...fetchOptions } = options;
+  const { maxRetries = 1, timeoutMs, _retriedWithFreshToken = false, ...fetchOptions } = options;
   const headers = new Headers(fetchOptions.headers || {});
   if (!headers.has('Content-Type') && fetchOptions.body && typeof fetchOptions.body === 'string') {
     headers.set('Content-Type', 'application/json');
@@ -432,16 +444,33 @@ export async function apiFetch<T>(
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const isSessionInvalid =
-      res.status === 401 &&
-      (data?.sessionInvalid === true ||
-        res.headers.get('X-EasyCall-Session') === 'invalid' ||
-        (typeof data?.error === 'string' &&
-          /session|authentication|account was deleted|account not found/i.test(data.error)));
     const isAccountDeleted =
       res.status === 401 &&
       (data?.accountDeleted === true ||
         res.headers.get('X-EasyCall-Account') === 'deleted');
+    const isSessionInvalid =
+      res.status === 401 &&
+      (isAccountDeleted ||
+        data?.sessionInvalid === true ||
+        res.headers.get('X-EasyCall-Session') === 'invalid');
+
+    if (res.status === 401 && !isAccountDeleted && !_retriedWithFreshToken) {
+      const nativeTok = hasNativeAndroidBridge() ? getNativeSessionAuth() : '';
+      const latestTok = getAuthToken();
+      const candidateTok =
+        latestTok && latestTok !== activeToken
+          ? latestTok
+          : nativeTok && nativeTok !== activeToken
+            ? nativeTok
+            : null;
+      if (candidateTok) {
+        setAuthToken(candidateTok);
+        return apiFetch<T>(path, {
+          ...options,
+          _retriedWithFreshToken: true,
+        });
+      }
+    }
 
     const message =
       typeof data?.error === 'string'

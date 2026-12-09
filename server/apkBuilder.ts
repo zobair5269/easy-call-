@@ -2547,7 +2547,12 @@ import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -2771,7 +2776,6 @@ public class MainActivity extends Activity {
             }
 
             registerAudioDeviceWatcher();
-            registerAudioDeviceWatcher();
             requestRuntimePermissions();
             webView.loadUrl(APP_ORIGIN);
         } catch (Throwable fatal) {
@@ -2782,12 +2786,6 @@ public class MainActivity extends Activity {
             tv.setBackgroundColor(Color.WHITE);
             setContentView(tv);
         }
-    }
-
-    @Override
-    protected void onDestroy() {
-        unregisterAudioDeviceWatcher();
-        super.onDestroy();
     }
 
     @Override
@@ -2895,6 +2893,74 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static String sanitizeHistoryKey(String phoneKey) {
+        if (phoneKey == null) return "";
+        String digits = phoneKey.trim().replaceAll("[^0-9+]", "");
+        return digits.isEmpty() ? "" : ("hist_" + digits);
+    }
+
+    private boolean writeDurableStoreFile(String fileName, String content) {
+        if (fileName == null || fileName.isEmpty() || content == null) return false;
+        try {
+            File target = new File(getFilesDir(), fileName);
+            File tmp = new File(getFilesDir(), fileName + ".tmp");
+            FileOutputStream fosTmp = new FileOutputStream(tmp);
+            try {
+                fosTmp.write(content.getBytes(StandardCharsets.UTF_8));
+                fosTmp.getFD().sync();
+            } finally {
+                fosTmp.close();
+            }
+            if (!tmp.renameTo(target)) {
+                FileOutputStream fosTarget = new FileOutputStream(target);
+                try {
+                    fosTarget.write(content.getBytes(StandardCharsets.UTF_8));
+                    fosTarget.getFD().sync();
+                } finally {
+                    fosTarget.close();
+                }
+                try {
+                    tmp.delete();
+                } catch (Throwable ignored) {
+                }
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private String readDurableStoreFile(String fileName) {
+        if (fileName == null || fileName.isEmpty()) return "";
+        try {
+            File target = new File(getFilesDir(), fileName);
+            if (!target.exists() || !target.isFile()) return "";
+            FileInputStream fis = new FileInputStream(target);
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            try {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = fis.read(buf)) != -1) {
+                    bos.write(buf, 0, n);
+                }
+                return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+            } finally {
+                fis.close();
+            }
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private void deleteDurableStoreFile(String fileName) {
+        if (fileName == null || fileName.isEmpty()) return;
+        try {
+            File target = new File(getFilesDir(), fileName);
+            if (target.exists()) target.delete();
+        } catch (Throwable ignored) {
+        }
+    }
+
     private class EasyCallBridge {
         @JavascriptInterface
         public void setSessionAuth(final String serverUrl, final String token, final String userId) {
@@ -2984,6 +3050,7 @@ public class MainActivity extends Activity {
         public void saveSelfProfile(final String json) {
             try {
                 if (json == null || json.trim().isEmpty()) return;
+                writeDurableStoreFile("easycall_self_profile_v1.json", json);
                 SharedPreferences prefs = getSharedPreferences("easycall_history_store", MODE_PRIVATE);
                 prefs.edit().putString("self_profile_v1", json).commit();
             } catch (Throwable ignored) {
@@ -2993,6 +3060,8 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String getSelfProfile() {
             try {
+                String fromFile = readDurableStoreFile("easycall_self_profile_v1.json");
+                if (fromFile != null && !fromFile.trim().isEmpty()) return fromFile;
                 SharedPreferences prefs = getSharedPreferences("easycall_history_store", MODE_PRIVATE);
                 String val = prefs.getString("self_profile_v1", "");
                 return val != null ? val : "";
@@ -3004,6 +3073,7 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void clearSelfProfile() {
             try {
+                deleteDurableStoreFile("easycall_self_profile_v1.json");
                 SharedPreferences prefs = getSharedPreferences("easycall_history_store", MODE_PRIVATE);
                 prefs.edit().remove("self_profile_v1").commit();
             } catch (Throwable ignored) {
@@ -3013,10 +3083,15 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void saveHistorySnapshot(final String phoneKey, final String json) {
             try {
-                if (phoneKey == null || phoneKey.trim().isEmpty() || json == null) return;
-                String safeKey = "hist_" + phoneKey.trim().replaceAll("[^0-9+]", "");
+                String safeKey = sanitizeHistoryKey(phoneKey);
+                if (safeKey.isEmpty() || json == null) return;
+                boolean wroteFile = writeDurableStoreFile("easycall_" + safeKey + ".json", json);
                 SharedPreferences prefs = getSharedPreferences("easycall_history_store", MODE_PRIVATE);
-                prefs.edit().putString(safeKey, json).commit();
+                if (!wroteFile || json.length() <= 250000) {
+                    prefs.edit().putString(safeKey, json).commit();
+                } else {
+                    prefs.edit().remove(safeKey).commit();
+                }
             } catch (Throwable ignored) {
             }
         }
@@ -3024,8 +3099,10 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String getHistorySnapshot(final String phoneKey) {
             try {
-                if (phoneKey == null || phoneKey.trim().isEmpty()) return "";
-                String safeKey = "hist_" + phoneKey.trim().replaceAll("[^0-9+]", "");
+                String safeKey = sanitizeHistoryKey(phoneKey);
+                if (safeKey.isEmpty()) return "";
+                String fromFile = readDurableStoreFile("easycall_" + safeKey + ".json");
+                if (fromFile != null && !fromFile.trim().isEmpty()) return fromFile;
                 SharedPreferences prefs = getSharedPreferences("easycall_history_store", MODE_PRIVATE);
                 String val = prefs.getString(safeKey, "");
                 return val != null ? val : "";
@@ -3037,8 +3114,9 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void clearHistorySnapshot(final String phoneKey) {
             try {
-                if (phoneKey == null || phoneKey.trim().isEmpty()) return;
-                String safeKey = "hist_" + phoneKey.trim().replaceAll("[^0-9+]", "");
+                String safeKey = sanitizeHistoryKey(phoneKey);
+                if (safeKey.isEmpty()) return;
+                deleteDurableStoreFile("easycall_" + safeKey + ".json");
                 SharedPreferences prefs = getSharedPreferences("easycall_history_store", MODE_PRIVATE);
                 prefs.edit().remove(safeKey).commit();
             } catch (Throwable ignored) {

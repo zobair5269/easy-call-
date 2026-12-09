@@ -18,6 +18,7 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.Settings;
 import android.view.WindowManager;
+import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.WebChromeClient;
@@ -25,6 +26,11 @@ import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
 import com.google.firebase.messaging.FirebaseMessaging;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import org.json.JSONObject;
@@ -104,7 +110,14 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onPause() {
         foregroundActive = false;
+        try { CookieManager.getInstance().flush(); } catch (Throwable ignored) {}
         super.onPause();
+    }
+
+    @Override
+    public void onStop() {
+        try { CookieManager.getInstance().flush(); } catch (Throwable ignored) {}
+        super.onStop();
     }
 
     @Override
@@ -358,15 +371,77 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    private static String sanitizeHistoryKey(String phoneKey) {
+        if (phoneKey == null) return "";
+        String digits = phoneKey.trim().replaceAll("[^0-9+]", "");
+        return digits.isEmpty() ? "" : ("hist_" + digits);
+    }
+
+    private boolean writeDurableStoreFile(String fileName, String content) {
+        if (fileName == null || fileName.isEmpty() || content == null) return false;
+        try {
+            File target = new File(getFilesDir(), fileName);
+            File tmp = new File(getFilesDir(), fileName + ".tmp");
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                fos.write(content.getBytes(StandardCharsets.UTF_8));
+                fos.getFD().sync();
+            }
+            if (!tmp.renameTo(target)) {
+                try (FileOutputStream fos = new FileOutputStream(target)) {
+                    fos.write(content.getBytes(StandardCharsets.UTF_8));
+                    fos.getFD().sync();
+                }
+                try { tmp.delete(); } catch (Throwable ignored) {}
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private String readDurableStoreFile(String fileName) {
+        if (fileName == null || fileName.isEmpty()) return "";
+        try {
+            File target = new File(getFilesDir(), fileName);
+            if (!target.exists() || !target.isFile()) return "";
+            try (FileInputStream fis = new FileInputStream(target);
+                 ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = fis.read(buf)) != -1) {
+                    bos.write(buf, 0, n);
+                }
+                return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+            }
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private void deleteDurableStoreFile(String fileName) {
+        if (fileName == null || fileName.isEmpty()) return;
+        try {
+            File target = new File(getFilesDir(), fileName);
+            if (target.exists()) target.delete();
+        } catch (Throwable ignored) {}
+    }
+
     private class EasyCallNativeBridge {
         @JavascriptInterface
         public void setSessionAuth(String serverUrl, String token, String userId) {
             SharedPreferences prefs = getSharedPreferences(CallNotificationHelper.PREFS_NAME, MODE_PRIVATE);
-            prefs.edit()
-                .putString("serverUrl", serverUrl != null ? serverUrl.trim() : "")
-                .putString("authToken", token != null ? token.trim() : "")
-                .putString("userId", userId != null ? userId.trim() : "")
-                .apply();
+            SharedPreferences.Editor editor = prefs.edit();
+            if (serverUrl != null && !serverUrl.trim().isEmpty()) {
+                editor.putString("serverUrl", serverUrl.trim());
+            }
+            if (token != null && !token.trim().isEmpty()) {
+                editor.putString("authToken", token.trim());
+            }
+            if (userId != null && !userId.trim().isEmpty()) {
+                editor.putString("userId", userId.trim());
+            }
+            editor.commit();
+            try { CookieManager.getInstance().flush(); } catch (Throwable ignored) {}
             String fcmTok = prefs.getString("fcmToken", "");
             if (fcmTok != null && !fcmTok.trim().isEmpty()) {
                 CallNotificationHelper.uploadFcmTokenIfAuthenticated(MainActivity.this, fcmTok);
@@ -381,7 +456,101 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public void clearSessionAuth() {
             getSharedPreferences(CallNotificationHelper.PREFS_NAME, MODE_PRIVATE)
-                .edit().remove("authToken").remove("userId").apply();
+                .edit().remove("authToken").remove("userId").commit();
+            try { CookieManager.getInstance().flush(); } catch (Throwable ignored) {}
+        }
+
+        @JavascriptInterface
+        public void saveSelfProfile(String json) {
+            try {
+                if (json == null || json.trim().isEmpty()) return;
+                writeDurableStoreFile("easycall_self_profile_v1.json", json);
+                SharedPreferences prefs = getSharedPreferences("easycall_history_store", MODE_PRIVATE);
+                prefs.edit().putString("self_profile_v1", json).commit();
+            } catch (Throwable ignored) {}
+        }
+
+        @JavascriptInterface
+        public String getSelfProfile() {
+            try {
+                String fromFile = readDurableStoreFile("easycall_self_profile_v1.json");
+                if (fromFile != null && !fromFile.trim().isEmpty()) return fromFile;
+                SharedPreferences prefs = getSharedPreferences("easycall_history_store", MODE_PRIVATE);
+                String val = prefs.getString("self_profile_v1", "");
+                return val != null ? val : "";
+            } catch (Throwable ignored) {
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public void clearSelfProfile() {
+            try {
+                deleteDurableStoreFile("easycall_self_profile_v1.json");
+                SharedPreferences prefs = getSharedPreferences("easycall_history_store", MODE_PRIVATE);
+                prefs.edit().remove("self_profile_v1").commit();
+            } catch (Throwable ignored) {}
+        }
+
+        @JavascriptInterface
+        public void saveHistorySnapshot(String phoneKey, String json) {
+            try {
+                String safeKey = sanitizeHistoryKey(phoneKey);
+                if (safeKey.isEmpty() || json == null) return;
+                boolean wroteFile = writeDurableStoreFile("easycall_" + safeKey + ".json", json);
+                SharedPreferences prefs = getSharedPreferences("easycall_history_store", MODE_PRIVATE);
+                if (!wroteFile || json.length() <= 250000) {
+                    prefs.edit().putString(safeKey, json).commit();
+                } else {
+                    prefs.edit().remove(safeKey).commit();
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        @JavascriptInterface
+        public String getHistorySnapshot(String phoneKey) {
+            try {
+                String safeKey = sanitizeHistoryKey(phoneKey);
+                if (safeKey.isEmpty()) return "";
+                String fromFile = readDurableStoreFile("easycall_" + safeKey + ".json");
+                if (fromFile != null && !fromFile.trim().isEmpty()) return fromFile;
+                SharedPreferences prefs = getSharedPreferences("easycall_history_store", MODE_PRIVATE);
+                String val = prefs.getString(safeKey, "");
+                return val != null ? val : "";
+            } catch (Throwable ignored) {
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public void clearHistorySnapshot(String phoneKey) {
+            try {
+                String safeKey = sanitizeHistoryKey(phoneKey);
+                if (safeKey.isEmpty()) return;
+                deleteDurableStoreFile("easycall_" + safeKey + ".json");
+                SharedPreferences prefs = getSharedPreferences("easycall_history_store", MODE_PRIVATE);
+                prefs.edit().remove(safeKey).commit();
+            } catch (Throwable ignored) {}
+        }
+
+        @JavascriptInterface
+        public void setNotificationPrefsJson(String json) {
+            try {
+                getSharedPreferences(CallNotificationHelper.PREFS_NAME, MODE_PRIVATE)
+                    .edit()
+                    .putString("notifPrefsJson", json != null ? json : "")
+                    .commit();
+            } catch (Throwable ignored) {}
+        }
+
+        @JavascriptInterface
+        public void setRingtone(String ringtoneId) {
+            try {
+                getSharedPreferences(CallNotificationHelper.PREFS_NAME, MODE_PRIVATE)
+                    .edit()
+                    .putString("ringtoneId", ringtoneId != null ? ringtoneId.trim() : "imo_velvet")
+                    .commit();
+            } catch (Throwable ignored) {}
         }
 
         @JavascriptInterface

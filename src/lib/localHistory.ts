@@ -62,6 +62,11 @@ export interface StoredThread {
 
 export interface LocalHistorySnapshot {
   selfUserId: string;
+  knownSelfIds?: string[];
+  selfProfileSummary?: {
+    displayName?: string;
+    bio?: string;
+  };
   phoneE164: string;
   homeFeed: HomeFeedItem[];
   friendsList: PublicUser[];
@@ -73,6 +78,7 @@ export interface LocalHistorySnapshot {
 function emptySnapshot(phoneE164: string, selfUserId = ''): LocalHistorySnapshot {
   return {
     selfUserId,
+    knownSelfIds: selfUserId ? [selfUserId] : [],
     phoneE164,
     homeFeed: [],
     friendsList: [],
@@ -82,35 +88,126 @@ function emptySnapshot(phoneE164: string, selfUserId = ''): LocalHistorySnapshot
   };
 }
 
-export function loadLocalHistory(phoneE164: string): LocalHistorySnapshot {
-  if (!phoneE164) return emptySnapshot('');
-  const key = STORAGE_PREFIX + phoneE164;
-  let raw = '';
-  try {
-    raw = window.localStorage.getItem(key) || '';
-  } catch {
-    raw = '';
-  }
-  if (!raw) {
-    raw = getNativeHistorySnapshot(phoneE164);
-  }
-  if (!raw) return emptySnapshot(phoneE164);
-
+function parseRawSnapshot(phoneE164: string, raw: string): LocalHistorySnapshot | null {
+  if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as Partial<LocalHistorySnapshot>;
+    const selfUserId = typeof parsed.selfUserId === 'string' ? parsed.selfUserId : '';
+    const knownSet = new Set<string>();
+    if (Array.isArray(parsed.knownSelfIds)) {
+      for (const id of parsed.knownSelfIds) {
+        if (typeof id === 'string' && id) knownSet.add(id);
+      }
+    }
+    if (selfUserId) knownSet.add(selfUserId);
+    const summary =
+      parsed.selfProfileSummary && typeof parsed.selfProfileSummary === 'object'
+        ? {
+            displayName:
+              typeof parsed.selfProfileSummary.displayName === 'string'
+                ? parsed.selfProfileSummary.displayName
+                : undefined,
+            bio:
+              typeof parsed.selfProfileSummary.bio === 'string'
+                ? parsed.selfProfileSummary.bio
+                : undefined,
+          }
+        : undefined;
     return {
-      selfUserId: typeof parsed.selfUserId === 'string' ? parsed.selfUserId : '',
+      selfUserId,
+      knownSelfIds: Array.from(knownSet),
+      ...(summary ? { selfProfileSummary: summary } : {}),
       phoneE164,
       homeFeed: Array.isArray(parsed.homeFeed) ? parsed.homeFeed : [],
       friendsList: Array.isArray(parsed.friendsList) ? parsed.friendsList : [],
       calls: Array.isArray(parsed.calls) ? parsed.calls : [],
       threads:
         parsed.threads && typeof parsed.threads === 'object' ? parsed.threads : {},
-      updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
+      updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0,
     };
   } catch {
-    return emptySnapshot(phoneE164);
+    return null;
   }
+}
+
+export function mergeLocalSnapshots(
+  phoneE164: string,
+  ...candidates: Array<LocalHistorySnapshot | null | undefined>
+): LocalHistorySnapshot {
+  const valid = candidates.filter((c): c is LocalHistorySnapshot => Boolean(c));
+  if (valid.length === 0) return emptySnapshot(phoneE164);
+
+  valid.sort((a, b) => Number(a.updatedAt || 0) - Number(b.updatedAt || 0));
+  const knownSet = new Set<string>();
+  let selfUserId = '';
+  let homeFeed: HomeFeedItem[] = [];
+  let friendsList: PublicUser[] = [];
+  let calls: CallRecordItem[] = [];
+  const threads: Record<string, StoredThread> = {};
+  let selfProfileSummary: { displayName?: string; bio?: string } | undefined;
+  let maxUpdatedAt = 0;
+
+  for (const snap of valid) {
+    if (snap.selfUserId) {
+      selfUserId = snap.selfUserId;
+      knownSet.add(snap.selfUserId);
+    }
+    if (Array.isArray(snap.knownSelfIds)) {
+      for (const id of snap.knownSelfIds) {
+        if (id) knownSet.add(id);
+      }
+    }
+    if (snap.selfProfileSummary?.displayName || snap.selfProfileSummary?.bio) {
+      selfProfileSummary = {
+        displayName: snap.selfProfileSummary.displayName || selfProfileSummary?.displayName,
+        bio: snap.selfProfileSummary.bio || selfProfileSummary?.bio,
+      };
+    }
+    homeFeed = mergeHomeFeed(snap.homeFeed || [], homeFeed);
+    friendsList = mergeFriends(snap.friendsList || [], friendsList);
+    calls = mergeCalls(snap.calls || [], calls);
+    for (const [k, thread] of Object.entries(snap.threads || {})) {
+      if (!thread || !Array.isArray(thread.messages)) continue;
+      const key =
+        k.startsWith('group:')
+          ? k
+          : thread.peerPhone || (k.startsWith('+') ? k : k);
+      const prev = threads[key];
+      threads[key] = {
+        peerId: thread.peerId || prev?.peerId || '',
+        peerPhone: thread.peerPhone || prev?.peerPhone || (key.startsWith('+') ? key : ''),
+        messages: mergeThreadMessages(thread.messages, prev?.messages || []),
+      };
+    }
+    maxUpdatedAt = Math.max(maxUpdatedAt, Number(snap.updatedAt || 0));
+  }
+
+  return {
+    selfUserId,
+    knownSelfIds: Array.from(knownSet),
+    ...(selfProfileSummary ? { selfProfileSummary } : {}),
+    phoneE164,
+    homeFeed,
+    friendsList,
+    calls,
+    threads,
+    updatedAt: maxUpdatedAt || Date.now(),
+  };
+}
+
+export function loadLocalHistory(phoneE164: string): LocalHistorySnapshot {
+  if (!phoneE164) return emptySnapshot('');
+  const key = STORAGE_PREFIX + phoneE164;
+  let lsRaw = '';
+  try {
+    lsRaw = window.localStorage.getItem(key) || '';
+  } catch {
+    lsRaw = '';
+  }
+  const nativeRaw = getNativeHistorySnapshot(phoneE164);
+  const lsSnap = parseRawSnapshot(phoneE164, lsRaw);
+  const nativeSnap = parseRawSnapshot(phoneE164, nativeRaw);
+  return mergeLocalSnapshots(phoneE164, lsSnap, nativeSnap);
 }
 
 function syncHistoryToIdb(phoneE164: string, snapshot: LocalHistorySnapshot | null): void {
@@ -194,17 +291,8 @@ export function readHistoryFromIdb(phoneE164: string): Promise<LocalHistorySnaps
               return;
             }
             try {
-              const parsed = JSON.parse(raw) as Partial<LocalHistorySnapshot>;
-              finish({
-                selfUserId: typeof parsed.selfUserId === 'string' ? parsed.selfUserId : '',
-                phoneE164,
-                homeFeed: Array.isArray(parsed.homeFeed) ? parsed.homeFeed : [],
-                friendsList: Array.isArray(parsed.friendsList) ? parsed.friendsList : [],
-                calls: Array.isArray(parsed.calls) ? parsed.calls : [],
-                threads:
-                  parsed.threads && typeof parsed.threads === 'object' ? parsed.threads : {},
-                updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
-              });
+              const parsed = parseRawSnapshot(phoneE164, raw);
+              finish(parsed);
             } catch {
               finish(null);
             }
@@ -226,10 +314,20 @@ export function readHistoryFromIdb(phoneE164: string): Promise<LocalHistorySnaps
   });
 }
 
+export async function loadBestLocalHistory(phoneE164: string): Promise<LocalHistorySnapshot> {
+  if (!phoneE164) return emptySnapshot('');
+  const syncSnap = loadLocalHistory(phoneE164);
+  const idbSnap = await readHistoryFromIdb(phoneE164);
+  return mergeLocalSnapshots(phoneE164, syncSnap, idbSnap);
+}
+
 export function saveLocalHistory(snapshot: LocalHistorySnapshot): void {
   if (!snapshot.phoneE164) return;
+  const knownSet = new Set<string>(snapshot.knownSelfIds || []);
+  if (snapshot.selfUserId) knownSet.add(snapshot.selfUserId);
   const trimmed: LocalHistorySnapshot = {
     ...snapshot,
+    knownSelfIds: Array.from(knownSet),
     homeFeed: snapshot.homeFeed.slice(0, 200),
     friendsList: snapshot.friendsList.slice(0, 300),
     calls: snapshot.calls.slice(0, 200),
@@ -240,7 +338,7 @@ export function saveLocalHistory(snapshot: LocalHistorySnapshot): void {
     try {
       window.localStorage.setItem(STORAGE_PREFIX + snapshot.phoneE164, json);
     } catch {
-      // Ignore quota errors
+      // Ignore quota errors (IndexedDB & Native still store full snapshot)
     }
     saveNativeHistorySnapshot(snapshot.phoneE164, json);
     syncHistoryToIdb(snapshot.phoneE164, trimmed);
@@ -334,33 +432,57 @@ export function migrateSelfUserId(
   snap: LocalHistorySnapshot,
   newSelfUserId: string
 ): LocalHistorySnapshot {
-  if (!snap.selfUserId || !newSelfUserId || snap.selfUserId === newSelfUserId) {
+  if (!newSelfUserId) {
     return snap;
   }
-  const oldId = snap.selfUserId;
+  const oldIdSet = new Set<string>(snap.knownSelfIds || []);
+  if (snap.selfUserId) oldIdSet.add(snap.selfUserId);
+  oldIdSet.delete(newSelfUserId);
+
+  if (oldIdSet.size === 0) {
+    if (snap.selfUserId === newSelfUserId) return snap;
+    return {
+      ...snap,
+      selfUserId: newSelfUserId,
+      knownSelfIds: Array.from(new Set([...(snap.knownSelfIds || []), newSelfUserId])),
+    };
+  }
+
+  let changed = snap.selfUserId !== newSelfUserId;
   const nextThreads: Record<string, StoredThread> = {};
   for (const [key, thread] of Object.entries(snap.threads)) {
     nextThreads[key] = {
       ...thread,
-      messages: thread.messages.map((m) => ({
-        ...m,
-        senderId: m.senderId === oldId ? newSelfUserId : m.senderId,
-        receiverId: m.receiverId === oldId ? newSelfUserId : m.receiverId,
-      })),
+      messages: thread.messages.map((m) => {
+        const senderIsOld = oldIdSet.has(m.senderId);
+        const receiverIsOld = oldIdSet.has(m.receiverId);
+        if (senderIsOld || receiverIsOld) changed = true;
+        return {
+          ...m,
+          senderId: senderIsOld ? newSelfUserId : m.senderId,
+          receiverId: receiverIsOld ? newSelfUserId : m.receiverId,
+        };
+      }),
     };
   }
-  const nextFeed = snap.homeFeed.map((item) =>
-    item.lastMessage && item.lastMessage.senderId === oldId
-      ? { ...item, lastMessage: { ...item.lastMessage, senderId: newSelfUserId } }
-      : item
-  );
+  const nextFeed = snap.homeFeed.map((item) => {
+    if (item.lastMessage && oldIdSet.has(item.lastMessage.senderId)) {
+      changed = true;
+      return { ...item, lastMessage: { ...item.lastMessage, senderId: newSelfUserId } };
+    }
+    return item;
+  });
+  const knownIds = Array.from(new Set([...(snap.knownSelfIds || []), newSelfUserId, ...oldIdSet]));
   const updated: LocalHistorySnapshot = {
     ...snap,
     selfUserId: newSelfUserId,
+    knownSelfIds: knownIds,
     homeFeed: nextFeed,
     threads: nextThreads,
   };
-  saveLocalHistory(updated);
+  if (changed) {
+    saveLocalHistory(updated);
+  }
   return updated;
 }
 
@@ -575,6 +697,15 @@ export function buildHistoryRestorePayload(
     senderIsSelf: boolean;
     body: string;
     imageUrl: string | null;
+    msgType?: string;
+    mediaUrl?: string | null;
+    mediaMime?: string | null;
+    mediaName?: string | null;
+    mediaSize?: number;
+    mediaDurationSec?: number;
+    replyToId?: string | null;
+    forwardedFromId?: string | null;
+    clientMsgId?: string;
     status: string;
     createdAt: number;
   }>;
@@ -644,21 +775,33 @@ export function buildHistoryRestorePayload(
     senderIsSelf: boolean;
     body: string;
     imageUrl: string | null;
+    msgType?: string;
+    mediaUrl?: string | null;
+    mediaMime?: string | null;
+    mediaName?: string | null;
+    mediaSize?: number;
+    mediaDurationSec?: number;
+    replyToId?: string | null;
+    forwardedFromId?: string | null;
+    clientMsgId?: string;
     status: string;
     createdAt: number;
   }> = [];
 
-  const oldSelfId = snap.selfUserId || currentSelfUserId;
+  const knownSelfSet = new Set<string>(snap.knownSelfIds || []);
+  if (snap.selfUserId) knownSelfSet.add(snap.selfUserId);
+  if (currentSelfUserId) knownSelfSet.add(currentSelfUserId);
+
   for (const [key, thread] of Object.entries(snap.threads)) {
+    if (key.startsWith('group:')) continue;
     const peerInfo =
       (thread.peerPhone ? peersByPhone.get(thread.peerPhone) : undefined) ||
       peerById.get(thread.peerId);
     const peerPhone = thread.peerPhone || peerInfo?.phoneE164 || (key.startsWith('+') ? key : '');
     if (!peerPhone) continue;
-    for (const m of thread.messages) {
+    for (const m of thread.messages.slice(-150)) {
       const senderIsSelf =
-        m.senderId === currentSelfUserId ||
-        m.senderId === oldSelfId ||
+        knownSelfSet.has(m.senderId) ||
         (m.receiverId === thread.peerId && m.senderId !== thread.peerId);
       messages.push({
         id: m.id,
@@ -666,15 +809,26 @@ export function buildHistoryRestorePayload(
         senderIsSelf,
         body: m.body,
         imageUrl: m.imageUrl,
+        ...(m.msgType ? { msgType: m.msgType } : {}),
+        ...(m.mediaUrl ? { mediaUrl: m.mediaUrl } : {}),
+        ...(m.mediaMime ? { mediaMime: m.mediaMime } : {}),
+        ...(m.mediaName ? { mediaName: m.mediaName } : {}),
+        ...(typeof m.mediaSize === 'number' ? { mediaSize: m.mediaSize } : {}),
+        ...(typeof m.mediaDurationSec === 'number' ? { mediaDurationSec: m.mediaDurationSec } : {}),
+        ...(m.replyTo?.id ? { replyToId: m.replyTo.id } : {}),
+        ...(m.forwardedFromId ? { forwardedFromId: m.forwardedFromId } : {}),
+        ...(m.clientMsgId ? { clientMsgId: m.clientMsgId } : {}),
         status: m.status,
         createdAt: m.createdAt,
       });
     }
   }
 
+  messages.sort((a, b) => a.createdAt - b.createdAt);
+
   return {
-    peers: Array.from(peersByPhone.values()).slice(0, 200),
-    calls: calls.slice(0, 200),
-    messages: messages.slice(-500),
+    peers: Array.from(peersByPhone.values()).slice(0, 300),
+    calls: calls.slice(0, 300),
+    messages: messages.slice(-3000),
   };
 }

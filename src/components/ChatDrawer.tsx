@@ -63,7 +63,9 @@ import {
   getLocalMessagesForGroup,
   getLocalMessagesForPeer,
   getMessageDraft,
+  loadBestLocalHistory,
   mergeThreadMessages,
+  migrateSelfUserId,
   removeHiddenChatFromLocalHistory,
   saveLocalMessagesForGroup,
   saveLocalMessagesForPeer,
@@ -399,6 +401,16 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
       const cached = getLocalMessagesForGroup(selfUser.phoneE164, group.id);
       setMessages(cached);
       setText(getMessageDraft(draftSelfKey, { id: `group:${group.id}`, phoneE164: '' }));
+      let latestCached = cached;
+      void loadBestLocalHistory(selfUser.phoneE164).then((bestSnap) => {
+        if (!active) return;
+        const migrated = migrateSelfUserId(bestSnap, selfUser.id);
+        const bestMsgs = migrated.threads[`group:${group.id}`]?.messages || [];
+        if (bestMsgs.length > latestCached.length) {
+          latestCached = mergeThreadMessages(bestMsgs, latestCached);
+          setMessages((prev) => mergeThreadMessages(prev, latestCached));
+        }
+      });
 
       apiFetch<{
         messages: ChatMessage[];
@@ -408,8 +420,7 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
       }>(`/api/groups/${group.id}/messages?limit=40`)
         .then((res) => {
           if (!active) return;
-          const failedLocal = cached.filter((c) => c.localFailed);
-          const merged = mergeThreadMessages(res.messages || [], failedLocal);
+          const merged = mergeThreadMessages(res.messages || [], latestCached);
           setMessages(merged);
           setHasMore(Boolean(res.hasMore));
           setNextBefore(res.nextBefore ?? null);
@@ -418,7 +429,7 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
           onMessagesChanged?.();
         })
         .catch((err) => {
-          if (active && cached.length === 0) {
+          if (active && latestCached.length === 0) {
             setError(err instanceof Error ? err.message : 'Unable to load group chat.');
           }
         });
@@ -440,6 +451,21 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
       const cached = skipCached ? [] : getLocalMessagesForPeer(selfUser.phoneE164, friend);
       setMessages(cached);
       setText(skipCached ? '' : getMessageDraft(draftSelfKey, friend));
+      let latestCached = cached;
+      if (!skipCached) {
+        void loadBestLocalHistory(selfUser.phoneE164).then((bestSnap) => {
+          if (!active) return;
+          const migrated = migrateSelfUserId(bestSnap, selfUser.id);
+          const bestMsgs =
+            (friend.phoneE164 ? migrated.threads[friend.phoneE164]?.messages : undefined) ||
+            migrated.threads[friend.id]?.messages ||
+            [];
+          if (bestMsgs.length > latestCached.length) {
+            latestCached = mergeThreadMessages(bestMsgs, latestCached);
+            setMessages((prev) => mergeThreadMessages(prev, latestCached));
+          }
+        });
+      }
 
       apiFetch<{
         messages: ChatMessage[];
@@ -458,8 +484,10 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
       })
         .then((res) => {
           if (!active) return;
-          const failedLocal = cached.filter((c) => c.localFailed);
-          const merged = mergeThreadMessages(res.messages || [], failedLocal);
+          const isHiddenNow = Boolean(res.preferences?.isHidden);
+          const merged = isHiddenNow
+            ? res.messages || []
+            : mergeThreadMessages(res.messages || [], latestCached);
           setMessages(merged);
           setHasMore(Boolean(res.hasMore));
           setNextBefore(res.nextBefore ?? null);
@@ -490,7 +518,7 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
             setMessages([]);
             return;
           }
-          if (cached.length === 0) {
+          if (latestCached.length === 0) {
             setError(err instanceof Error ? err.message : 'Unable to load chat.');
           }
         });

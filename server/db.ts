@@ -617,11 +617,20 @@ try {
   if (!sNames.has('is_new_device')) {
     db.exec('ALTER TABLE sessions ADD COLUMN is_new_device INTEGER NOT NULL DEFAULT 0');
   }
+  if (!sNames.has('prev_token_hash')) {
+    db.exec('ALTER TABLE sessions ADD COLUMN prev_token_hash TEXT');
+  }
+  if (!sNames.has('rotated_at')) {
+    db.exec('ALTER TABLE sessions ADD COLUMN rotated_at INTEGER NOT NULL DEFAULT 0');
+  }
   db.exec(
     'CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_id ON sessions(id) WHERE id IS NOT NULL'
   );
   db.exec(
     'CREATE INDEX IF NOT EXISTS idx_sessions_user_active ON sessions(user_id, revoked_at, last_active_at DESC)'
+  );
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_sessions_prev_token ON sessions(prev_token_hash) WHERE prev_token_hash IS NOT NULL'
   );
 } catch {
   // Ignore migration if already applied

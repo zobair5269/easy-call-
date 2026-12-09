@@ -260,7 +260,9 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
 
   const now = Date.now();
   const deviceMeta = extractDeviceMetadata(req);
-  const resolved = resolveOrRestoreSessionUser(token, deviceMeta);
+  const resolved = resolveOrRestoreSessionUser(token, deviceMeta, {
+    allowTokenRefresh: req.path !== '/events/stream',
+  });
 
   if (!resolved) {
     res.setHeader('X-EasyCall-Session', 'invalid');
@@ -2939,9 +2941,9 @@ export function createApiRouter(): Router {
         );
       }
     }
-    const rawPeers = Array.isArray(req.body?.peers) ? req.body.peers.slice(0, 200) : [];
-    const rawCalls = Array.isArray(req.body?.calls) ? req.body.calls.slice(0, 200) : [];
-    const rawMessages = Array.isArray(req.body?.messages) ? req.body.messages.slice(0, 500) : [];
+    const rawPeers = Array.isArray(req.body?.peers) ? req.body.peers.slice(0, 300) : [];
+    const rawCalls = Array.isArray(req.body?.calls) ? req.body.calls.slice(0, 300) : [];
+    const rawMessages = Array.isArray(req.body?.messages) ? req.body.messages.slice(0, 3000) : [];
 
     const peerByPhone = new Map<string, UserRow>();
     const selectByPhone = db.prepare('SELECT * FROM users WHERE phone_e164 = ?');
@@ -3031,9 +3033,15 @@ export function createApiRouter(): Router {
        WHERE id = ? OR (sender_id = ? AND receiver_id = ? AND created_at = ? AND body = ?)`
     );
     const insertMsg = db.prepare(
-      `INSERT OR IGNORE INTO messages (id, sender_id, receiver_id, body, image_id, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
+      `INSERT OR IGNORE INTO messages (
+         id, sender_id, receiver_id, body, image_id, status, created_at,
+         client_msg_id, msg_type, media_upload_id, media_mime, media_name,
+         media_size, media_duration_sec, reply_to_id, forwarded_from_id
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
+
+    const allowedMsgTypes = new Set(['text', 'image', 'video', 'audio', 'file', 'system']);
 
     for (const m of rawMessages) {
       if (!m || typeof m !== 'object') continue;
@@ -3055,8 +3063,33 @@ export function createApiRouter(): Router {
           imageId = match[1];
         }
       }
-      if (!body && !imageId) {
-        body = '[Photo]';
+      let mediaUploadId: string | null = null;
+      if (typeof m.mediaUploadId === 'string' && findUpload.get(m.mediaUploadId)) {
+        mediaUploadId = m.mediaUploadId;
+      } else if (typeof m.mediaUrl === 'string') {
+        const match = m.mediaUrl.match(/\/api\/uploads\/([0-9a-f-]{36})/i);
+        if (match && findUpload.get(match[1])) {
+          mediaUploadId = match[1];
+        }
+      }
+
+      const rawType = typeof m.msgType === 'string' ? m.msgType.trim().toLowerCase() : '';
+      const normalizedType = rawType === 'voice' ? 'audio' : rawType;
+      const msgType = allowedMsgTypes.has(normalizedType)
+        ? normalizedType
+        : imageId
+          ? 'image'
+          : 'text';
+
+      if (!body && !imageId && !mediaUploadId) {
+        body =
+          msgType === 'audio'
+            ? '[Voice message]'
+            : msgType === 'video'
+              ? '[Video]'
+              : msgType === 'file'
+                ? '[File]'
+                : '[Photo]';
       }
       const msgStatus = m.status === 'read' || m.status === 'delivered' ? m.status : 'sent';
       const msgId =
@@ -3064,8 +3097,43 @@ export function createApiRouter(): Router {
           ? m.id
           : crypto.randomUUID();
 
+      const clientMsgId =
+        typeof m.clientMsgId === 'string' && m.clientMsgId.trim()
+          ? m.clientMsgId.trim().slice(0, 80)
+          : null;
+      const mediaMime = typeof m.mediaMime === 'string' ? m.mediaMime.slice(0, 120) : null;
+      const mediaName = typeof m.mediaName === 'string' ? m.mediaName.slice(0, 200) : null;
+      const mediaSize = Number.isFinite(Number(m.mediaSize))
+        ? Math.max(0, Math.floor(Number(m.mediaSize)))
+        : 0;
+      const mediaDurationSec = Number.isFinite(Number(m.mediaDurationSec))
+        ? Math.max(0, Number(m.mediaDurationSec))
+        : 0;
+      const replyToId = typeof m.replyToId === 'string' && m.replyToId ? m.replyToId.slice(0, 64) : null;
+      const forwardedFromId =
+        typeof m.forwardedFromId === 'string' && m.forwardedFromId
+          ? m.forwardedFromId.slice(0, 64)
+          : null;
+
       if (findExistingMsg.get(msgId, senderId, receiverId, createdAt, body)) continue;
-      insertMsg.run(msgId, senderId, receiverId, body, imageId, msgStatus, createdAt);
+      insertMsg.run(
+        msgId,
+        senderId,
+        receiverId,
+        body,
+        imageId,
+        msgStatus,
+        createdAt,
+        clientMsgId,
+        msgType,
+        mediaUploadId,
+        mediaMime,
+        mediaName,
+        mediaSize,
+        mediaDurationSec,
+        replyToId,
+        forwardedFromId
+      );
       restoredMessages += 1;
     }
 

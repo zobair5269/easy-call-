@@ -14,6 +14,10 @@ function deriveRenderFallbackSecret(): string | null {
 
 function resolveServerSecrets(): { primary: string; accepted: string[] } {
   const envSecret = process.env.SESSION_SECRET?.trim();
+  const prevEnvSecrets = (process.env.SESSION_PREV_SECRETS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
   const renderSecret = deriveRenderFallbackSecret();
   let dbSecret: string | null = null;
 
@@ -41,6 +45,9 @@ function resolveServerSecrets(): { primary: string; accepted: string[] } {
 
   const primary = envSecret || renderSecret || dbSecret || crypto.randomBytes(32).toString('hex');
   const acceptedSet = new Set<string>([primary]);
+  for (const prev of prevEnvSecrets) {
+    acceptedSet.add(prev);
+  }
   if (renderSecret) acceptedSet.add(renderSecret);
   if (dbSecret) acceptedSet.add(dbSecret);
 
@@ -51,6 +58,20 @@ const { primary: SERVER_SECRET, accepted: ACCEPTED_SECRETS } = resolveServerSecr
 
 export function hashWithServerSecret(value: string): string {
   return crypto.createHmac('sha256', SERVER_SECRET).update(value).digest('hex');
+}
+
+export function hashTokenForLookupCandidates(value: string): string[] {
+  const hashes = [hashWithServerSecret(value)];
+  if (ACCEPTED_SECRETS.length > 1) {
+    for (const secret of ACCEPTED_SECRETS) {
+      if (secret === SERVER_SECRET) continue;
+      const h = crypto.createHmac('sha256', secret).update(value).digest('hex');
+      if (!hashes.includes(h)) {
+        hashes.push(h);
+      }
+    }
+  }
+  return hashes;
 }
 
 export function hashOtp(phoneE164: string, code: string): string {
