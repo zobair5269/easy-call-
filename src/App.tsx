@@ -68,9 +68,9 @@ import {
   getNativeDeviceContactsWithNames,
   getNativeFcmToken,
   getNativeSessionAuth,
-  hasMissingCallDisplayPermissions,
   hasMissingRequiredCallPermissions,
   hasNativeAndroidBridge,
+  isOutdatedNativeApk,
   setNativeCallAudioMode,
   setNativeRingtone,
   setNativeSpeakerphone,
@@ -642,7 +642,10 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     const statusNow = getNativeCallDisplayStatus();
     setNativeDisplayStatus(statusNow);
 
-    if (!hasMissingRequiredCallPermissions(statusNow)) {
+    const needsPermOrApkUpdate =
+      hasMissingRequiredCallPermissions(statusNow) || isOutdatedNativeApk();
+
+    if (!needsPermOrApkUpdate) {
       try {
         window.localStorage.setItem(`easycall_req_perms_granted_${buildKey}`, '1');
       } catch {
@@ -652,7 +655,7 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
     }
 
     if (
-      hasMissingCallDisplayPermissions(statusNow) &&
+      needsPermOrApkUpdate &&
       callPermCheckedKeyRef.current !== checkKey &&
       !callPermSessionDismissedRef.current
     ) {
@@ -660,9 +663,12 @@ function MainEasyCallApp({ onOpenAdmin }: { onOpenAdmin: () => void }) {
       timer = window.setTimeout(() => {
         const latest = getNativeCallDisplayStatus();
         setNativeDisplayStatus(latest);
-        if (hasMissingRequiredCallPermissions(latest) && !callSessionRef.current) {
+        if (
+          (hasMissingRequiredCallPermissions(latest) || isOutdatedNativeApk()) &&
+          !callSessionRef.current
+        ) {
           setCallPermModalOpen(true);
-        } else if (!hasMissingRequiredCallPermissions(latest)) {
+        } else if (!hasMissingRequiredCallPermissions(latest) && !isOutdatedNativeApk()) {
           try {
             window.localStorage.setItem(`easycall_req_perms_granted_${buildKey}`, '1');
           } catch {

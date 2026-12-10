@@ -73,47 +73,83 @@ public class IncomingCallActivity extends Activity {
         root.setGravity(Gravity.CENTER_HORIZONTAL);
         root.setBackground(new GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
-            new int[]{Color.parseColor("#0B1623"), Color.parseColor("#0D3331"), Color.parseColor("#09111B")}
+            new int[]{Color.parseColor("#0A1931"), Color.parseColor("#091324"), Color.parseColor("#060D1A")}
         ));
-        root.setPadding((int) (24 * dp), (int) (64 * dp), (int) (24 * dp), (int) (56 * dp));
-
-        badgeTv = new TextView(this);
-        badgeTv.setTextColor(Color.parseColor("#5EEAD4"));
-        badgeTv.setTextSize(12f);
-        badgeTv.setTypeface(Typeface.DEFAULT_BOLD);
-        badgeTv.setGravity(Gravity.CENTER);
-        root.addView(badgeTv);
+        root.setPadding((int) (24 * dp), (int) (56 * dp), (int) (24 * dp), (int) (52 * dp));
 
         View topSpacer = new View(this);
         topSpacer.setLayoutParams(new LinearLayout.LayoutParams(1, 0, 1f));
         root.addView(topSpacer);
 
+        badgeTv = new TextView(this);
+        badgeTv.setTextColor(Color.parseColor("#7DD3FC"));
+        badgeTv.setTextSize(13f);
+        badgeTv.setTypeface(Typeface.DEFAULT_BOLD);
+        badgeTv.setGravity(Gravity.CENTER);
+        root.addView(badgeTv);
+
+        android.widget.FrameLayout avatarWrap = new android.widget.FrameLayout(this);
+        int ringOuterSize = (int) (148 * dp);
+        LinearLayout.LayoutParams wrapParams = new LinearLayout.LayoutParams(ringOuterSize, ringOuterSize);
+        wrapParams.topMargin = (int) (24 * dp);
+        wrapParams.gravity = Gravity.CENTER_HORIZONTAL;
+        avatarWrap.setLayoutParams(wrapParams);
+
+        View ringOuter = new View(this);
+        GradientDrawable ringOuterBg = new GradientDrawable();
+        ringOuterBg.setShape(GradientDrawable.OVAL);
+        ringOuterBg.setColor(Color.TRANSPARENT);
+        ringOuterBg.setStroke((int) Math.max(1f, 1.5f * dp), Color.parseColor("#3338BDF8"));
+        ringOuter.setBackground(ringOuterBg);
+        android.widget.FrameLayout.LayoutParams roLp = new android.widget.FrameLayout.LayoutParams(ringOuterSize, ringOuterSize);
+        roLp.gravity = Gravity.CENTER;
+        ringOuter.setLayoutParams(roLp);
+        avatarWrap.addView(ringOuter);
+
+        int ringInnerSize = (int) (118 * dp);
+        View ringInner = new View(this);
+        GradientDrawable ringInnerBg = new GradientDrawable();
+        ringInnerBg.setShape(GradientDrawable.OVAL);
+        ringInnerBg.setColor(Color.TRANSPARENT);
+        ringInnerBg.setStroke((int) Math.max(1f, 1.5f * dp), Color.parseColor("#5938BDF8"));
+        ringInner.setBackground(ringInnerBg);
+        android.widget.FrameLayout.LayoutParams riLp = new android.widget.FrameLayout.LayoutParams(ringInnerSize, ringInnerSize);
+        riLp.gravity = Gravity.CENTER;
+        ringInner.setLayoutParams(riLp);
+        avatarWrap.addView(ringInner);
+
         avatarTv = new TextView(this);
         avatarTv.setTextColor(Color.WHITE);
-        avatarTv.setTextSize(42f);
+        avatarTv.setTextSize(30f);
         avatarTv.setTypeface(Typeface.DEFAULT_BOLD);
         avatarTv.setGravity(Gravity.CENTER);
         GradientDrawable avatarBg = new GradientDrawable();
         avatarBg.setShape(GradientDrawable.OVAL);
-        avatarBg.setColor(Color.parseColor("#0F766E"));
-        avatarBg.setStroke((int) (4 * dp), Color.parseColor("#2DD4BF"));
+        avatarBg.setColor(Color.parseColor("#5B4AF0"));
         avatarTv.setBackground(avatarBg);
-        int avatarSize = (int) (124 * dp);
-        LinearLayout.LayoutParams avParams = new LinearLayout.LayoutParams(avatarSize, avatarSize);
-        avParams.bottomMargin = (int) (24 * dp);
+        int avatarSize = (int) (96 * dp);
+        android.widget.FrameLayout.LayoutParams avParams = new android.widget.FrameLayout.LayoutParams(avatarSize, avatarSize);
+        avParams.gravity = Gravity.CENTER;
         avatarTv.setLayoutParams(avParams);
-        root.addView(avatarTv);
+        avatarWrap.addView(avatarTv);
+        root.addView(avatarWrap);
 
         nameTv = new TextView(this);
         nameTv.setTextColor(Color.WHITE);
         nameTv.setTextSize(28f);
         nameTv.setTypeface(Typeface.DEFAULT_BOLD);
         nameTv.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams nmParams = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        nmParams.topMargin = (int) (22 * dp);
+        nameTv.setLayoutParams(nmParams);
         root.addView(nameTv);
 
         phoneTv = new TextView(this);
         phoneTv.setTextColor(Color.parseColor("#94A3B8"));
-        phoneTv.setTextSize(15f);
+        phoneTv.setTextSize(14f);
         phoneTv.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams phParams = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -124,9 +160,10 @@ public class IncomingCallActivity extends Activity {
         root.addView(phoneTv);
 
         TextView statusTv = new TextView(this);
-        statusTv.setText("Ringing...");
-        statusTv.setTextColor(Color.parseColor("#A7F3D0"));
-        statusTv.setTextSize(16f);
+        statusTv.setText("Incoming call");
+        statusTv.setTextColor(Color.parseColor("#E0F2FE"));
+        statusTv.setTextSize(20f);
+        statusTv.setTypeface(Typeface.MONOSPACE);
         statusTv.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams stParams = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -137,7 +174,7 @@ public class IncomingCallActivity extends Activity {
         root.addView(statusTv);
 
         View botSpacer = new View(this);
-        botSpacer.setLayoutParams(new LinearLayout.LayoutParams(1, 0, 1.3f));
+        botSpacer.setLayoutParams(new LinearLayout.LayoutParams(1, 0, 1.35f));
         root.addView(botSpacer);
 
         LinearLayout btnRow = new LinearLayout(this);
@@ -156,10 +193,10 @@ public class IncomingCallActivity extends Activity {
         }));
 
         View gap = new View(this);
-        gap.setLayoutParams(new LinearLayout.LayoutParams((int) (64 * dp), 1));
+        gap.setLayoutParams(new LinearLayout.LayoutParams((int) (88 * dp), 1));
         btnRow.addView(gap);
 
-        btnRow.addView(createActionButton("Accept", Color.parseColor("#059669"), dp, v -> {
+        btnRow.addView(createActionButton("Accept", Color.parseColor("#10B981"), dp, v -> {
             CallNotificationHelper.markCallHandled(callId);
             CallNotificationHelper.stopRinging(this);
             try {
@@ -203,8 +240,22 @@ public class IncomingCallActivity extends Activity {
         activeInstance = this;
         activeCallId = callId;
 
-        if (badgeTv != null) badgeTv.setText(isVideo ? "EASY CALL · INCOMING VIDEO CALL" : "EASY CALL · INCOMING AUDIO CALL");
-        if (avatarTv != null) avatarTv.setText(callerName.trim().isEmpty() ? "?" : callerName.trim().substring(0, 1).toUpperCase());
+        if (badgeTv != null) badgeTv.setText(isVideo ? "Incoming Video Call" : "Incoming Voice Call");
+        if (avatarTv != null) {
+            String trimmedName = callerName.trim();
+            String initial = "?";
+            if (!trimmedName.isEmpty()) {
+                String[] parts = trimmedName.split("\\s+");
+                if (parts.length >= 2 && !parts[0].isEmpty() && !parts[1].isEmpty()) {
+                    initial = (parts[0].substring(0, 1) + parts[1].substring(0, 1)).toUpperCase();
+                } else if (trimmedName.length() >= 2) {
+                    initial = trimmedName.substring(0, 2).toUpperCase();
+                } else {
+                    initial = trimmedName.substring(0, 1).toUpperCase();
+                }
+            }
+            avatarTv.setText(initial);
+        }
         if (nameTv != null) nameTv.setText(callerName);
         if (phoneTv != null) {
             if (!callerPhone.isEmpty() && !callerPhone.equals(callerName)) {
@@ -225,14 +276,14 @@ public class IncomingCallActivity extends Activity {
         TextView circle = new TextView(this);
         circle.setText("Reject".equals(label) ? "✕" : "✓");
         circle.setTextColor(Color.WHITE);
-        circle.setTextSize(28f);
+        circle.setTextSize(26f);
         circle.setTypeface(Typeface.DEFAULT_BOLD);
         circle.setGravity(Gravity.CENTER);
         GradientDrawable gd = new GradientDrawable();
         gd.setShape(GradientDrawable.OVAL);
         gd.setColor(circleColor);
         circle.setBackground(gd);
-        int size = (int) (74 * dp);
+        int size = (int) (72 * dp);
         circle.setLayoutParams(new LinearLayout.LayoutParams(size, size));
         col.addView(circle);
 

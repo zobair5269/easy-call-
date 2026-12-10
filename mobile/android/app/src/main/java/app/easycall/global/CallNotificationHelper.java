@@ -260,125 +260,209 @@ public final class CallNotificationHelper {
                 dismissCallOverlayLocked(ctx);
 
                 float dp = ctx.getResources().getDisplayMetrics().density;
-                LinearLayout outer = new LinearLayout(ctx);
-                outer.setOrientation(LinearLayout.VERTICAL);
-                outer.setPadding((int) (12 * dp), (int) (36 * dp), (int) (12 * dp), (int) (8 * dp));
+                LinearLayout root = new LinearLayout(ctx);
+                root.setOrientation(LinearLayout.VERTICAL);
+                root.setGravity(Gravity.CENTER_HORIZONTAL);
+                root.setBackground(new GradientDrawable(
+                    GradientDrawable.Orientation.TOP_BOTTOM,
+                    new int[]{Color.parseColor("#0A1931"), Color.parseColor("#091324"), Color.parseColor("#060D1A")}
+                ));
+                root.setPadding((int) (24 * dp), (int) (56 * dp), (int) (24 * dp), (int) (52 * dp));
 
-                LinearLayout card = new LinearLayout(ctx);
-                card.setOrientation(LinearLayout.VERTICAL);
-                card.setPadding((int) (16 * dp), (int) (16 * dp), (int) (16 * dp), (int) (16 * dp));
-                GradientDrawable cardBg = new GradientDrawable();
-                cardBg.setColor(Color.parseColor("#0B1E24"));
-                cardBg.setCornerRadius(22 * dp);
-                cardBg.setStroke((int) (1.5f * dp), Color.parseColor("#2DD4BF"));
-                card.setBackground(cardBg);
-                if (Build.VERSION.SDK_INT >= 21) card.setElevation(14 * dp);
+                View topSpacer = new View(ctx);
+                topSpacer.setLayoutParams(new LinearLayout.LayoutParams(1, 0, 1f));
+                root.addView(topSpacer);
 
-                card.setOnClickListener(v -> {
-                    dismissCallOverlay(ctx);
-                    try { ctx.startActivity(fullScreenIntent); } catch (Throwable ignored) {}
-                });
+                TextView labelTv = new TextView(ctx);
+                labelTv.setText(isVideo ? "Incoming Video Call" : "Incoming Voice Call");
+                labelTv.setTextColor(Color.parseColor("#7DD3FC"));
+                labelTv.setTextSize(13f);
+                labelTv.setTypeface(Typeface.DEFAULT_BOLD);
+                labelTv.setGravity(Gravity.CENTER);
+                root.addView(labelTv);
 
-                LinearLayout topRow = new LinearLayout(ctx);
-                topRow.setOrientation(LinearLayout.HORIZONTAL);
-                topRow.setGravity(Gravity.CENTER_VERTICAL);
+                android.widget.FrameLayout avatarWrap = new android.widget.FrameLayout(ctx);
+                int ringOuterSize = (int) (148 * dp);
+                LinearLayout.LayoutParams wrapLp = new LinearLayout.LayoutParams(ringOuterSize, ringOuterSize);
+                wrapLp.topMargin = (int) (24 * dp);
+                wrapLp.gravity = Gravity.CENTER_HORIZONTAL;
+                avatarWrap.setLayoutParams(wrapLp);
+
+                View ringOuter = new View(ctx);
+                GradientDrawable ringOuterBg = new GradientDrawable();
+                ringOuterBg.setShape(GradientDrawable.OVAL);
+                ringOuterBg.setColor(Color.TRANSPARENT);
+                ringOuterBg.setStroke((int) Math.max(1f, 1.5f * dp), Color.parseColor("#3338BDF8"));
+                ringOuter.setBackground(ringOuterBg);
+                android.widget.FrameLayout.LayoutParams roLp = new android.widget.FrameLayout.LayoutParams(ringOuterSize, ringOuterSize);
+                roLp.gravity = Gravity.CENTER;
+                ringOuter.setLayoutParams(roLp);
+                avatarWrap.addView(ringOuter);
+
+                int ringInnerSize = (int) (118 * dp);
+                View ringInner = new View(ctx);
+                GradientDrawable ringInnerBg = new GradientDrawable();
+                ringInnerBg.setShape(GradientDrawable.OVAL);
+                ringInnerBg.setColor(Color.TRANSPARENT);
+                ringInnerBg.setStroke((int) Math.max(1f, 1.5f * dp), Color.parseColor("#5938BDF8"));
+                ringInner.setBackground(ringInnerBg);
+                android.widget.FrameLayout.LayoutParams riLp = new android.widget.FrameLayout.LayoutParams(ringInnerSize, ringInnerSize);
+                riLp.gravity = Gravity.CENTER;
+                ringInner.setLayoutParams(riLp);
+                avatarWrap.addView(ringInner);
 
                 TextView avatar = new TextView(ctx);
-                String initial = (callerName != null && !callerName.trim().isEmpty())
-                    ? callerName.trim().substring(0, 1).toUpperCase()
-                    : "?";
+                String trimmedName = callerName != null ? callerName.trim() : "";
+                String initial = "?";
+                if (!trimmedName.isEmpty()) {
+                    String[] parts = trimmedName.split("\\s+");
+                    if (parts.length >= 2 && !parts[0].isEmpty() && !parts[1].isEmpty()) {
+                        initial = (parts[0].substring(0, 1) + parts[1].substring(0, 1)).toUpperCase();
+                    } else if (trimmedName.length() >= 2) {
+                        initial = trimmedName.substring(0, 2).toUpperCase();
+                    } else {
+                        initial = trimmedName.substring(0, 1).toUpperCase();
+                    }
+                }
                 avatar.setText(initial);
                 avatar.setTextColor(Color.WHITE);
-                avatar.setTextSize(22f);
+                avatar.setTextSize(30f);
                 avatar.setTypeface(Typeface.DEFAULT_BOLD);
                 avatar.setGravity(Gravity.CENTER);
                 GradientDrawable avBg = new GradientDrawable();
                 avBg.setShape(GradientDrawable.OVAL);
-                avBg.setColor(Color.parseColor("#0F766E"));
-                avBg.setStroke((int) (2 * dp), Color.parseColor("#5EEAD4"));
+                avBg.setColor(Color.parseColor("#5B4AF0"));
                 avatar.setBackground(avBg);
-                int avSize = (int) (52 * dp);
-                LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(avSize, avSize);
-                avLp.rightMargin = (int) (14 * dp);
+                int avSize = (int) (96 * dp);
+                android.widget.FrameLayout.LayoutParams avLp = new android.widget.FrameLayout.LayoutParams(avSize, avSize);
+                avLp.gravity = Gravity.CENTER;
                 avatar.setLayoutParams(avLp);
-                topRow.addView(avatar);
-
-                LinearLayout infoCol = new LinearLayout(ctx);
-                infoCol.setOrientation(LinearLayout.VERTICAL);
-                infoCol.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-
-                TextView labelTv = new TextView(ctx);
-                labelTv.setText(isVideo ? "EASY CALL · INCOMING VIDEO CALL" : "EASY CALL · INCOMING AUDIO CALL");
-                labelTv.setTextColor(Color.parseColor("#5EEAD4"));
-                labelTv.setTextSize(11f);
-                labelTv.setTypeface(Typeface.DEFAULT_BOLD);
-                infoCol.addView(labelTv);
+                avatarWrap.addView(avatar);
+                root.addView(avatarWrap);
 
                 TextView nameTv = new TextView(ctx);
                 nameTv.setText(callerName != null ? callerName : "Incoming Call");
                 nameTv.setTextColor(Color.WHITE);
-                nameTv.setTextSize(19f);
+                nameTv.setTextSize(28f);
                 nameTv.setTypeface(Typeface.DEFAULT_BOLD);
-                nameTv.setSingleLine(true);
-                infoCol.addView(nameTv);
+                nameTv.setGravity(Gravity.CENTER);
+                LinearLayout.LayoutParams nameLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                );
+                nameLp.topMargin = (int) (22 * dp);
+                nameTv.setLayoutParams(nameLp);
+                root.addView(nameTv);
 
                 if (callerPhone != null && !callerPhone.isEmpty() && !callerPhone.equals(callerName)) {
                     TextView phoneTv = new TextView(ctx);
                     phoneTv.setText(callerPhone);
                     phoneTv.setTextColor(Color.parseColor("#94A3B8"));
-                    phoneTv.setTextSize(12f);
-                    phoneTv.setSingleLine(true);
-                    infoCol.addView(phoneTv);
+                    phoneTv.setTextSize(14f);
+                    phoneTv.setGravity(Gravity.CENTER);
+                    LinearLayout.LayoutParams phLp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    );
+                    phLp.topMargin = (int) (6 * dp);
+                    phoneTv.setLayoutParams(phLp);
+                    root.addView(phoneTv);
                 }
-                topRow.addView(infoCol);
-                card.addView(topRow);
+
+                TextView statusTv = new TextView(ctx);
+                statusTv.setText("Incoming call");
+                statusTv.setTextColor(Color.parseColor("#E0F2FE"));
+                statusTv.setTextSize(20f);
+                statusTv.setTypeface(Typeface.MONOSPACE);
+                statusTv.setGravity(Gravity.CENTER);
+                LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                );
+                stLp.topMargin = (int) (14 * dp);
+                statusTv.setLayoutParams(stLp);
+                root.addView(statusTv);
+
+                View botSpacer = new View(ctx);
+                botSpacer.setLayoutParams(new LinearLayout.LayoutParams(1, 0, 1.35f));
+                root.addView(botSpacer);
 
                 LinearLayout btnRow = new LinearLayout(ctx);
                 btnRow.setOrientation(LinearLayout.HORIZONTAL);
-                LinearLayout.LayoutParams btnRowLp = new LinearLayout.LayoutParams(
+                btnRow.setGravity(Gravity.CENTER);
+                btnRow.setLayoutParams(new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                );
-                btnRowLp.topMargin = (int) (14 * dp);
-                btnRow.setLayoutParams(btnRowLp);
+                ));
 
-                TextView declineBtn = new TextView(ctx);
-                declineBtn.setText("✕  Decline");
-                declineBtn.setTextColor(Color.WHITE);
-                declineBtn.setTextSize(14f);
-                declineBtn.setTypeface(Typeface.DEFAULT_BOLD);
-                declineBtn.setGravity(Gravity.CENTER);
-                declineBtn.setPadding(0, (int) (12 * dp), 0, (int) (12 * dp));
+                int btnCircleSize = (int) (72 * dp);
+                LinearLayout rejectCol = new LinearLayout(ctx);
+                rejectCol.setOrientation(LinearLayout.VERTICAL);
+                rejectCol.setGravity(Gravity.CENTER);
+                TextView declineCircle = new TextView(ctx);
+                declineCircle.setText("✕");
+                declineCircle.setTextColor(Color.WHITE);
+                declineCircle.setTextSize(26f);
+                declineCircle.setTypeface(Typeface.DEFAULT_BOLD);
+                declineCircle.setGravity(Gravity.CENTER);
                 GradientDrawable decBg = new GradientDrawable();
+                decBg.setShape(GradientDrawable.OVAL);
                 decBg.setColor(Color.parseColor("#E11D48"));
-                decBg.setCornerRadius(14 * dp);
-                declineBtn.setBackground(decBg);
-                LinearLayout.LayoutParams decLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-                decLp.rightMargin = (int) (8 * dp);
-                declineBtn.setLayoutParams(decLp);
-                declineBtn.setOnClickListener(v -> {
+                declineCircle.setBackground(decBg);
+                declineCircle.setLayoutParams(new LinearLayout.LayoutParams(btnCircleSize, btnCircleSize));
+                rejectCol.addView(declineCircle);
+                TextView declineLbl = new TextView(ctx);
+                declineLbl.setText("Reject");
+                declineLbl.setTextColor(Color.WHITE);
+                declineLbl.setTextSize(14f);
+                declineLbl.setTypeface(Typeface.DEFAULT_BOLD);
+                LinearLayout.LayoutParams decLblLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                );
+                decLblLp.topMargin = (int) (10 * dp);
+                declineLbl.setLayoutParams(decLblLp);
+                rejectCol.addView(declineLbl);
+                rejectCol.setOnClickListener(v -> {
                     markCallHandled(callId);
                     stopRinging(ctx);
                     IncomingCallActivity.dismissIfCallMatches(callId);
                     declineCallOnServer(ctx, callId);
                 });
-                btnRow.addView(declineBtn);
+                btnRow.addView(rejectCol);
 
-                TextView answerBtn = new TextView(ctx);
-                answerBtn.setText("✓  Answer");
-                answerBtn.setTextColor(Color.WHITE);
-                answerBtn.setTextSize(14f);
-                answerBtn.setTypeface(Typeface.DEFAULT_BOLD);
-                answerBtn.setGravity(Gravity.CENTER);
-                answerBtn.setPadding(0, (int) (12 * dp), 0, (int) (12 * dp));
+                View gap = new View(ctx);
+                gap.setLayoutParams(new LinearLayout.LayoutParams((int) (88 * dp), 1));
+                btnRow.addView(gap);
+
+                LinearLayout acceptCol = new LinearLayout(ctx);
+                acceptCol.setOrientation(LinearLayout.VERTICAL);
+                acceptCol.setGravity(Gravity.CENTER);
+                TextView acceptCircle = new TextView(ctx);
+                acceptCircle.setText("✓");
+                acceptCircle.setTextColor(Color.WHITE);
+                acceptCircle.setTextSize(28f);
+                acceptCircle.setTypeface(Typeface.DEFAULT_BOLD);
+                acceptCircle.setGravity(Gravity.CENTER);
                 GradientDrawable ansBg = new GradientDrawable();
-                ansBg.setColor(Color.parseColor("#059669"));
-                ansBg.setCornerRadius(14 * dp);
-                answerBtn.setBackground(ansBg);
-                LinearLayout.LayoutParams ansLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-                ansLp.leftMargin = (int) (8 * dp);
-                answerBtn.setLayoutParams(ansLp);
-                answerBtn.setOnClickListener(v -> {
+                ansBg.setShape(GradientDrawable.OVAL);
+                ansBg.setColor(Color.parseColor("#10B981"));
+                acceptCircle.setBackground(ansBg);
+                acceptCircle.setLayoutParams(new LinearLayout.LayoutParams(btnCircleSize, btnCircleSize));
+                acceptCol.addView(acceptCircle);
+                TextView acceptLbl = new TextView(ctx);
+                acceptLbl.setText("Accept");
+                acceptLbl.setTextColor(Color.WHITE);
+                acceptLbl.setTextSize(14f);
+                acceptLbl.setTypeface(Typeface.DEFAULT_BOLD);
+                LinearLayout.LayoutParams ansLblLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                );
+                ansLblLp.topMargin = (int) (10 * dp);
+                acceptLbl.setLayoutParams(ansLblLp);
+                acceptCol.addView(acceptLbl);
+                acceptCol.setOnClickListener(v -> {
                     markCallHandled(callId);
                     stopRinging(ctx);
                     IncomingCallActivity.dismissIfCallMatches(callId);
@@ -390,33 +474,37 @@ public final class CallNotificationHelper {
                     PendingIntent pi = PendingIntent.getActivity(ctx, 24, main, piFlags);
                     launchFullScreenCallActivity(ctx, pi, main);
                 });
-                btnRow.addView(answerBtn);
+                btnRow.addView(acceptCol);
 
-                card.addView(btnRow);
-                outer.addView(card);
+                root.addView(btnRow);
 
                 int overlayType = Build.VERSION.SDK_INT >= 26
                     ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                     : WindowManager.LayoutParams.TYPE_PHONE;
                 int overlayFlags =
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                        | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                         | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
                         | WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
                         | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
                         | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
 
                 WindowManager.LayoutParams params = new WindowManager.LayoutParams(
                     WindowManager.LayoutParams.MATCH_PARENT,
-                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.MATCH_PARENT,
                     overlayType,
                     overlayFlags,
-                    PixelFormat.TRANSLUCENT
+                    PixelFormat.OPAQUE
                 );
-                params.gravity = Gravity.TOP | Gravity.FILL_HORIZONTAL;
+                params.gravity = Gravity.FILL;
+                if (Build.VERSION.SDK_INT >= 28) {
+                    try {
+                        WindowManager.LayoutParams.class.getField("layoutInDisplayCutoutMode").setInt(params, 1);
+                    } catch (Throwable ignored) {}
+                }
 
-                wm.addView(outer, params);
-                activeCallOverlayView = outer;
+                wm.addView(root, params);
+                activeCallOverlayView = root;
             } catch (Throwable ignored) {}
         });
     }
@@ -438,22 +526,29 @@ public final class CallNotificationHelper {
     }
 
     private static void launchFullScreenCallActivity(Context ctx, PendingIntent pi, Intent fallbackIntent) {
-        if (Build.VERSION.SDK_INT >= 34) {
+        boolean canOverlay = Build.VERSION.SDK_INT < 29 || Settings.canDrawOverlays(ctx);
+        boolean startedDirect = false;
+        if (canOverlay && fallbackIntent != null) {
             try {
-                ActivityOptions opts = ActivityOptions.makeBasic();
-                ActivityOptions.class
-                    .getMethod("setPendingIntentBackgroundActivityStartMode", int.class)
-                    .invoke(opts, 1);
-                pi.send(ctx, 0, null, null, null, null, opts.toBundle());
-                return;
+                ctx.startActivity(fallbackIntent);
+                startedDirect = true;
             } catch (Throwable ignored) {}
         }
-        try {
-            ctx.startActivity(fallbackIntent);
-        } catch (Throwable ignored) {
-            try {
-                pi.send();
-            } catch (Throwable ignored2) {}
+        if (!startedDirect) {
+            if (Build.VERSION.SDK_INT >= 34 && pi != null) {
+                try {
+                    ActivityOptions opts = ActivityOptions.makeBasic();
+                    ActivityOptions.class
+                        .getMethod("setPendingIntentBackgroundActivityStartMode", int.class)
+                        .invoke(opts, 1);
+                    pi.send(ctx, 0, null, null, null, null, opts.toBundle());
+                } catch (Throwable ignored) {}
+            } else if (pi != null) {
+                try { pi.send(); } catch (Throwable ignored) {}
+            }
+            if (fallbackIntent != null) {
+                try { ctx.startActivity(fallbackIntent); } catch (Throwable ignored) {}
+            }
         }
     }
 

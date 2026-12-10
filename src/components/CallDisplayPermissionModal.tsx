@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  isOutdatedNativeApk,
   openNativeCallDisplayPermission,
   requestNativeIncomingCallPermissions,
   type CallDisplayPermissionKind,
@@ -45,7 +46,61 @@ export const CallDisplayPermissionModal: React.FC<CallDisplayPermissionModalProp
     }
   }, [open]);
 
-  if (!open || !status.supported) return null;
+  const outdatedBinary = isOutdatedNativeApk() && !status.supported;
+  if (!open || (!status.supported && !outdatedBinary)) return null;
+
+  if (outdatedBinary) {
+    return (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="easycall-perm-title"
+        className="fixed inset-0 z-[45] flex items-end sm:items-center justify-center bg-slate-950/55 backdrop-blur-xs p-0 sm:p-4"
+      >
+        <div className="w-full max-w-md rounded-t-3xl sm:rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden pb-safe">
+          <div className="relative bg-gradient-to-br from-amber-500/15 via-amber-50 to-white dark:from-amber-500/20 dark:via-slate-900 dark:to-slate-900 px-5 pt-5 pb-4 border-b border-slate-100 dark:border-slate-800">
+            <button
+              type="button"
+              onClick={onDismiss}
+              aria-label="Close update notice"
+              className="absolute top-3.5 end-3.5 flex h-9 w-9 items-center justify-center rounded-full text-slate-500 hover:bg-black/5 dark:text-slate-400 dark:hover:bg-white/10"
+            >
+              <X className="h-5 w-5" />
+            </button>
+            <div className="flex items-start gap-3.5 pe-8">
+              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-amber-500 text-white shadow-sm">
+                <AlertCircle className="h-6 w-6" />
+              </div>
+              <div>
+                <h2
+                  id="easycall-perm-title"
+                  className="text-lg font-bold text-slate-900 dark:text-white leading-snug"
+                >
+                  Update Easy Call APK for Full-Screen Calls
+                </h2>
+                <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                  This installed APK version rings in the background, but lacks the native Appear-on-Top Overlay required on Android 10–15 to pop up full-screen incoming calls over other apps or locked screens.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="p-4 space-y-3 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+            <div className="rounded-2xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 px-3.5 py-3">
+              Install the newly compiled <strong className="text-slate-900 dark:text-white">EASY_CALL_ANDROID.apk</strong> update, then enable <strong className="text-slate-900 dark:text-white">Appear on Top</strong> and <strong className="text-slate-900 dark:text-white">Full-Screen Call Alerts</strong> when prompted.
+            </div>
+            <button
+              type="button"
+              onClick={onDismiss}
+              className="flex min-h-[46px] w-full items-center justify-center rounded-2xl bg-slate-900 dark:bg-white px-5 text-sm font-semibold text-white dark:text-slate-900"
+            >
+              Got it
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   const items: PermissionStepItem[] = [
     {
